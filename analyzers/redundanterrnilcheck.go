@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"slices"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/inspect"
@@ -26,13 +27,14 @@ var testFailMethods = map[string]bool{ //nolint:gochecknoglobals // package-inte
 }
 
 // redundantErrNilCheckAnalyzer returns an analyzer that flags a test-file
-// `if err == nil { t.Fatal(...) }` assertion immediately followed by an
-// `if` that runs errors.Is/As/AsType on the same err. The errors call already
-// fails when err is nil, so the explicit nil check is redundant.
+// `if err == nil { t.Fatal(...) }` assertion followed by an `if` whose body or
+// else branch always fails the test when errors.Is/As/AsType on that err finds
+// no match, which a nil err never does. An errors.Is target that is nil only
+// at run time cannot be seen and is still reported.
 func redundantErrNilCheckAnalyzer() *analysis.Analyzer {
 	return &analysis.Analyzer{
 		Name:     "redundanterrnilcheck",
-		Doc:      "flags an err == nil test assertion made redundant by a following errors.Is/As/AsType on the same err",
+		Doc:      "flags an err == nil test assertion made redundant by a following if that fails the test when errors.Is/As/AsType on the same err finds no match",
 		Run:      runRedundantErrNilCheck,
 		Requires: []*analysis.Analyzer{inspect.Analyzer},
 	}
@@ -65,8 +67,8 @@ func runRedundantErrNilCheck(pass *analysis.Pass) (any, error) {
 }
 
 // checkBlockForRedundantNilCheck scans consecutive statements for the pattern:
-// an `if err == nil { <fails test> }` followed immediately by an `if` running
-// errors.Is/As/AsType on the same err variable.
+// an `if err == nil { <fails test> }` followed immediately by an `if` that
+// fails the test when errors.Is/As/AsType on the same err finds no match.
 func checkBlockForRedundantNilCheck(pass *analysis.Pass, block *ast.BlockStmt) {
 	for idx := range block.List {
 		if idx+1 >= len(block.List) {
@@ -94,7 +96,7 @@ func checkBlockForRedundantNilCheck(pass *analysis.Pass, block *ast.BlockStmt) {
 			continue
 		}
 
-		if !ifMatchesErrorsCall(next, pass.TypesInfo, errObj) {
+		if !failsOnNoMatch(next, pass.TypesInfo, errObj) {
 			continue
 		}
 
@@ -189,43 +191,192 @@ func isTestingTBReceiver(expr ast.Expr, info *types.Info) bool {
 	}
 }
 
-// ifMatchesErrorsCall reports whether ifStmt runs errors.Is/As/AsType on the
-// same err object (errObj) in its init assignment or condition. For errors.Is
-// the sentinel target must be non-nil, since errors.Is(err, nil) is itself the
-// nil check.
-func ifMatchesErrorsCall(ifStmt *ast.IfStmt, info *types.Info, errObj types.Object) bool {
-	for _, expr := range ifStmtErrorsCandidates(ifStmt) {
-		call, isCall := expr.(*ast.CallExpr)
-		if !isCall {
-			continue
+// errMatch names the err an errors.Is/As/AsType follow-up inspects and the
+// bool its init assignment stores the match outcome in, nil when it has none.
+type errMatch struct {
+	errObj  types.Object
+	matched types.Object
+}
+
+// failsOnNoMatch reports whether ifStmt fails the test when its
+// errors.Is/As/AsType call on errObj finds no match. A nil err never matches,
+// so only then does the follow-up catch nil without the explicit check. An
+// `if` that fails on a match lets a nil err pass silently.
+func failsOnNoMatch(ifStmt *ast.IfStmt, info *types.Info, errObj types.Object) bool {
+	if writesObject(ifStmt.Init, info, errObj) {
+		return false
+	}
+
+	match := errMatch{errObj: errObj, matched: initMatchObject(ifStmt, info, errObj)}
+
+	if failsUnconditionally(ifStmt.Body, info) && condTrueOnNoMatch(ifStmt.Cond, info, match) {
+		return true
+	}
+
+	elseBlock, hasElse := ifStmt.Else.(*ast.BlockStmt)
+
+	return hasElse && failsUnconditionally(elseBlock, info) && condFalseOnNoMatch(ifStmt.Cond, info, match)
+}
+
+// writesObject reports whether stmt assigns obj or takes its address, either
+// of which means the err the follow-up tests may not be the one the nil check
+// saw.
+func writesObject(stmt ast.Stmt, info *types.Info, obj types.Object) bool {
+	if stmt == nil {
+		return false
+	}
+
+	var writes bool
+
+	ast.Inspect(stmt, func(node ast.Node) bool {
+		switch typed := node.(type) {
+		case *ast.AssignStmt:
+			writes = writes || slices.ContainsFunc(typed.Lhs, func(lhs ast.Expr) bool {
+				return isIdentOf(lhs, info, obj)
+			})
+		case *ast.UnaryExpr:
+			writes = writes || (typed.Op == token.AND && isIdentOf(typed.X, info, obj))
 		}
 
-		if errorsCallMatches(call, info, errObj) {
+		return !writes
+	})
+
+	return writes
+}
+
+func isIdentOf(expr ast.Expr, info *types.Info, obj types.Object) bool {
+	found, isIdent := identObject(ast.Unparen(expr), info)
+
+	return isIdent && found == obj
+}
+
+// condFalseOnNoMatch reports whether cond is false whenever the errors call
+// finds no match, so a nil err takes the else branch: the call or the init
+// outcome itself, alone or as any operand of an && chain.
+func condFalseOnNoMatch(cond ast.Expr, info *types.Info, match errMatch) bool {
+	cond = ast.Unparen(cond)
+
+	if bin, isBinary := cond.(*ast.BinaryExpr); isBinary && bin.Op == token.LAND {
+		return condFalseOnNoMatch(bin.X, info, match) || condFalseOnNoMatch(bin.Y, info, match)
+	}
+
+	return isMatchOutcome(cond, info, match)
+}
+
+// isMatchOutcome reports whether expr is the errors call on the err itself or
+// the bool its init assignment stored the outcome in.
+func isMatchOutcome(expr ast.Expr, info *types.Info, match errMatch) bool {
+	if call, isCall := expr.(*ast.CallExpr); isCall {
+		return errorsCallMatches(call, info, match.errObj)
+	}
+
+	obj, isIdent := identObject(expr, info)
+
+	return isIdent && match.matched != nil && obj == match.matched
+}
+
+// failsUnconditionally reports whether body fails the test on every path
+// through it. That takes a failing call as a top-level statement, since one
+// nested in another statement or a closure may never run, and no earlier
+// statement that can return, branch, or skip the test first.
+func failsUnconditionally(body *ast.BlockStmt, info *types.Info) bool {
+	for _, stmt := range body.List {
+		if isFailingStmt(stmt, info) {
 			return true
+		}
+
+		if mayLeaveBody(stmt, info) {
+			return false
 		}
 	}
 
 	return false
 }
 
-// ifStmtErrorsCandidates returns the expressions in an if statement that may
-// hold the errors call: the RHS of an init assignment and the condition
-// (unwrapping a leading logical NOT).
-func ifStmtErrorsCandidates(ifStmt *ast.IfStmt) []ast.Expr {
-	var candidates []ast.Expr
-
-	if assign, isAssign := ifStmt.Init.(*ast.AssignStmt); isAssign {
-		candidates = append(candidates, assign.Rhs...)
+func isFailingStmt(stmt ast.Stmt, info *types.Info) bool {
+	expr, isExpr := stmt.(*ast.ExprStmt)
+	if !isExpr {
+		return false
 	}
 
-	cond := ifStmt.Cond
-	if unary, isUnary := cond.(*ast.UnaryExpr); isUnary && unary.Op == token.NOT {
-		cond = unary.X
+	call, isCall := expr.X.(*ast.CallExpr)
+
+	return isCall && isTestingFailureCall(call, info)
+}
+
+// mayLeaveBody reports whether stmt holds a return, a branch, or a testing
+// Skip call outside any closure, any of which can end the body before a later
+// failing call runs.
+func mayLeaveBody(stmt ast.Stmt, info *types.Info) bool {
+	var leaves bool
+
+	ast.Inspect(stmt, func(node ast.Node) bool {
+		switch typed := node.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.ReturnStmt, *ast.BranchStmt:
+			leaves = true
+		case *ast.CallExpr:
+			leaves = leaves || isTestingSkipCall(typed, info)
+		}
+
+		return !leaves
+	})
+
+	return leaves
+}
+
+func isTestingSkipCall(call *ast.CallExpr, info *types.Info) bool {
+	sel, isSel := call.Fun.(*ast.SelectorExpr)
+	if !isSel {
+		return false
 	}
 
-	candidates = append(candidates, cond)
+	switch sel.Sel.Name {
+	case "Skip", "Skipf", "SkipNow":
+		return isTestingTBReceiver(sel.X, info)
+	default:
+		return false
+	}
+}
 
-	return candidates
+// initMatchObject returns the bool an init assignment such as
+// `_, ok := errors.AsType[T](err)` stores the match outcome in, or nil when
+// the init holds no errors call on errObj. The outcome is the last result of
+// every errors match function.
+func initMatchObject(ifStmt *ast.IfStmt, info *types.Info, errObj types.Object) types.Object {
+	assign, isAssign := ifStmt.Init.(*ast.AssignStmt)
+	if !isAssign || len(assign.Rhs) != 1 {
+		return nil
+	}
+
+	call, isCall := ast.Unparen(assign.Rhs[0]).(*ast.CallExpr)
+	if !isCall || !errorsCallMatches(call, info, errObj) {
+		return nil
+	}
+
+	matched, _ := identObject(assign.Lhs[len(assign.Lhs)-1], info)
+
+	return matched
+}
+
+// condTrueOnNoMatch reports whether cond is true whenever the errors call
+// finds no match: a negated call or a negated init outcome, alone or as any
+// operand of an || chain. An || operand evaluated first cannot hide the
+// negation, because it either makes the condition true too or panics.
+func condTrueOnNoMatch(cond ast.Expr, info *types.Info, match errMatch) bool {
+	cond = ast.Unparen(cond)
+
+	if bin, isBinary := cond.(*ast.BinaryExpr); isBinary && bin.Op == token.LOR {
+		return condTrueOnNoMatch(bin.X, info, match) || condTrueOnNoMatch(bin.Y, info, match)
+	}
+
+	unary, isUnary := cond.(*ast.UnaryExpr)
+	if !isUnary || unary.Op != token.NOT {
+		return false
+	}
+
+	return isMatchOutcome(ast.Unparen(unary.X), info, match)
 }
 
 // errorsCallMatches reports whether call is errors.Is/As/AsType with errObj as

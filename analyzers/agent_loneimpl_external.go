@@ -1,0 +1,293 @@
+package analyzers
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"maps"
+	"strings"
+
+	"golang.org/x/tools/go/analysis"
+)
+
+// methodShape is what syntax shows of a method's signature without types:
+// how many parameters and results it has.
+type methodShape struct {
+	params  int
+	results int
+}
+
+// testTypeDecl is one type the external test package declares: the methods
+// declared on it, the local types it embeds, the methods it gets by embedding
+// a type of the package under test, and whether it is an interface, which can
+// lend methods to an embedder but is never a double itself.
+type testTypeDecl struct {
+	methods  map[string]methodShape
+	promoted map[string]methodShape
+	embeds   []string
+	isIface  bool
+}
+
+// externalTestDecls indexes the external test package's types by name.
+type externalTestDecls map[string]*testTypeDecl
+
+// underTest is the package being analyzed as one test file sees it: its types
+// and the name that file imports it under, "" when the file does not.
+type underTest struct {
+	pkg   *types.Package
+	alias string
+}
+
+// externalTestTypes reads the sibling external test package's files for
+// syntax only, because this pass has no types for that package, which the
+// driver checks as a separate pass.
+func externalTestTypes(pass *analysis.Pass) externalTestDecls {
+	decls := externalTestDecls{}
+	external := pass.Pkg.Name() + "_test"
+
+	for _, path := range siblingTestFiles(pass) {
+		file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.SkipObjectResolution)
+		if err != nil || file.Name.Name != external {
+			continue
+		}
+
+		source := underTest{pkg: pass.Pkg, alias: importAlias(file, pass.Pkg)}
+		for _, decl := range file.Decls {
+			decls.add(decl, source)
+		}
+	}
+
+	return decls
+}
+
+// importAlias returns the name file uses for pkg. Without an explicit name
+// that is pkg's own name. A dot or blank import gives no selector to match.
+func importAlias(file *ast.File, pkg *types.Package) string {
+	for _, spec := range file.Imports {
+		if strings.Trim(spec.Path.Value, "`\"") != pkg.Path() {
+			continue
+		}
+
+		if spec.Name == nil {
+			return pkg.Name()
+		}
+
+		if spec.Name.Name != "." && spec.Name.Name != "_" {
+			return spec.Name.Name
+		}
+	}
+
+	return ""
+}
+
+func (decls externalTestDecls) add(decl ast.Decl, source underTest) {
+	switch typed := decl.(type) {
+	case *ast.FuncDecl:
+		decls.addMethod(typed)
+	case *ast.GenDecl:
+		if typed.Tok == token.TYPE {
+			decls.addTypes(typed, source)
+		}
+	}
+}
+
+func (decls externalTestDecls) entry(name string) *testTypeDecl {
+	if decls[name] == nil {
+		decls[name] = &testTypeDecl{methods: map[string]methodShape{}}
+	}
+
+	return decls[name]
+}
+
+func (decls externalTestDecls) addMethod(funcDecl *ast.FuncDecl) {
+	if funcDecl.Recv == nil {
+		return
+	}
+
+	receiver, named := receiverTypeName(funcDecl)
+	if named {
+		decls.entry(receiver).methods[funcDecl.Name.Name] = shapeOf(funcDecl.Type)
+	}
+}
+
+func (decls externalTestDecls) addTypes(genDecl *ast.GenDecl, source underTest) {
+	for _, spec := range genDecl.Specs {
+		typeSpec, isType := spec.(*ast.TypeSpec)
+		if !isType {
+			continue
+		}
+
+		decl := decls.entry(typeSpec.Name.Name)
+
+		switch typed := typeSpec.Type.(type) {
+		case *ast.StructType:
+			decl.embeds = embeddedNames(typed.Fields)
+			decl.promoted = source.embeddedMethods(typed.Fields)
+		case *ast.InterfaceType:
+			decl.isIface = true
+			decl.embeds = embeddedNames(typed.Methods)
+			decl.promoted = source.embeddedMethods(typed.Methods)
+			addInterfaceShapes(decl, typed.Methods)
+		}
+	}
+}
+
+// embeddedMethods returns the methods promoted from embedded fields written
+// alias.T for a type T of the package under test, read from its real types.
+// Embedding the interface under test is the usual partial fake. Types from
+// any other package have no types here and are not followed.
+func (source underTest) embeddedMethods(fields *ast.FieldList) map[string]methodShape {
+	promoted := map[string]methodShape{}
+
+	for _, field := range fields.List {
+		typ, found := source.embeddedType(field)
+		if !found {
+			continue
+		}
+
+		methods := types.NewMethodSet(typ)
+		for method := range methods.Methods() {
+			if sig, isSig := method.Type().(*types.Signature); isSig {
+				promoted[method.Obj().Name()] = methodShape{params: sig.Params().Len(), results: sig.Results().Len()}
+			}
+		}
+	}
+
+	return promoted
+}
+
+// embeddedType resolves an embedded alias.T, *alias.T, or alias.T[A] to T's
+// type. A concrete T is taken through its pointer, whose method set is the
+// wider one, because a fake is usually used by pointer.
+func (source underTest) embeddedType(field *ast.Field) (types.Type, bool) {
+	if len(field.Names) > 0 || source.alias == "" {
+		return nil, false
+	}
+
+	sel, isSel := typeBase(field.Type).(*ast.SelectorExpr)
+	if !isSel {
+		return nil, false
+	}
+
+	pkgIdent, isIdent := sel.X.(*ast.Ident)
+	if !isIdent || pkgIdent.Name != source.alias {
+		return nil, false
+	}
+
+	typeName, isType := source.pkg.Scope().Lookup(sel.Sel.Name).(*types.TypeName)
+	if !isType {
+		return nil, false
+	}
+
+	if types.IsInterface(typeName.Type()) {
+		return typeName.Type(), true
+	}
+
+	return types.NewPointer(typeName.Type()), true
+}
+
+// embeddedNames returns the embedded fields of a struct or interface that name
+// a type declared in this package, as T, *T, or a generic T[A]. Embedded types
+// of the package under test are resolved by embeddedMethods instead.
+func embeddedNames(fields *ast.FieldList) []string {
+	var names []string
+
+	for _, field := range fields.List {
+		if len(field.Names) > 0 {
+			continue
+		}
+
+		if name, isLocal := localTypeName(field.Type); isLocal {
+			names = append(names, name)
+		}
+	}
+
+	return names
+}
+
+func addInterfaceShapes(decl *testTypeDecl, methods *ast.FieldList) {
+	for _, field := range methods.List {
+		funcType, isFunc := field.Type.(*ast.FuncType)
+		if !isFunc {
+			continue
+		}
+
+		for _, name := range field.Names {
+			decl.methods[name.Name] = shapeOf(funcType)
+		}
+	}
+}
+
+func shapeOf(funcType *ast.FuncType) methodShape {
+	return methodShape{params: funcType.Params.NumFields(), results: funcType.Results.NumFields()}
+}
+
+// covers reports whether one non-interface type in the external test package
+// has every method of iface with the same name and the same number of
+// parameters and results. An interface with an unexported method is never
+// covered, since no type outside its package can declare that method.
+func (decls externalTestDecls) covers(iface *types.Interface) bool {
+	if hasUnexportedMethod(iface) {
+		return false
+	}
+
+	for name, decl := range decls {
+		if !decl.isIface && hasEveryMethod(iface, decls.methodSet(name, map[string]bool{})) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// methodSet gathers the methods name declares and those it gets from the
+// types it embeds, local or from the package under test. A declared method
+// shadows a promoted one, and seen stops a cycle of embeds.
+func (decls externalTestDecls) methodSet(name string, seen map[string]bool) map[string]methodShape {
+	decl := decls[name]
+	if decl == nil || seen[name] {
+		return nil
+	}
+
+	seen[name] = true
+	set := maps.Clone(decl.promoted)
+
+	if set == nil {
+		set = map[string]methodShape{}
+	}
+
+	for _, embedded := range decl.embeds {
+		maps.Copy(set, decls.methodSet(embedded, seen))
+	}
+
+	maps.Copy(set, decl.methods)
+
+	return set
+}
+
+func hasEveryMethod(iface *types.Interface, set map[string]methodShape) bool {
+	for method := range iface.Methods() {
+		sig, isSig := method.Type().(*types.Signature)
+		if !isSig {
+			return false
+		}
+
+		shape, found := set[method.Name()]
+		if !found || shape != (methodShape{params: sig.Params().Len(), results: sig.Results().Len()}) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func hasUnexportedMethod(iface *types.Interface) bool {
+	for method := range iface.Methods() {
+		if !method.Exported() {
+			return true
+		}
+	}
+
+	return false
+}

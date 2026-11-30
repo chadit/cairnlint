@@ -144,3 +144,36 @@ var (
 	_ IntSorter    = (*pkgFwd)(nil)
 	_ Closer       = (*solo)(nil)
 )
+
+// message is a status payload that does not implement error itself.
+type message struct{ text string }
+
+// Text returns the payload text.
+func (m *message) Text() string { return m.text }
+
+// statusErr must satisfy the predeclared error interface, which message does
+// not, so its forwarding Error stays.
+type statusErr struct{ msg *message }
+
+// Error is required by error.
+func (e *statusErr) Error() string { return e.msg.Text() }
+
+// Raw hands back the payload.
+func (e *statusErr) Raw() *message { return e.msg }
+
+// labeledErr holds a value that is itself an error, so the holder can go.
+type labeledErr struct {
+	inner error
+	n     int
+}
+
+// Error forwards to a value that implements error too.
+func (l *labeledErr) Error() string { return l.inner.Error() } // want `^\[agent\] method labeledErr\.Error only forwards its arguments to l\.inner\.Error`
+
+// Count does real work.
+func (l *labeledErr) Count() int { l.n++; return l.n }
+
+var (
+	_ error = (*statusErr)(nil)
+	_ error = (*labeledErr)(nil)
+)

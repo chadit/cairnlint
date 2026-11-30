@@ -25,13 +25,13 @@ func PrintLinters(out io.Writer) error {
 
 	for _, cat := range Categories() {
 		errw.printf("%s:\n", cat.Name)
-		writeAnalyzerRows(errw, cat.Analyzers, "")
+		writeAnalyzerRows(errw, cat.Analyzers)
 		errw.printf("\n")
 	}
 
 	if agents := AgentOnly(); len(agents) > 0 {
 		errw.printf("Agent-only (enable with --agent or auto-detected):\n")
-		writeAnalyzerRows(errw, agents, "")
+		writeAnalyzerRows(errw, agents)
 		errw.printf("\n")
 	}
 
@@ -49,9 +49,9 @@ func PrintLinters(out io.Writer) error {
 	return nil
 }
 
-func writeAnalyzerRows(errw *errWriter, list []*analysis.Analyzer, prefix string) {
+func writeAnalyzerRows(errw *errWriter, list []*analysis.Analyzer) {
 	for _, a := range list {
-		errw.printf("  %s\t%s%s\n", a.Name, prefix, firstLine(a.Doc))
+		errw.printf("  %s\t%s\n", a.Name, firstLine(a.Doc))
 	}
 }
 

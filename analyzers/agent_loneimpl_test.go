@@ -13,5 +13,5 @@ func TestAgentLoneImpl(t *testing.T) {
 	t.Parallel()
 
 	testdata := analysistest.TestData()
-	analysistest.Run(t, testdata, findAgentAnalyzer("agentloneimpl"), "agentloneimpl")
+	analysistest.Run(t, testdata, findAgentAnalyzer("agentloneimpl"), "agentloneimpl/...")
 }

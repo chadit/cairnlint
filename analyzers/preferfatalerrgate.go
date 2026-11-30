@@ -165,6 +165,26 @@ func errorsGateInfo(ifStmt *ast.IfStmt, info *types.Info) (types.Object, types.O
 	return nil, nil, false
 }
 
+// ifStmtErrorsCandidates returns the expressions in an if statement that may
+// hold the errors call: the RHS of an init assignment and the condition
+// (unwrapping a leading logical NOT).
+func ifStmtErrorsCandidates(ifStmt *ast.IfStmt) []ast.Expr {
+	var candidates []ast.Expr
+
+	if assign, isAssign := ifStmt.Init.(*ast.AssignStmt); isAssign {
+		candidates = append(candidates, assign.Rhs...)
+	}
+
+	cond := ifStmt.Cond
+	if unary, isUnary := cond.(*ast.UnaryExpr); isUnary && unary.Op == token.NOT {
+		cond = unary.X
+	}
+
+	candidates = append(candidates, cond)
+
+	return candidates
+}
+
 // addrOperandObject returns the object behind an `&x` address-of expression.
 func addrOperandObject(expr ast.Expr, info *types.Info) (types.Object, bool) {
 	unary, isUnary := expr.(*ast.UnaryExpr)

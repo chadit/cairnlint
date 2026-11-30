@@ -180,22 +180,38 @@ func receiverTypeName(funcDecl *ast.FuncDecl) (string, bool) {
 		return "", false
 	}
 
-	expr := funcDecl.Recv.List[0].Type
-	if star, isStar := expr.(*ast.StarExpr); isStar {
-		expr = star.X
-	}
+	return localTypeName(funcDecl.Recv.List[0].Type)
+}
 
-	// A generic receiver arrives as Type[T]; the name is the base expression.
-	if index, isIndex := expr.(*ast.IndexExpr); isIndex {
-		expr = index.X
-	}
-
-	ident, isIdent := expr.(*ast.Ident)
+// localTypeName returns the name of a type expression that names a type of
+// the current package, as T, *T, T[A], or T[A, B]. A type from another
+// package, written pkg.T, has no local name.
+func localTypeName(expr ast.Expr) (string, bool) {
+	ident, isIdent := typeBase(expr).(*ast.Ident)
 	if !isIdent {
 		return "", false
 	}
 
 	return ident.Name, true
+}
+
+// typeBase strips a pointer and any type arguments from a type expression,
+// leaving the T or pkg.T that names the type.
+func typeBase(expr ast.Expr) ast.Expr {
+	if star, isStar := expr.(*ast.StarExpr); isStar {
+		expr = star.X
+	}
+
+	// A generic type arrives as Type[T] or Type[A, B]; the name is the base
+	// expression.
+	switch index := expr.(type) {
+	case *ast.IndexExpr:
+		return index.X
+	case *ast.IndexListExpr:
+		return index.X
+	default:
+		return expr
+	}
 }
 
 // A body that branches, reshapes an argument, or handles an error is doing
@@ -339,11 +355,13 @@ func (index *passthroughIndex) requiredBy(wrapperType types.Type, method passthr
 }
 
 // interfacesByMethod indexes the named interfaces declared in the package and
-// in the packages it imports, standard library included, by method name. An
-// empty interface, a type-set constraint, and a generic interface require no
-// method a concrete type can be checked against, so they are left out.
+// in the packages it imports, standard library included, by method name. The
+// predeclared error lives in the universe scope, not in any package, so it is
+// added on its own. An empty interface, a type-set constraint, and a generic
+// interface require no method a concrete type can be checked against.
 func interfacesByMethod(pass *analysis.Pass) map[string][]*types.Interface {
 	byMethod := make(map[string][]*types.Interface)
+	addInterfaceMethods(byMethod, types.Universe.Lookup("error"))
 
 	for _, pkg := range append([]*types.Package{pass.Pkg}, pass.Pkg.Imports()...) {
 		for _, name := range pkg.Scope().Names() {

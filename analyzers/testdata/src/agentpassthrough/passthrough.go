@@ -76,3 +76,31 @@ type Single struct { // want `^\[agent\] type Single wraps one field and its onl
 func (s *Single) Sep() string {
 	return s.in.Sep()
 }
+
+// pairList has two type parameters and does real work in one method, so only
+// the forwarder is flagged.
+type pairList[K comparable, V any] struct {
+	in   *inner
+	seen map[K]V
+}
+
+// Sep forwards to the wrapped joiner.
+func (p *pairList[K, V]) Sep() string { // want `^\[agent\] method pairList\.Sep only forwards its arguments to p\.in\.Sep`
+	return p.in.Sep()
+}
+
+// Len reports how many entries have been seen.
+func (p *pairList[K, V]) Len() int {
+	return len(p.seen)
+}
+
+// PairSingle has two type parameters, one field, and one method that
+// forwards, so the type is flagged.
+type PairSingle[K comparable, V any] struct { // want `^\[agent\] type PairSingle wraps one field and its only method forwards`
+	in *inner
+}
+
+// Sep forwards to the wrapped joiner.
+func (s *PairSingle[K, V]) Sep() string {
+	return s.in.Sep()
+}

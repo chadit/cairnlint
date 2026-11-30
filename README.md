@@ -279,12 +279,29 @@ one implementation carries a generality nothing uses: the
 concrete type can go into the signature instead, which
 removes the interface, any compile-time assertion, and
 the indirection at every call site. The count is
-package-scoped, so an implementation elsewhere in the
-module is invisible here and the LLM checks before
-acting. The plain variant of a package that has
-`_test.go` files is skipped, because the augmented
-variant sees any test double and a double is what
-legitimately clears the finding.
+package-scoped, because the analysis runs one package at
+a time. The external test package (`package foo_test`)
+in the same directory is read without type checking,
+skipping files the build leaves out. A type there counts
+as a test double and clears the finding when it has every
+method of the interface with the same name and the same
+number of parameters and results. A method with matching
+counts but different types still counts. Methods the type
+gets by embedding count when the embedded type is
+declared in those same test files or belongs to the
+package under test, such as the interface itself. A type
+embedded from any other package is not followed, so the
+finding stays. So does a package where every file uses
+cgo, because the analysis then sees only generated copies
+in the build cache and finds no test files. An interface
+with an unexported method is never cleared this way,
+since no type outside its package can declare that
+method. Implementations in any other package are not
+counted. The message says what was and was not searched,
+and the LLM searches the module before acting. The plain
+variant of a package
+that has in-package `_test.go` files is skipped, because
+the augmented variant sees any double declared there.
 
 `agentpassthrough` flags methods whose body is a single
 call forwarding every parameter onward, and reports at
@@ -295,9 +312,10 @@ type implements declares that method and the inner value
 does not implement that interface, because the inner
 value cannot stand in for the wrapper. It is still
 reported when the inner value implements that interface
-too. The interfaces checked are the named ones
-declared in the package and in the packages it imports,
-the standard library included. Other thin forwarding is
+too. The interfaces checked are the predeclared `error`
+and the named ones declared in the package and in the
+packages it imports, the standard library included.
+Other thin forwarding is
 sometimes the point (an adapter at a package boundary),
 so the analyzer reports the shape and leaves the reason
 to the LLM.
@@ -623,7 +641,7 @@ is not. A literal passed straight to `WriteHeader`,
 | `noinlinemocks` | Inline `MockFoo` structs in tests |
 | `unattributedtodo` | Unowned TODO/FIXME/HACK/XXX |
 | `testcryptoinprod` | Test crypto packages in production code |
-| `redundanterrnilcheck` | Test `err == nil` assertion made redundant by a following `errors.Is`/`As`/`AsType` on the same `err` |
+| `redundanterrnilcheck` | Test `err == nil` assertion made redundant by a following `if` whose body or `else` branch always fails the test when `errors.Is`/`As`/`AsType` on the same `err` finds no match. It stays quiet when the follow-up's init writes `err`, when a `break` or `continue` comes before the failing call, and for negated combinations such as `!a && !b`, `!(a \|\| b)`, or `== false`. A helper that skips the test before the failing call is not seen, so that check is still reported |
 | `preferfatalerrgate` | Non-halting `t.Error` in an `errors.Is`/`As`/`AsType` assertion when `err` is used afterward (use `t.Fatal`) |
 | `signalhandling` | `main()` with server but no signal handling |
 | `nodotimport` | Dot imports (`import . "pkg"`) |
