@@ -1,10 +1,13 @@
 # Compiled binary
 cairnlint
 
+# Inputs and decision the CI release check writes
+/.autorelease/
+
 # The global gitignore excludes /.github/ and .golangci.yml, which silently
-# dropped this repo's dependabot.yml, its auto-merge workflow, and its lint
-# config: they existed on disk, were never committed, and so never reached
-# GitHub. CI was running golangci-lint with stock defaults as a result.
+# dropped this repo's workflows and its lint config: they existed on disk,
+# were never committed, and so never reached GitHub. CI was running
+# golangci-lint with stock defaults as a result.
 # Re-including them here keeps the toolchain config under version control.
 !/.github/
 !.golangci.yml

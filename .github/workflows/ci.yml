@@ -24,9 +24,8 @@ jobs:
     if: >-
       github.event_name != 'pull_request' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
-      (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
-      github.event.pull_request.author_association) ||
-      github.event.pull_request.user.login == 'dependabot[bot]')) ||
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
+      github.event.pull_request.author_association)) ||
       contains(github.event.pull_request.labels.*.name, 'ci-approved')
     runs-on: [self-hosted, linux, x64, cairnlint]
     timeout-minutes: 15
@@ -46,9 +45,8 @@ jobs:
     if: >-
       github.event_name != 'pull_request' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
-      (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
-      github.event.pull_request.author_association) ||
-      github.event.pull_request.user.login == 'dependabot[bot]')) ||
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
+      github.event.pull_request.author_association)) ||
       contains(github.event.pull_request.labels.*.name, 'ci-approved')
     runs-on: [self-hosted, linux, x64, cairnlint]
     timeout-minutes: 30
@@ -60,3 +58,92 @@ jobs:
       - name: Run tests and build
         run: |
           ./scripts/ci-container.sh run -- bash -c 'go test -race -count=1 ./... && go build -o cairnlint .'
+
+  # Runs only for a push to main. It starts a minor release when every commit
+  # since the last tag is the owner's, per scripts/autorelease, and holds
+  # otherwise. It runs the pushed commit's own scripts, so it catches another
+  # account's commit that slipped in but cannot stop one that rewrites the
+  # check: what gets merged is the boundary.
+  release-check:
+    name: Release check
+    needs: [lint, test]
+    if: github.event_name == 'push'
+    runs-on: [self-hosted, linux, x64, cairnlint]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      decision: ${{ steps.decide.outputs.decision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Counts from the tag git describe finds, the same tag the Release
+      # workflow bumps from. released_in is the first tag that already holds
+      # this commit, which a re-run of an older CI run finds.
+      - name: List commits since the last release
+        id: range
+        run: |
+          set -euo pipefail
+          if ! since=$(git describe --tags --abbrev=0 HEAD); then
+            echo "::error::no release tag is reachable from ${GITHUB_SHA}; cut the first release with the Release workflow"
+            exit 1
+          fi
+          released_in=$(git for-each-ref --contains HEAD --sort=v:refname --count=1 \
+            --format='%(refname:short)' refs/tags)
+          mkdir -p .autorelease
+          git rev-list "${since}..HEAD" > .autorelease/commits
+          {
+            echo "since=${since}"
+            echo "released_in=${released_in}"
+          } >> "$GITHUB_OUTPUT"
+
+      # The token passes by name, so it never shows in a process argument.
+      - name: Fetch commit accounts and pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ./scripts/ci-container.sh run --env GH_TOKEN --env GITHUB_API_URL --env GITHUB_REPOSITORY -- \
+            ./scripts/release-api.sh records .autorelease/commits .autorelease/records.json
+
+      # No token reaches this step. A hold prints its annotations and fails
+      # here, so start-release never runs.
+      - name: Decide release or hold
+        id: decide
+        env:
+          OWNER: ${{ github.repository_owner }}
+          SINCE: ${{ steps.range.outputs.since }}
+          RELEASED_IN: ${{ steps.range.outputs.released_in }}
+        run: |
+          ./scripts/ci-container.sh run -- go run ./scripts/autorelease \
+            -owner "${OWNER}" -since "${SINCE}" -released-in "${RELEASED_IN}" \
+            -input .autorelease/records.json -output .autorelease/decision
+          cat .autorelease/decision >> "$GITHUB_OUTPUT"
+
+  # The only job holding actions: write, which starting a workflow needs.
+  start-release:
+    name: Start release
+    needs: release-check
+    if: needs.release-check.outputs.decision == 'release'
+    runs-on: [self-hosted, linux, x64, cairnlint]
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Starts release.yml through the API instead of calling it as a reusable
+      # workflow, so it runs under its own concurrency group and releases
+      # exactly the commit release-check checked.
+      - name: Start the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ./scripts/ci-container.sh run --env GH_TOKEN --env GITHUB_API_URL --env GITHUB_REPOSITORY -- \
+            ./scripts/release-api.sh dispatch "${GITHUB_REF_NAME}" "${GITHUB_SHA}"

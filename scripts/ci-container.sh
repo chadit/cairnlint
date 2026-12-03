@@ -24,7 +24,7 @@ trap 'echo "E: ci-container.sh failed on line ${LINENO}" >&2' ERR
 #   --cpus N        cpu ceiling for the container (default: ${CI_CPUS:-4})
 #   --memory SIZE   memory ceiling (default: ${CI_MEMORY:-6g})
 #   --network MODE  container network: bridge, host, or none (default: bridge)
-#   --env NAME      pass one environment variable through from the caller
+#   --env NAME      pass one exported variable through; an unset one stays unset
 #
 # Environment:
 #   CI_RUNTIME      container runtime to use; auto-detected when unset
@@ -204,14 +204,22 @@ run_step() {
 		--env GIT_CONFIG_VALUE_0=/work
 	)
 
+	# A read-only .git keeps a step from planting a hook or config that a later
+	# job's checkout would run on the host with that job's token.
+	if [[ -e "${REPO_ROOT}/.git" ]]; then
+		args+=(--volume "${REPO_ROOT}/.git:/work/.git:ro,z")
+	fi
+
 	local mapping
 	while IFS= read -r mapping; do
 		args+=("$mapping")
 	done < <(id_args)
 
+	# The name alone makes the runtime read the value from its own environment,
+	# so a token never lands in this command's arguments, where ps shows it.
 	local name
 	for name in ${PASS_ENV[@]+"${PASS_ENV[@]}"}; do
-		args+=(--env "${name}=${!name-}")
+		args+=(--env "${name}")
 	done
 
 	# ensure_image just built the derived tag, and no registry has it to pull.
