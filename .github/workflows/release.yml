@@ -24,8 +24,9 @@ permissions: {}
 
 # One release at a time, manual or automatic, and a running release is never
 # cancelled. A newer waiting release replaces an older waiting one, bump type
-# included. The guard in "Compute next version" stops a run whose commit
-# another run already tagged.
+# included. The guard in "Compute next version" stops a run CI started when
+# another run already tagged its commit. A manual run always cuts the next
+# version.
 concurrency:
   group: release
   cancel-in-progress: false
@@ -70,9 +71,13 @@ jobs:
         env:
           BUMP: ${{ inputs.bump }}
         run: |
-          # A tag on HEAD means another run released this commit while this one
-          # waited. git describe's "no tag" error is the expected answer here.
-          if tag=$(git describe --exact-match --tags HEAD 2>/dev/null); then
+          # CI starts its releases as github-actions[bot]. A tag on HEAD in such
+          # a run means another run released this commit while this one waited.
+          # A manual run is the owner asking for the next version, so it skips
+          # the guard. git describe's "no tag" error is the expected answer
+          # here.
+          if [ "${GITHUB_ACTOR}" = "github-actions[bot]" ] &&
+            tag=$(git describe --exact-match --tags HEAD 2>/dev/null); then
             echo "::error::$(git rev-parse --short HEAD) is already released as ${tag}"
             exit 1
           fi
