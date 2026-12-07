@@ -1,0 +1,11 @@
+package dotimport
+
+// Quiet: dot_test.go calls it without a qualifier.
+func SetTestHook(hook func()) {
+	testHook = hook
+}
+
+// Reported: the dot import does not name it anywhere.
+func ResetHooks() { // want `^func ResetHooks in a _test\.go file is never read by the package's tests; delete it$`
+	testHook = nil
+}

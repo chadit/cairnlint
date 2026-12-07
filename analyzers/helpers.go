@@ -45,6 +45,7 @@ const (
 	goMethodName    = "Go"
 	fuzzPrefix      = "Fuzz"
 	testPrefix      = "Test"
+	testMainName    = "TestMain"
 	containsFunc    = "Contains"
 	errorName       = "Error"
 	isFunc          = "Is"

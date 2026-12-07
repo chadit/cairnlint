@@ -112,6 +112,7 @@ func Categories() []Category {
 				namedResultUseAnalyzer(),
 				paramLimitAnalyzer(),
 				singleCallWrapperAnalyzer(),
+				unreadNameAnalyzer(),
 			},
 		},
 		{
