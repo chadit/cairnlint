@@ -34,7 +34,7 @@ concurrency:
 jobs:
   validate:
     name: Validate
-    runs-on: [self-hosted, linux, x64, cairnlint]
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
@@ -53,7 +53,7 @@ jobs:
   release:
     name: Release
     needs: validate
-    runs-on: [self-hosted, linux, x64, cairnlint]
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: write
@@ -108,17 +108,23 @@ jobs:
             exit 1
           fi
 
-      # The runner host's global git config supplies the identity and signs
-      # tags with its GPG key, so no bot identity is set here: an email with no
-      # matching secret key makes the signed tag fail.
+      # The tagger and signing key come from secrets so the public file and log
+      # carry no email. The key's GnuPG home is deleted when the step exits.
       # The token goes through GIT_CONFIG_* env so it stays out of argv and
       # out of any config file on the runner host.
       - name: Create tag
         env:
           TAG: ${{ steps.version.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
+          GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
+          GIT_COMMITTER_NAME: ${{ secrets.RELEASE_TAGGER_NAME }}
+          GIT_COMMITTER_EMAIL: ${{ secrets.RELEASE_TAGGER_EMAIL }}
         run: |
-          git tag -a "${TAG}" -m "Release ${TAG}"
+          GNUPGHOME=$(mktemp -d "${RUNNER_TEMP}/gnupg.XXXXXX")
+          export GNUPGHOME
+          trap 'gpgconf --kill gpg-agent; rm -rf "${GNUPGHOME}"' EXIT
+          printf '%s\n' "${GPG_PRIVATE_KEY}" | gpg --batch --quiet --import
+          git tag -s "${TAG}" -m "Release ${TAG}"
           auth=$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\n')
           GIT_CONFIG_COUNT=1 \
             GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
@@ -137,7 +143,7 @@ jobs:
             GOOS=darwin GOARCH=arm64 go build -o dist/cairnlint-darwin-arm64 .
           '
 
-      - name: Create GitHub release # zizmor: ignore[superfluous-actions] runner host has no gh and jobs install nothing on it
+      - name: Create GitHub release # zizmor: ignore[superfluous-actions] kept from the self-hosted setup, where the runner had no gh
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ steps.version.outputs.tag }}

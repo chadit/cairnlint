@@ -4,7 +4,8 @@ trap 'echo "E: release-api.sh failed on line ${LINENO}" >&2' ERR
 
 # release-api.sh - the GitHub API calls CI's release check makes.
 #
-# CI runs it inside the CI container, because the runner host has no gh or jq.
+# CI runs it inside the CI container, kept from the self-hosted setup, where
+# the runner had no gh or jq.
 # The token reaches curl through a file descriptor, so it never appears in a
 # process argument.
 #

@@ -1,8 +1,8 @@
 name: CI
 
-# Runs on the self-hosted fleet. Every step that touches repository content
+# Runs on GitHub-hosted runners. Every step that touches repository content
 # runs inside a container started for that step and removed when it ends, so a
-# job installs no tooling and leaves nothing on the runner host.
+# job installs no tooling on the runner.
 
 on:
   push:
@@ -27,7 +27,7 @@ jobs:
       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
       github.event.pull_request.author_association)) ||
       contains(github.event.pull_request.labels.*.name, 'ci-approved')
-    runs-on: [self-hosted, linux, x64, cairnlint]
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -48,7 +48,7 @@ jobs:
       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
       github.event.pull_request.author_association)) ||
       contains(github.event.pull_request.labels.*.name, 'ci-approved')
-    runs-on: [self-hosted, linux, x64, cairnlint]
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,7 +68,7 @@ jobs:
     name: Release check
     needs: [lint, test]
     if: github.event_name == 'push'
-    runs-on: [self-hosted, linux, x64, cairnlint]
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
@@ -128,7 +128,7 @@ jobs:
     name: Start release
     needs: release-check
     if: needs.release-check.outputs.decision == 'release'
-    runs-on: [self-hosted, linux, x64, cairnlint]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read

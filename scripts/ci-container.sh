@@ -5,8 +5,8 @@ trap 'echo "E: ci-container.sh failed on line ${LINENO}" >&2' ERR
 # ci-container.sh - run one CI step inside a throwaway container.
 #
 # Starts a container from the pinned CI image, runs the given command against a
-# bind-mounted checkout, and removes the container. Works the same on a
-# self-hosted runner and on a developer machine, macOS included.
+# bind-mounted checkout, and removes the container. Works the same on a CI
+# runner and on a developer machine, macOS included.
 #
 # Usage:
 #   scripts/ci-container.sh run [options] -- COMMAND [ARG...]
@@ -65,8 +65,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# detect_runtime prints the container runtime to drive, preferring podman
-# because that is what the runner hosts install.
+# detect_runtime prints the container runtime to drive. Podman comes first
+# because the self-hosted runners this was written for had it; docker is the
+# fallback.
 detect_runtime() {
 	if [[ -n "${CI_RUNTIME:-}" ]]; then
 		printf '%s\n' "$CI_RUNTIME"
