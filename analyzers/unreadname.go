@@ -160,11 +160,13 @@ func (reads *nameReads) readOtherFiles(dir string) error {
 
 // isRealTestFile reads the unadjusted name, because a //line directive can
 // point a generated file at a source with another name. Under go vet a file
-// outside dir is an -overlay replacement, whose name says nothing about the
-// file it replaces.
+// outside dir, or one Go never loads because its name starts with _ or ., is
+// an -overlay replacement, whose name says nothing about the file it replaces.
 func isRealTestFile(pass *analysis.Pass, file *ast.File, dir string) bool {
 	path := pass.Fset.File(file.FileStart).Name()
-	if vetToolMode() && filepath.Dir(path) != dir {
+	base := filepath.Base(path)
+
+	if vetToolMode() && (filepath.Dir(path) != dir || strings.HasPrefix(base, "_") || strings.HasPrefix(base, ".")) {
 		return false
 	}
 

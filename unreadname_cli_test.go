@@ -203,17 +203,28 @@ func TestHook(t *testing.T) { hook.SetHook() }
 
 	// A replacement named hook_test.go keeps the production file it replaces
 	// out of the test-only check, since the vet config has no logical name.
-	cases := []struct{ replaced, replacementName string }{
+	// One beside the package named _buffer_test.go does too, since Go never
+	// loads a file whose name starts with _ as part of the package.
+	cases := []struct {
+		replaced, replacementName string
+		besidePackage             bool
+	}{
 		{replaced: hookFile, replacementName: hookFile},
 		{replaced: hookExportFile, replacementName: hookExportFile},
 		{replaced: hookFile, replacementName: "hook_test.go"},
+		{replaced: hookFile, replacementName: "_buffer_test.go", besidePackage: true},
 	}
 
 	for _, testCase := range cases {
 		t.Run(testCase.replaced+" as "+testCase.replacementName, func(t *testing.T) {
 			t.Parallel()
 
-			replacement := filepath.Join(t.TempDir(), testCase.replacementName)
+			replacementDir := t.TempDir()
+			if testCase.besidePackage {
+				replacementDir = root
+			}
+
+			replacement := filepath.Join(replacementDir, testCase.replacementName)
 			if err := os.WriteFile(replacement, []byte(sources[testCase.replaced]), 0o600); err != nil {
 				t.Fatal(err)
 			}
