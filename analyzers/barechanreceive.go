@@ -64,12 +64,31 @@ func runBareChanReceive(pass *analysis.Pass) (any, error) {
 // chanOp is a send, close, or receive on a channel named by an identifier.
 // pos is where it is written. at is where it runs in source order: after its
 // operands for a send or close, and at the select's start for a receive in a
-// select case operand. bare marks a receive outside a select case.
+// select case operand. seq orders the receives that share one select's start
+// the way Go evaluates them. bare marks a receive outside a select case.
 type chanOp struct {
 	obj  types.Object
 	pos  token.Pos
 	at   token.Pos
+	seq  int
 	bare bool
+}
+
+// runsBefore reports whether op runs before other, using seq to order the
+// receives that share one select's start.
+func (op chanOp) runsBefore(other chanOp) bool {
+	if op.at != other.at {
+		return op.at < other.at
+	}
+
+	return op.seq < other.seq
+}
+
+// selectEntry is when a receive in a select case operand runs: on entering
+// the select at at, as the seq-th such receive in source order.
+type selectEntry struct {
+	at  token.Pos
+	seq int
 }
 
 // startedGoroutine is a go statement whose function literal sends on the
@@ -85,7 +104,8 @@ type bareReceiveFacts struct {
 	locals     map[types.Object]bool
 	fired      map[types.Object]token.Pos
 	selectRecv map[*ast.UnaryExpr]bool
-	enterAt    map[*ast.UnaryExpr]token.Pos
+	enterAt    map[*ast.UnaryExpr]selectEntry
+	deferred   map[*ast.CallExpr]bool
 	info       *types.Info
 	goroutines []startedGoroutine
 	receives   []chanOp
@@ -99,7 +119,8 @@ func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 		locals:     map[types.Object]bool{},
 		fired:      map[types.Object]token.Pos{},
 		selectRecv: map[*ast.UnaryExpr]bool{},
-		enterAt:    map[*ast.UnaryExpr]token.Pos{},
+		enterAt:    map[*ast.UnaryExpr]selectEntry{},
+		deferred:   map[*ast.CallExpr]bool{},
 		info:       info,
 	}
 
@@ -140,7 +161,15 @@ func (bf *bareReceiveFacts) record(node ast.Node) {
 			// happens before the send.
 			bf.bodyFires = append(bf.bodyFires, chanOp{obj: obj, pos: typed.Pos(), at: typed.End()})
 		}
+	case *ast.DeferStmt:
+		// A deferred close runs only once the function returns, and a blocked
+		// receive keeps it from returning.
+		bf.deferred[typed.Call] = true
 	case *ast.CallExpr:
+		if bf.deferred[typed] {
+			return
+		}
+
 		if obj := closedChan(typed, bf.info); obj != nil {
 			bf.bodyFires = append(bf.bodyFires, chanOp{obj: obj, pos: typed.Pos(), at: typed.End()})
 		}
@@ -152,6 +181,8 @@ func (bf *bareReceiveFacts) record(node ast.Node) {
 // evaluates every case operand on entering the select, before any case
 // communicates.
 func (bf *bareReceiveFacts) recordSelect(stmt *ast.SelectStmt) {
+	seq := 0
+
 	for _, clause := range stmt.Body.List {
 		comm, isComm := clause.(*ast.CommClause)
 		if !isComm {
@@ -165,7 +196,8 @@ func (bf *bareReceiveFacts) recordSelect(stmt *ast.SelectStmt) {
 		for _, operand := range caseOperands(comm.Comm) {
 			ast.Inspect(operand, func(node ast.Node) bool {
 				if recv, isRecv := node.(*ast.UnaryExpr); isRecv && recv.Op == token.ARROW {
-					bf.enterAt[recv] = stmt.Pos()
+					seq++
+					bf.enterAt[recv] = selectEntry{at: stmt.Pos(), seq: seq}
 				}
 
 				return true
@@ -182,26 +214,31 @@ func (bf *bareReceiveFacts) recordReceive(expr *ast.UnaryExpr) {
 		return
 	}
 
-	at, entered := bf.enterAt[expr]
+	entry, entered := bf.enterAt[expr]
 	if !entered {
-		at = expr.Pos()
+		entry = selectEntry{at: expr.Pos()}
 	}
 
-	bf.receives = append(bf.receives, chanOp{obj: obj, pos: expr.Pos(), at: at, bare: !bf.selectRecv[expr]})
+	bf.receives = append(bf.receives, chanOp{
+		obj:  obj,
+		pos:  expr.Pos(),
+		at:   entry.at,
+		seq:  entry.seq,
+		bare: !bf.selectRecv[expr],
+	})
 }
 
 // recordGoroutine notes the channels a go statement's function literal sends
-// on, and marks as fired each channel it sends on or closes before its first
-// return, since a return ahead of that statement can skip it. The go
-// statement's end is kept as the launch, because a goroutine only helps a
-// receive when it starts before that receive.
+// on, and marks as fired each channel it sends on or closes when no return
+// that can end the function holding it comes first, since that return can
+// skip it. The go statement's end is kept as the launch, because a goroutine
+// only helps a receive when it starts before that receive.
 func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	lit, isLit := ast.Unparen(stmt.Call.Fun).(*ast.FuncLit)
 	if !isLit {
 		return
 	}
 
-	firstReturn := firstReturnPos(lit.Body)
 	started := startedGoroutine{end: stmt.End()}
 	passed := passedArgs(stmt, lit, bf.info)
 
@@ -217,8 +254,8 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 
 	// The earliest launch wins, since a receive only needs one goroutine
 	// started before it.
-	markFired := func(channel types.Object, pos token.Pos) {
-		if pos >= firstReturn {
+	markFired := func(channel types.Object, pos, bound token.Pos) {
+		if pos >= bound {
 			return
 		}
 
@@ -227,17 +264,15 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 		}
 	}
 
-	ast.Inspect(lit.Body, func(node ast.Node) bool {
+	inspectBounded(lit.Body, lit.Body.End(), func(node ast.Node, bound token.Pos) {
 		if ch := reached(sentChan(node, bf.info)); ch != nil {
 			started.sends = append(started.sends, ch)
-			markFired(ch, node.Pos())
+			markFired(ch, node.Pos(), bound)
 		}
 
 		if ch := reached(closedChan(node, bf.info)); ch != nil {
-			markFired(ch, node.Pos())
+			markFired(ch, node.Pos(), bound)
 		}
-
-		return true
 	})
 
 	bf.goroutines = append(bf.goroutines, started)
@@ -281,7 +316,7 @@ func (bf *bareReceiveFacts) unreadResult(recv chanOp) types.Object {
 // statement and recv.
 func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, recv chanOp) types.Object {
 	for _, result := range started.sends {
-		if result != recv.obj && bf.locals[result] && !bf.receivedBetween(result, started.end, recv.at) {
+		if result != recv.obj && bf.locals[result] && !bf.receivedBetween(result, started.end, recv) {
 			return result
 		}
 	}
@@ -290,10 +325,11 @@ func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, recv chanOp) t
 }
 
 // receivedBetween reports whether the body receives from obj, in a select
-// case, a range, or a bare receive, after from and before until.
-func (bf *bareReceiveFacts) receivedBetween(obj types.Object, from, until token.Pos) bool {
+// case, a range, or a bare receive, after from and before the receive until
+// runs. Receives in one select's case operands run in source order.
+func (bf *bareReceiveFacts) receivedBetween(obj types.Object, from token.Pos, until chanOp) bool {
 	return slices.ContainsFunc(bf.receives, func(recv chanOp) bool {
-		return recv.obj == obj && recv.at > from && recv.at < until
+		return recv.obj == obj && recv.at > from && recv.runsBefore(until)
 	})
 }
 
@@ -348,18 +384,14 @@ func passedArgs(stmt *ast.GoStmt, lit *ast.FuncLit, info *types.Info) map[types.
 	return passed
 }
 
-// assignedObjects returns the objects an assignment in body writes to.
+// assignedObjects returns the objects body writes to, through an assignment
+// or a range that assigns its key or value to existing variables.
 func assignedObjects(body *ast.BlockStmt, info *types.Info) map[types.Object]bool {
 	assigned := map[types.Object]bool{}
 
 	ast.Inspect(body, func(node ast.Node) bool {
-		assign, isAssign := node.(*ast.AssignStmt)
-		if !isAssign {
-			return true
-		}
-
-		for _, lhs := range assign.Lhs {
-			if obj, _ := identObject(lhs, info); obj != nil {
+		for _, target := range assignedExprs(node) {
+			if obj, _ := identObject(target, info); obj != nil {
 				assigned[obj] = true
 			}
 		}
@@ -370,13 +402,33 @@ func assignedObjects(body *ast.BlockStmt, info *types.Info) map[types.Object]boo
 	return assigned
 }
 
-// firstReturnPos returns the position of the first return statement at any
-// depth in body, nested function literals included, or the end of body when
-// it has none.
-func firstReturnPos(body *ast.BlockStmt) token.Pos {
+// assignedExprs returns the expressions node writes to when it is an
+// assignment or a range with =, which reuses existing variables where := would
+// declare new ones.
+func assignedExprs(node ast.Node) []ast.Expr {
+	switch typed := node.(type) {
+	case *ast.AssignStmt:
+		return typed.Lhs
+	case *ast.RangeStmt:
+		if typed.Tok == token.ASSIGN {
+			return []ast.Expr{typed.Key, typed.Value}
+		}
+	}
+
+	return nil
+}
+
+// ownFirstReturn returns the position of the first return in body that ends
+// body's own function, or the end of body when it has none. A return in a
+// nested function literal ends that literal instead.
+func ownFirstReturn(body *ast.BlockStmt) token.Pos {
 	first := body.End()
 
 	ast.Inspect(body, func(node ast.Node) bool {
+		if _, isLit := node.(*ast.FuncLit); isLit {
+			return false
+		}
+
 		if ret, isReturn := node.(*ast.ReturnStmt); isReturn && ret.Pos() < first {
 			first = ret.Pos()
 		}
@@ -385,6 +437,26 @@ func firstReturnPos(body *ast.BlockStmt) token.Pos {
 	})
 
 	return first
+}
+
+// inspectBounded calls visit on each node in body and in the function
+// literals nested in it, with bound set to the first return that can end
+// the function holding that node, or the enclosing function's bound when
+// that comes first.
+func inspectBounded(body *ast.BlockStmt, bound token.Pos, visit func(node ast.Node, bound token.Pos)) {
+	bound = min(bound, ownFirstReturn(body))
+
+	ast.Inspect(body, func(node ast.Node) bool {
+		if nested, isLit := node.(*ast.FuncLit); isLit {
+			inspectBounded(nested.Body, bound, visit)
+
+			return false
+		}
+
+		visit(node, bound)
+
+		return true
+	})
 }
 
 // caseOperands returns the expressions a select case evaluates on entering
@@ -431,7 +503,7 @@ func receivedChan(expr *ast.UnaryExpr, info *types.Info) types.Object {
 		return nil
 	}
 
-	obj, _ := identObject(expr.X, info)
+	obj, _ := identObject(ast.Unparen(expr.X), info)
 
 	return obj
 }

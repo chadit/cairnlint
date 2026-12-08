@@ -321,3 +321,106 @@ func TestPassesBodyClosesHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Flagged: the deferred close runs only when the test returns, and the
+// receive keeps it from returning.
+func TestReportedDeferredClose(t *testing.T) {
+	held := make(chan struct{})
+	defer close(held)
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: Go evaluates the case operands in source order, so the select
+// reads done before it waits on held.
+func TestPassesSelectOperandsInSourceOrder(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	errs := make(chan error, resultSlots)
+	sink := make(chan struct{}, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	select {
+	case errs <- <-done:
+	case sink <- <-held:
+	}
+}
+
+// Flagged: the range points ch at each channel in others, so the close never
+// reaches held.
+func TestReportedParameterReassignedByRange(t *testing.T) {
+	held := make(chan struct{})
+	others := []chan struct{}{make(chan struct{})}
+	done := make(chan error, resultSlots)
+	go func(ch chan<- struct{}) {
+		for _, ch = range others {
+			close(ch)
+		}
+		done <- serve()
+	}(held)
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: parentheses around the channel still name held.
+func TestReportedParenthesizedChannel(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	<-(held) // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the return in the callback ends the callback, not the
+// goroutine, so the goroutine always closes started.
+func TestPassesReturnInsideCallback(t *testing.T) {
+	started := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func() {
+		err := run(func() {
+			if handshake() != nil {
+				return
+			}
+			ping()
+		})
+		close(started)
+		done <- err
+	}()
+	<-started
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the callback can return before it closes held.
+func TestReportedReturnInsideCallbackSkipsClose(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- run(func() {
+			if handshake() != nil {
+				return
+			}
+			close(held)
+		})
+	}()
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
