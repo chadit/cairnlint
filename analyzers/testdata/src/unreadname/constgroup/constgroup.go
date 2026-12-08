@@ -6,7 +6,7 @@ package constgroup
 // Reported: the workers key is left over once the chunk key is read.
 const (
 	configKeyRangeFetchChunk   = "RangeFetch.Chunk"
-	configKeyRangeFetchWorkers = "RangeFetch.Workers" // want `^constant configKeyRangeFetchWorkers is never read; staticcheck's unused keeps it because another constant in its group is used, so delete it$`
+	configKeyRangeFetchWorkers = "RangeFetch.Workers" // want `^constant configKeyRangeFetchWorkers is never read; delete it$`
 )
 
 // ChunkKey returns the config key for the range fetch chunk size.
@@ -18,11 +18,11 @@ func ChunkKey() string {
 // nothing in the package reads it.
 const (
 	MaxRetries     = 3
-	defaultBackoff = 250 // want `^constant defaultBackoff is never read; staticcheck's unused keeps it because another constant in its group is used, so delete it$`
+	defaultBackoff = 250 // want `^constant defaultBackoff is never read; delete it$`
 )
 
 // Reported: unused links the names of one spec even outside parentheses.
-const pageSize, pageLimit = 50, 500 // want `^constant pageLimit is never read; staticcheck's unused keeps it because another constant in its group is used, so delete it$`
+const pageSize, pageLimit = 50, 500 // want `^constant pageLimit is never read; delete it$`
 
 // PageSize returns the page size.
 func PageSize() int {
@@ -132,17 +132,22 @@ func RegionHeader() string {
 const (
 	shardBits   = 6
 	shardLimit  = 64
-	shardMask   = 63 // want `^constant shardMask is never read; staticcheck's unused keeps it because another constant in its group is used, so delete it$`
+	shardMask   = 63 // want `^constant shardMask is never read; delete it$`
 	café        = 7
 	shardStride = 2
 )
 
-// shardShift, shardSeed, and shardStep are written in shard.s.
+// shardShift, shardSeed, shardStep, shardLevels, and shardSpan are written
+// in shard.s.
 func shardShift() uint
 
 func shardSeed() uint
 
 func shardStep() uint
+
+func shardLevels() uint
+
+func shardSpan() uint
 
 // Shards returns the shard count, its shift, and its seed.
 func Shards() (int, uint, uint) {
@@ -165,3 +170,33 @@ const (
 
 // Quiet: Limit's value reads width, even though both names share one spec.
 const width, Limit = 4, width + 1
+
+// Code carries a type argument that a constant's type can compute from iota.
+type Code[T any] int
+
+// Quiet: Op's type reads iota, so deleting reserved would change Op's type
+// from Code[[1]byte] to Code[[0]byte].
+const (
+	reserved                  = 0
+	Op       Code[[iota]byte] = 1
+)
+
+// Reported: aliasCopy reads aliasBase, but nothing reads aliasCopy.
+const (
+	aliasBase = 1
+	aliasCopy = aliasBase // want `^constant aliasCopy is never read; delete it$`
+)
+
+// Quiet for shardDepth: shard.h includes include/shard_depth.h by its path
+// from the package directory, and shard.s reads the DEPTH it defines. Quiet
+// for shardWidth: shard.s reads WIDTH from shard.hpp.
+const (
+	MaxShards  = 128
+	shardDepth = 3
+	shardWidth = 5
+)
+
+// ShardLayout returns the shard tree depth and the width of each level.
+func ShardLayout() (uint, uint) {
+	return shardLevels(), shardSpan()
+}

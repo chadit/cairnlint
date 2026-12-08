@@ -17,9 +17,10 @@ import (
 // TestUnreadName verifies unreadname flags an unread unexported constant
 // whose group unused keeps alive, and unread _test.go names. Reads from
 // external test packages by any import name, escaped path, or dot import,
-// from .s, .h, or other-build files, sibling initializers, or //go:linkname
-// keep names quiet, as do iota groups, test entry points, benchmark or
-// function literal stores, and plain-variant tests.
+// from .s files, headers the assembly includes, or other-build files,
+// sibling initializers, or //go:linkname keep names quiet, as do iota
+// groups, test entry points, benchmark or function literal stores, and
+// plain-variant tests.
 func TestUnreadName(t *testing.T) {
 	t.Parallel()
 

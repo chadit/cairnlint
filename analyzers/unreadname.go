@@ -2,14 +2,17 @@ package analyzers
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"go/types"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"text/scanner"
 	"unicode"
@@ -129,7 +132,7 @@ func (reads *nameReads) candidates() []nameGroup {
 // readOtherFiles collects the reads in files the pass does not type-check:
 // assembly, other build variants, and sibling tests.
 func (reads *nameReads) readOtherFiles(dir string) error {
-	asm, err := asmConstReads(reads.pass)
+	asm, err := asmConstReads(reads.pass, dir)
 	if err != nil {
 		return err
 	}
@@ -214,33 +217,74 @@ func plainAssignmentLHS(node ast.Node) []ast.Expr {
 }
 
 // asmConstReads takes the .s files another GOARCH assembles too, since they
-// can read a constant this build never does, and the .h headers they can
-// include, since a #define there can name a const_ constant. A file the pass
-// cannot read is an error, because skipping it would report the constants it
-// reads.
-func asmConstReads(pass *analysis.Pass) (map[string]bool, error) {
+// can read a constant this build never does, and every header they include,
+// since a #define there can name a const_ constant. The assembler runs in the
+// package directory and opens a quoted include from there first, so a nested
+// header or a .hpp one resolves against dir. A file that cannot be read is an
+// error, because skipping it would report the constants it reads.
+func asmConstReads(pass *analysis.Pass, dir string) (map[string]bool, error) {
 	names := make(map[string]bool)
+	listed := slices.Concat(pass.OtherFiles, pass.IgnoredFiles)
+	pending := slices.DeleteFunc(slices.Clone(listed), func(path string) bool { return filepath.Ext(path) != ".s" })
+	seen := make(map[string]bool)
 
-	for _, path := range slices.Concat(pass.OtherFiles, pass.IgnoredFiles) {
-		if ext := filepath.Ext(path); ext != ".s" && ext != ".h" {
+	for len(pending) > 0 {
+		path := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+
+		// Headers can include each other, so a cycle would never drain.
+		if seen[path] {
 			continue
 		}
 
-		content, err := pass.ReadFile(path)
+		seen[path] = true
+
+		content, err := readAsmFile(pass, listed, path)
 		if err != nil {
-			return nil, fmt.Errorf("reading %s: %w", path, err)
+			return nil, err
 		}
 
-		addAsmConstReads(names, content)
+		for _, include := range addAsmConstReads(names, content) {
+			pending = append(pending, filepath.Join(dir, include))
+		}
 	}
 
 	return names, nil
 }
 
+// readAsmFile reads a listed file through the pass, which keeps the driver's
+// overlays and rejects any path it did not list. An include missing from the
+// package directory comes from the assembler's -I path, such as go_asm.h in
+// the object directory or textflag.h in GOROOT, so it adds no read.
+func readAsmFile(pass *analysis.Pass, listed []string, path string) ([]byte, error) {
+	isListed := slices.Contains(listed, path)
+
+	readFile := os.ReadFile
+	if isListed {
+		readFile = pass.ReadFile
+	}
+
+	content, err := readFile(path)
+
+	switch {
+	case err == nil:
+		return content, nil
+	case !isListed && errors.Is(err, fs.ErrNotExist):
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("reading %s: %w", path, err)
+	}
+}
+
 // addAsmConstReads scans identifier tokens the way the assembler does, so a
-// const_ name in a comment reads nothing and a non-ASCII name stays whole.
-func addAsmConstReads(names map[string]bool, content []byte) {
-	var scan scanner.Scanner
+// const_ name in a comment reads nothing and a non-ASCII name stays whole. It
+// returns the names the file's #include lines give.
+func addAsmConstReads(names map[string]bool, content []byte) []string {
+	var (
+		scan                 scanner.Scanner
+		includes             []string
+		twoBefore, oneBefore string
+	)
 
 	scan.Init(bytes.NewReader(content))
 	scan.Mode = scanner.ScanChars | scanner.ScanFloats | scanner.ScanIdents | scanner.ScanInts |
@@ -249,10 +293,19 @@ func addAsmConstReads(names map[string]bool, content []byte) {
 	scan.Error = func(*scanner.Scanner, string) {}
 
 	for tok := scan.Scan(); tok != scanner.EOF; tok = scan.Scan() {
-		if name, found := strings.CutPrefix(scan.TokenText(), asmConstPrefix); found && tok == scanner.Ident {
+		text := scan.TokenText()
+		if name, found := strings.CutPrefix(text, asmConstPrefix); found && tok == scanner.Ident {
 			names[name] = true
 		}
+
+		if include, err := strconv.Unquote(text); err == nil && tok == scanner.String && twoBefore == "#" && oneBefore == "include" {
+			includes = append(includes, include)
+		}
+
+		twoBefore, oneBefore = oneBefore, text
 	}
+
+	return includes
 }
 
 // isAsmIdentRune follows cmd/asm, where a middle dot and a division slash
@@ -356,7 +409,7 @@ func (reads *nameReads) scanSiblingTests(dir string, seen map[string]bool) error
 func (reads *nameReads) parseGoReads(path string, src any) error {
 	pkg := reads.pass.Pkg
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, path, src, parser.SkipObjectResolution)
+	file, err := parser.ParseFile(fset, path, src, parser.SkipObjectResolution|parser.ParseComments)
 
 	// An excluded generator can belong to another package entirely.
 	if file != nil && file.Name.Name != "" && file.Name.Name != pkg.Name() && file.Name.Name != pkg.Name()+"_test" {
@@ -366,6 +419,8 @@ func (reads *nameReads) parseGoReads(path string, src any) error {
 	if err != nil {
 		return fmt.Errorf("parsing %s: %w", path, err)
 	}
+
+	reads.addLinknameTargets(file)
 
 	if file.Name.Name == pkg.Name() {
 		addIdents(reads.unloaded, file, nil)
@@ -438,6 +493,30 @@ func addLinknamed(names map[string]bool, group *ast.CommentGroup) {
 		if fields := strings.Fields(comment.Text); len(fields) >= 2 && fields[0] == "//go:linkname" {
 			names[fields[1]] = true
 		}
+	}
+}
+
+// addLinknameTargets records each name a two-name //go:linkname directive
+// pulls from this package. The pull links even when the target is unexported
+// and carries no directive of its own, since that directive is optional.
+func (reads *nameReads) addLinknameTargets(file *ast.File) {
+	for _, group := range file.Comments {
+		for _, comment := range group.List {
+			reads.addLinknameTarget(comment.Text)
+		}
+	}
+}
+
+// A method target such as pkg.(*T).m leaves more than an identifier after
+// the package path, so it names no package-level name.
+func (reads *nameReads) addLinknameTarget(text string) {
+	fields := strings.Fields(text)
+	if len(fields) != 3 || fields[0] != "//go:linkname" {
+		return
+	}
+
+	if name, found := strings.CutPrefix(fields[2], reads.pass.Pkg.Path()+"."); found && token.IsIdentifier(name) {
+		reads.linknamed[name] = true
 	}
 }
 
@@ -517,7 +596,7 @@ func (reads *nameReads) checkConstRun(consts []declaredName) {
 
 	for _, name := range consts {
 		if !reads.keptByUnused(name) {
-			reads.pass.Reportf(name.ident.Pos(), "constant %s is never read; staticcheck's unused keeps it because another constant in its group is used, so delete it", name.ident.Name)
+			reads.pass.Reportf(name.ident.Pos(), "constant %s is never read; delete it", name.ident.Name)
 		}
 	}
 }
@@ -676,21 +755,25 @@ func (reads *nameReads) packageObject(ident *ast.Ident) types.Object {
 	return obj
 }
 
-// repeatsValues reports whether a const group uses iota or repeats a value
-// implicitly. Such a group enumerates a sequence, and deleting an unread
-// member would shift or change the values of the members after it.
+// repeatsValues reports whether a const group uses iota in a value or a
+// type, or repeats a value implicitly. Such a group enumerates a sequence,
+// and deleting an unread member would shift or change the values or types of
+// the members after it.
 func (reads *nameReads) repeatsValues(genDecl *ast.GenDecl) bool {
 	return slices.ContainsFunc(genDecl.Specs, func(spec ast.Spec) bool {
 		valueSpec, isValue := spec.(*ast.ValueSpec)
 
-		return isValue && (len(valueSpec.Values) == 0 || slices.ContainsFunc(valueSpec.Values, reads.usesIota))
+		return isValue && (len(valueSpec.Values) == 0 || reads.usesIota(valueSpec))
 	})
 }
 
-func (reads *nameReads) usesIota(expr ast.Expr) bool {
+// The type checker sets iota before it checks a constant's explicit type, so
+// the type can read iota as well as the values can. The spec's names are
+// definitions, which never match a use of iota.
+func (reads *nameReads) usesIota(valueSpec *ast.ValueSpec) bool {
 	universeIota := types.Universe.Lookup("iota")
 
-	for node := range ast.Preorder(expr) {
+	for node := range ast.Preorder(valueSpec) {
 		if ident, isIdent := node.(*ast.Ident); isIdent && reads.pass.TypesInfo.Uses[ident] == universeIota {
 			return true
 		}

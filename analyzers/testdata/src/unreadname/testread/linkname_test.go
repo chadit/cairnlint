@@ -7,3 +7,7 @@ import _ "unsafe"
 //
 //go:linkname linkedHook
 func linkedHook() {}
+
+// Quiet: linkname_x_test.go pulls pulledOnlyHook by its symbol name, which
+// links without a directive here.
+func pulledOnlyHook() {}

@@ -8,7 +8,7 @@ package testread
 const (
 	defaultWorkers = 4
 	retryLimit     = 3
-	staleWorkers   = 8 // want `^constant staleWorkers is never read; staticcheck's unused keeps it because another constant in its group is used, so delete it$`
+	staleWorkers   = 8 // want `^constant staleWorkers is never read; delete it$`
 )
 
 // Workers returns the default worker count.
