@@ -88,9 +88,10 @@ type nameGroup struct {
 // once, but -json lists it under each package.
 func runUnreadName(pass *analysis.Pass) (any, error) {
 	dir := unreadPackageDir(pass)
-	// A run on named files loads only those files, as command-line-arguments,
-	// so a reader in a sibling production file never reaches the pass.
-	if pass.Pkg == nil || dir == "" || pass.Pkg.Path() == "command-line-arguments" {
+	// A run on named files loads only those files, as command-line-arguments
+	// and its external test package command-line-arguments_test, so a reader
+	// in a sibling file never reaches the pass.
+	if pass.Pkg == nil || dir == "" || strings.TrimSuffix(pass.Pkg.Path(), "_test") == "command-line-arguments" {
 		return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
 	}
 
@@ -107,7 +108,7 @@ func runUnreadName(pass *analysis.Pass) (any, error) {
 
 	// A sibling test that does not parse fails the scan below, so a package
 	// with nothing to report skips it.
-	groups := reads.candidates()
+	groups := reads.candidates(dir)
 	if len(groups) == 0 {
 		return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
 	}
@@ -124,12 +125,12 @@ func runUnreadName(pass *analysis.Pass) (any, error) {
 }
 
 // candidates lists, in file order, the names a check could report.
-func (reads *nameReads) candidates() []nameGroup {
+func (reads *nameReads) candidates(dir string) []nameGroup {
 	var groups []nameGroup
 
 	for _, file := range reads.pass.Files {
 		groupsOf := reads.constRuns
-		if isRealTestFile(reads.pass, file) {
+		if isRealTestFile(reads.pass, file, dir) {
 			groupsOf = reads.testDeclGroup
 		}
 
@@ -158,9 +159,16 @@ func (reads *nameReads) readOtherFiles(dir string) error {
 }
 
 // isRealTestFile reads the unadjusted name, because a //line directive can
-// point a generated file at a source with another name.
-func isRealTestFile(pass *analysis.Pass, file *ast.File) bool {
-	return strings.HasSuffix(pass.Fset.File(file.FileStart).Name(), "_test.go")
+// point a generated file at a source with another name. Under go vet a file
+// outside dir is an -overlay replacement, whose name says nothing about the
+// file it replaces.
+func isRealTestFile(pass *analysis.Pass, file *ast.File, dir string) bool {
+	path := pass.Fset.File(file.FileStart).Name()
+	if vetToolMode() && filepath.Dir(path) != dir {
+		return false
+	}
+
+	return strings.HasSuffix(path, "_test.go")
 }
 
 // Only package-level objects become keys, so the package scope's size bounds

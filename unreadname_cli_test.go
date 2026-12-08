@@ -59,20 +59,48 @@ func TestUnreadNameSkipsSiblingTestsWithNothingToReport(t *testing.T) {
 	}
 }
 
-// TestUnreadNameSkipsNamedFileRun covers a run on one named file, which loads
-// only that file. The constant it declares is read in a sibling file the run
-// never loads, so reporting it would be a false positive.
+// TestUnreadNameSkipsNamedFileRun covers a run on named files, which loads
+// only those files. A name they declare can be read in a sibling file the run
+// never loads, so reporting it would be a false positive, and a sibling test
+// that does not parse must not fail the run.
 func TestUnreadNameSkipsNamedFileRun(t *testing.T) {
 	t.Parallel()
 
-	root := writeModule(t, map[string]string{
-		fixtureFile: "package fixture\n\nconst (\n\tLimit     = 1\n\tbatchSize = 2\n)\n",
-		"reader.go": "package fixture\n\nfunc Batch() int { return batchSize }\n",
-	})
+	cases := []struct {
+		name    string
+		sources map[string]string
+		files   []string
+	}{
+		{
+			name: "constant read by an unloaded sibling",
+			sources: map[string]string{
+				fixtureFile: "package fixture\n\nconst (\n\tLimit     = 1\n\tbatchSize = 2\n)\n",
+				"reader.go": "package fixture\n\nfunc Batch() int { return batchSize }\n",
+			},
+			files: []string{fixtureFile},
+		},
+		{
+			name: "external test helper beside a broken sibling test",
+			sources: map[string]string{
+				fixtureFile:         "package fixture\n",
+				"fixture_x_test.go": "package fixture_test\n\nfunc helper() {}\n",
+				"broken_test.go":    "package fixture_test\n\nfunc TestBroken( {\n",
+			},
+			files: []string{fixtureFile, "fixture_x_test.go"},
+		},
+	}
 
-	run := runTool(t, root, nil, "-unreadname", fixtureFile)
-	if run.code != exitClean || run.stderr != "" {
-		t.Errorf("exit code %d, want %d with no output; stderr:\n%s", run.code, exitClean, run.stderr)
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			root := writeModule(t, testCase.sources)
+
+			run := runTool(t, root, nil, append([]string{"-unreadname"}, testCase.files...)...)
+			if run.code != exitClean || run.stderr != "" {
+				t.Errorf("exit code %d, want %d with no output; stderr:\n%s", run.code, exitClean, run.stderr)
+			}
+		})
 	}
 }
 
@@ -173,17 +201,25 @@ func TestHook(t *testing.T) { hook.SetHook() }
 
 	root := writeModule(t, sources)
 
-	for _, replaced := range []string{hookFile, hookExportFile} {
-		t.Run(replaced, func(t *testing.T) {
+	// A replacement named hook_test.go keeps the production file it replaces
+	// out of the test-only check, since the vet config has no logical name.
+	cases := []struct{ replaced, replacementName string }{
+		{replaced: hookFile, replacementName: hookFile},
+		{replaced: hookExportFile, replacementName: hookExportFile},
+		{replaced: hookFile, replacementName: "hook_test.go"},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.replaced+" as "+testCase.replacementName, func(t *testing.T) {
 			t.Parallel()
 
-			replacement := filepath.Join(t.TempDir(), replaced)
-			if err := os.WriteFile(replacement, []byte(sources[replaced]), 0o600); err != nil {
+			replacement := filepath.Join(t.TempDir(), testCase.replacementName)
+			if err := os.WriteFile(replacement, []byte(sources[testCase.replaced]), 0o600); err != nil {
 				t.Fatal(err)
 			}
 
 			overlay, err := json.Marshal(map[string]map[string]string{
-				"Replace": {filepath.Join(root, replaced): replacement},
+				"Replace": {filepath.Join(root, testCase.replaced): replacement},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -198,8 +234,9 @@ func TestHook(t *testing.T) { hook.SetHook() }
 			cmd.Dir = root
 
 			run := runCommand(t, cmd, []string{emptyGoFlags})
-			if !strings.Contains(run.stderr, "constant unread is never read") || strings.Contains(run.stderr, "SetHook") {
-				t.Errorf("want the unread constant reported and SetHook kept, exit code %d; stderr:\n%s", run.code, run.stderr)
+			if !strings.Contains(run.stderr, "constant unread is never read") || strings.Contains(run.stderr, "SetHook") ||
+				strings.Contains(run.stderr, "in a _test.go file") {
+				t.Errorf("want the unread constant reported as production code and SetHook kept, exit code %d; stderr:\n%s", run.code, run.stderr)
 			}
 		})
 	}
