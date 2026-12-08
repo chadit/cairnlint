@@ -3,10 +3,15 @@ package analyzers
 import (
 	"cmp"
 	"go/ast"
+	"go/build"
+	"go/build/constraint"
 	"go/constant"
 	"go/token"
 	"go/types"
+	"io"
+	"path/filepath"
 	"slices"
+	"strings"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/inspect"
@@ -32,7 +37,11 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 		return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
 	}
 
-	checker := &dupConstChecker{pass: pass, byValue: stringConstsByValue(pass)}
+	checker := &dupConstChecker{
+		pass:        pass,
+		byValue:     stringConstsByValue(pass),
+		constrained: constrainedFiles(pass),
+	}
 
 	nodeFilter := []ast.Node{
 		(*ast.File)(nil),
@@ -98,17 +107,70 @@ func stringConstsByValue(pass *analysis.Pass) map[string][]*types.Const {
 	return byValue
 }
 
+// constrainedFiles returns the files of the package that a build constraint
+// keeps out of some builds, by a //go:build or // +build line or by a GOOS or
+// GOARCH suffix in the file name.
+func constrainedFiles(pass *analysis.Pass) map[*token.File]bool {
+	constrained := make(map[*token.File]bool)
+
+	for _, file := range pass.Files {
+		tokFile := pass.Fset.File(file.Pos())
+		if hasBuildLine(file) || nameNamesPlatform(filepath.Base(tokFile.Name())) {
+			constrained[tokFile] = true
+		}
+	}
+
+	return constrained
+}
+
+// hasBuildLine reports whether a build constraint line comes before the
+// package clause, the only place the go command reads one.
+func hasBuildLine(file *ast.File) bool {
+	for _, group := range file.Comments {
+		if group.Pos() > file.Package {
+			return false
+		}
+
+		if slices.ContainsFunc(group.List, isBuildLine) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func isBuildLine(comment *ast.Comment) bool {
+	return constraint.IsGoBuild(comment.Text) || constraint.IsPlusBuild(comment.Text)
+}
+
+// nameNamesPlatform reports whether a file name carries a GOOS or GOARCH
+// suffix, such as names_linux.go. The context matches no GOOS or GOARCH and
+// reads every file as a bare package clause, so MatchFile turns a file down
+// only for its name, and go/build keeps the list of suffixes current.
+func nameNamesPlatform(name string) bool {
+	noPlatform := build.Context{
+		GOOS:   "none",
+		GOARCH: "none",
+		OpenFile: func(string) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader("package p\n")), nil
+		},
+	}
+
+	match, err := noPlatform.MatchFile("", name)
+
+	return err == nil && !match
+}
+
 // valueOperands returns the expressions of node that take a value whole. A
-// map-literal key, a + operand, and a switch tag are left out on purpose. A
-// type switch case and a generic instantiation hold types, never a literal.
+// map-literal key, a + operand, and a switch tag are left out on purpose,
+// while the right side of += is a whole value like any assignment's. A type
+// switch case and a generic instantiation hold types, never a literal.
 func valueOperands(node ast.Node) []ast.Expr {
 	switch typed := node.(type) {
 	case *ast.CompositeLit:
 		return elementValues(typed)
 	case *ast.AssignStmt:
-		if typed.Tok == token.ASSIGN || typed.Tok == token.DEFINE {
-			return typed.Rhs
-		}
+		return typed.Rhs
 	case *ast.CallExpr:
 		return typed.Args
 	case *ast.BinaryExpr:
@@ -148,8 +210,9 @@ func elementValues(lit *ast.CompositeLit) []ast.Expr {
 
 // dupConstChecker holds the package's string constants for one pass.
 type dupConstChecker struct {
-	pass    *analysis.Pass
-	byValue map[string][]*types.Const
+	pass        *analysis.Pass
+	byValue     map[string][]*types.Const
+	constrained map[*token.File]bool
 }
 
 // report flags expr when it is a string literal a constant already holds.
@@ -167,17 +230,21 @@ func (dc *dupConstChecker) report(expr ast.Expr) {
 	dc.pass.Reportf(lit.Pos(), "string literal %s duplicates constant %s", lit.Value, match.Name())
 }
 
-// duplicateOf returns the constant whose value lit repeats and whose name
-// reaches it at lit, preferring the innermost scope, then the earliest
+// duplicateOf returns a constant that holds lit's value, can replace lit, and
+// whose name reaches it at lit, preferring the innermost scope, then the earliest
 // declaration. Requiring the name to resolve skips a shadowed constant and a
 // local one declared after lit or in a block that does not enclose it.
 func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit) *types.Const {
-	value := dc.pass.TypesInfo.Types[lit].Value
-	if value == nil || value.Kind() != constant.String {
+	typeAndValue := dc.pass.TypesInfo.Types[lit]
+	if typeAndValue.Value == nil || typeAndValue.Value.Kind() != constant.String {
 		return nil
 	}
 
-	candidates := dc.byValue[constant.StringVal(value)]
+	sameValue := dc.byValue[constant.StringVal(typeAndValue.Value)]
+
+	candidates := slices.DeleteFunc(slices.Clone(sameValue), func(candidate *types.Const) bool {
+		return !dc.replaces(candidate, lit, typeAndValue.Type)
+	})
 	if len(candidates) == 0 {
 		return nil
 	}
@@ -190,6 +257,21 @@ func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit) *types.Const {
 	}
 
 	return nil
+}
+
+// replaces reports whether candidate can stand in for lit in every build
+// that compiles lit. The checker records the type lit was converted to, and a
+// constant of another named type would not compile there or would change an
+// inferred type. A constant from a constrained file other than lit's is
+// missing from some of those builds.
+func (dc *dupConstChecker) replaces(candidate *types.Const, lit *ast.BasicLit, litType types.Type) bool {
+	if !types.AssignableTo(candidate.Type(), litType) {
+		return false
+	}
+
+	declFile := dc.pass.Fset.File(candidate.Pos())
+
+	return declFile == dc.pass.Fset.File(lit.Pos()) || !dc.constrained[declFile]
 }
 
 // resolvedIn returns the first candidate declared in scope whose name, looked

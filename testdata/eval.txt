@@ -188,6 +188,9 @@ flag doctutorialvoice/example_test.go:8 doctutorialvoice
 flag doctutorialvoice/example_test.go:88 doctutorialvoice
 flag doctutorialvoice/example_test.go:9 benchreportallocs
 flag dupconstliteral/example.go:113 dupconstliteral
+flag dupconstliteral/example.go:184 dupconstliteral
+flag dupconstliteral/example.go:203 dupconstliteral
+flag dupconstliteral/example.go:220 agentstubbody
 flag dupconstliteral/example.go:26 dupconstliteral
 flag dupconstliteral/example.go:30 dupconstliteral
 flag dupconstliteral/example.go:36 dupconstliteral
@@ -203,6 +206,8 @@ flag dupconstliteral/example.go:82 dupconstliteral
 flag dupconstliteral/example.go:93 dupconstliteral
 flag dupconstliteral/example.go:99 dupconstliteral
 flag dupconstliteral/example_test.go:1 externaltestpkg
+flag dupconstliteral/spool.go:10 agentstubbody
+flag dupconstliteral/spool.go:11 dupconstliteral
 flag emdash/example.go:10 agentstubbody
 flag emdash/example.go:3 emdash
 flag emdash/example.go:7 emdash
@@ -665,6 +670,8 @@ quiet prefercutlast/example.go:41 prefercutlast
 quiet urlclone/example.go:28 urlclone
 quiet literalsize/example_test.go:14 literalsize
 quiet dupconstliteral/example.go:119 dupconstliteral
+quiet dupconstliteral/example.go:213 dupconstliteral
+quiet dupconstliteral/example.go:225 dupconstliteral
 quiet nodefaulthttpclient/example.go:28 nodefaulthttpclient
 quiet httpclienttimeout/example.go:22 httpclienttimeout
 quiet redundantbodydrain/example.go:23 redundantbodydrain
