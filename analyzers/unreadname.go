@@ -9,6 +9,7 @@ import (
 	"go/token"
 	"go/types"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -91,6 +92,10 @@ func runUnreadName(pass *analysis.Pass) (any, error) {
 		uses:      packageUses(pass),
 		methods:   methodsByReceiver(pass.Files),
 		linknamed: linknamedNames(pass.Files),
+	}
+
+	for _, file := range pass.Files {
+		reads.addLinknameTargets(file)
 	}
 
 	// A sibling test that does not parse fails the scan below, so a package
@@ -497,8 +502,9 @@ func addLinknamed(names map[string]bool, group *ast.CommentGroup) {
 }
 
 // addLinknameTargets records each name a two-name //go:linkname directive
-// pulls from this package. The pull links even when the target is unexported
-// and carries no directive of its own, since that directive is optional.
+// pulls from this package, in pass files and outside files alike. The pull
+// links even when the target is unexported and carries no directive of its
+// own, since that directive is optional.
 func (reads *nameReads) addLinknameTargets(file *ast.File) {
 	for _, group := range file.Comments {
 		for _, comment := range group.List {
@@ -515,7 +521,15 @@ func (reads *nameReads) addLinknameTarget(text string) {
 		return
 	}
 
-	if name, found := strings.CutPrefix(fields[2], reads.pass.Pkg.Path()+"."); found && token.IsIdentifier(name) {
+	// A linker symbol escapes a dot in the final path segment, so
+	// gopkg.in/yaml.v2 reads gopkg.in/yaml%2ev2. A malformed escape is
+	// nothing PathToPrefix writes, so it names no package of ours.
+	target, err := url.PathUnescape(fields[2])
+	if err != nil {
+		return
+	}
+
+	if name, found := strings.CutPrefix(target, reads.pass.Pkg.Path()+"."); found && token.IsIdentifier(name) {
 		reads.linknamed[name] = true
 	}
 }
@@ -722,7 +736,9 @@ func ownValue(valueSpec *ast.ValueSpec, index int) []ast.Node {
 }
 
 // A type's methods name it in their receivers, so they count as part of its
-// declaration, and a type only its own methods name is still reported.
+// declaration, and a type only its own methods name is still reported. An
+// alias is the exception: its methods belong to the type it names and stay
+// callable after the alias goes, so their receivers read it.
 func (reads *nameReads) typeNames(genDecl *ast.GenDecl) []declaredName {
 	var names []declaredName
 
@@ -737,7 +753,11 @@ func (reads *nameReads) typeNames(genDecl *ast.GenDecl) []declaredName {
 			continue
 		}
 
-		own := slices.Concat([]ast.Node{typeSpec}, reads.methods[typeSpec.Name.Name])
+		own := []ast.Node{typeSpec}
+		if !typeSpec.Assign.IsValid() {
+			own = append(own, reads.methods[typeSpec.Name.Name]...)
+		}
+
 		names = append(names, declaredName{obj: obj, ident: typeSpec.Name, kind: typeKind, own: own})
 	}
 

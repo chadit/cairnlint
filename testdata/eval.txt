@@ -633,6 +633,7 @@ flag unreadname/dotimport/hook_test.go:17 agentexportedintestfile
 flag unreadname/dotimport/hook_test.go:4 agentexportedintestfile
 flag unreadname/dotimport/hook_test.go:9 agentexportedintestfile
 flag unreadname/dotimport/hook_test.go:9 unreadname
+flag unreadname/linkdot.v2/hook_test.go:1 externaltestpkg
 flag unreadname/spectable/sigctxt_test.go:1 externaltestpkg
 flag unreadname/spectable/sigctxt_test.go:20 agentexportedintestfile
 flag unreadname/spectable/sigctxt_test.go:23 unreadname
@@ -661,6 +662,7 @@ flag unreadname/testread/hooks_test.go:81 agentexportedintestfile
 flag unreadname/testread/hooks_test.go:84 agentexportedintestfile
 flag unreadname/testread/hooks_test.go:85 agentexportedintestfile
 flag unreadname/testread/linkname_test.go:1 externaltestpkg
+flag unreadname/testread/receiver_test.go:1 externaltestpkg
 flag unreadname/testread/serve_test.go:10 unreadname
 flag unreadname/testread/serve_test.go:29 benchreportallocs
 flag unreadname/testread/serve_test.go:30 preferbloop

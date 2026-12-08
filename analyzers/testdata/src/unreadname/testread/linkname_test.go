@@ -1,6 +1,9 @@
 package testread
 
-import _ "unsafe"
+import (
+	"testing"
+	_ "unsafe"
+)
 
 // Quiet: the push form of go:linkname lets another package call linkedHook
 // through a linker alias that names nothing here, as linkname_x_test.go does.
@@ -11,3 +14,13 @@ func linkedHook() {}
 // Quiet: linkname_x_test.go pulls pulledOnlyHook by its symbol name, which
 // links without a directive here.
 func pulledOnlyHook() {}
+
+// Quiet: samePackagePull below links to samePackageHook by its symbol name.
+func samePackageHook() {}
+
+//go:linkname samePackagePull unreadname/testread.samePackageHook
+func samePackagePull()
+
+func TestSamePackagePull(*testing.T) {
+	samePackagePull()
+}

@@ -14,19 +14,18 @@ import (
 	"github.com/chadit/cairnlint/analyzers"
 )
 
-// TestUnreadName verifies unreadname flags an unread unexported constant
-// whose group unused keeps alive, and unread _test.go names. Reads from
-// external test packages by any import name, escaped path, or dot import,
-// from .s files, headers the assembly includes, or other-build files,
-// sibling initializers, or //go:linkname keep names quiet, as do iota
-// groups, test entry points, benchmark or function literal stores, and
-// plain-variant tests.
+// TestUnreadName runs unreadname over fixtures whose Quiet and want comments
+// mark each case: an unread constant in a group unused keeps, unread _test.go
+// names, and the reads that keep a name quiet, from external tests, assembly,
+// other build variants, alias receivers, and //go:linkname directives, dotted
+// import paths included.
 func TestUnreadName(t *testing.T) {
 	t.Parallel()
 
 	testdata := analysistest.TestData()
 	analysistest.Run(t, testdata, findAnalyzer("unreadname"),
-		"unreadname/constgroup", "unreadname/testread", "unreadname/dotimport")
+		"unreadname/constgroup", "unreadname/testread", "unreadname/dotimport",
+		"unreadname/linkdot.v2")
 }
 
 // TestUnreadNameNolint verifies that a //nolint:unreadname comment above a
