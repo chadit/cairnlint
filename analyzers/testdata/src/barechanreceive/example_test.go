@@ -1429,3 +1429,146 @@ func TestPassesContinueOutsideReturningSelect(t *testing.T) {
 		return
 	}
 }
+
+// Flagged: the body closes held and then replaces it with a new channel, so
+// the wait reads a channel nothing closes while done sits unread.
+func TestReportedHeldReplacedAfterClose(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	close(held)
+	held = make(chan struct{})
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the body closes the new channel after replacing held, so the
+// wait finds it closed.
+func TestPassesHeldClosedAgainAfterReplace(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	close(held)
+	held = make(chan struct{})
+	close(held)
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: only the case that returns replaces held, so the wait reads
+// the channel the body closed.
+func TestPassesHeldReplacedInReturningCase(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	close(held)
+	select {
+	case <-stop:
+		held = make(chan struct{})
+		return
+	default:
+	}
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the pass that starts the worker also starts a goroutine that
+// closes held, so a later pass waiting on held finds it closed.
+func TestPassesSecondWorkerClosesHeld(t *testing.T) {
+	held := make(chan struct{})
+	start := make(chan struct{}, resultSlots)
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	for range resultSlots + 1 {
+		select {
+		default:
+			<-held
+		case <-start:
+			go func() {
+				done <- serve()
+			}()
+			go func() { close(held) }()
+			continue
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the inner select can take its default and skip the goroutine that
+// closes held, so a later pass waits on held with done unread.
+func TestReportedSecondWorkerOnOneCase(t *testing.T) {
+	held := make(chan struct{})
+	start := make(chan struct{}, resultSlots)
+	stop := make(chan struct{})
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	for range resultSlots + 1 {
+		select {
+		default:
+			<-held // want `receive`
+		case <-start:
+			go func() {
+				done <- serve()
+			}()
+			select {
+			case <-stop:
+				go func() { close(held) }()
+			default:
+			}
+			continue
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the loop returns right after starting the goroutine, so no
+// later pass receives from jobs with done unread.
+func TestPassesReturnAfterLaunch(t *testing.T) {
+	jobs := make(chan *fakeServer, resultSlots)
+	enqueue := func(job *fakeServer) { jobs <- job }
+	enqueue(newFakeServer(ping))
+	done := make(chan error, resultSlots)
+	for {
+		job := <-jobs
+		go func() {
+			done <- fetch(job)
+		}()
+		return
+	}
+}
+
+// Flagged: the continue before the return starts another pass, which waits on
+// jobs with done unread.
+func TestReportedContinueBeforeReturnAfterLaunch(t *testing.T) {
+	jobs := make(chan *fakeServer, resultSlots)
+	enqueue := func(job *fakeServer) { jobs <- job }
+	enqueue(newFakeServer(ping))
+	done := make(chan error, resultSlots)
+	for {
+		job := <-jobs // want `receive`
+		go func() {
+			done <- fetch(job)
+		}()
+		if testing.Short() {
+			continue
+		}
+		return
+	}
+}
