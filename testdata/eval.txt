@@ -89,6 +89,7 @@ flag aibuzzwords/example.go:5 aibuzzwords
 flag aibuzzwords/example.go:7 aibuzzwords
 flag aibuzzwords/example.go:9 aibuzzwords
 flag barechanreceive/example_test.go:1 externaltestpkg
+flag barechanreceive/example_test.go:1015 barechanreceive
 flag barechanreceive/example_test.go:161 barechanreceive
 flag barechanreceive/example_test.go:178 barechanreceive
 flag barechanreceive/example_test.go:261 barechanreceive
@@ -111,6 +112,8 @@ flag barechanreceive/example_test.go:722 barechanreceive
 flag barechanreceive/example_test.go:744 barechanreceive
 flag barechanreceive/example_test.go:790 barechanreceive
 flag barechanreceive/example_test.go:886 barechanreceive
+flag barechanreceive/example_test.go:932 barechanreceive
+flag barechanreceive/example_test.go:996 barechanreceive
 flag benchreportallocs/example_test.go:1 externaltestpkg
 flag benchreportallocs/example_test.go:16 literalsize
 flag benchreportallocs/example_test.go:6 benchreportallocs

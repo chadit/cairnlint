@@ -885,3 +885,134 @@ func TestReportedContinueOutsideWaitLoop(t *testing.T) {
 	}
 	<-held // want `receive`
 }
+
+// Not flagged: the labeled break ends the outer loop before the wait, so the
+// test reaches held only after reading done.
+func TestPassesLabeledBreakSkipsWait(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+Outer:
+	for {
+		for range resultSlots {
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			default:
+				break Outer
+			}
+		}
+		<-held
+		return
+	}
+}
+
+// Flagged: the labeled break ends a loop that sits before the wait, so the
+// test can reach held without reading done.
+func TestReportedLabeledBreakOutsideWaitLoop(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+Outer:
+	for range resultSlots {
+		select {
+		case <-done:
+		default:
+			break Outer
+		}
+	}
+	<-held // want `receive`
+}
+
+// Not flagged: the case that starts the goroutine returns, so the test
+// reaches held only through the default case, which started nothing.
+func TestPassesStartingCaseReturns(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	select {
+	case <-stop:
+		go func() {
+			done <- fetch(srv)
+		}()
+		return
+	default:
+		if err := fetch(srv); err != nil {
+			t.Fatal(err)
+		}
+	}
+	<-held
+}
+
+// Not flagged: the case that starts the goroutine reads done, and the default
+// case started nothing, so no result sits unread at the wait.
+func TestPassesStartingCaseReadsResult(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	select {
+	case <-stop:
+		go func() {
+			done <- fetch(srv)
+		}()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	default:
+		if err := fetch(srv); err != nil {
+			t.Fatal(err)
+		}
+	}
+	<-held
+}
+
+// Flagged: the case that starts the goroutine goes on to the wait without
+// reading done.
+func TestReportedStartingCaseSkipsRead(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	select {
+	case <-stop:
+		go func() {
+			done <- fetch(srv)
+		}()
+	default:
+		if err := fetch(srv); err != nil {
+			t.Fatal(err)
+		}
+	}
+	<-held // want `receive`
+}
+
+// Flagged: the case that starts the goroutine starts the loop over, so a
+// later pass can take the default case and wait on held with done unread.
+func TestReportedStartingCaseContinues(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	for {
+		select {
+		case <-stop:
+			go func() {
+				done <- fetch(srv)
+			}()
+			continue
+		default:
+		}
+		<-held // want `receive`
+		return
+	}
+}

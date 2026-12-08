@@ -389,10 +389,13 @@ func (bf *bareReceiveFacts) unreadResult(recv chanOp) types.Object {
 
 // firstUnread returns the first channel started sends on, other than the
 // one recv reads, that the body has not received from between the go
-// statement and recv.
+// statement and recv, on a path that starts the goroutine.
 func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, recv chanOp) types.Object {
+	notStarted := bf.casesSkipping(started.stmt.Pos())
+
 	for _, result := range started.sends {
-		if result != recv.obj && bf.locals[result] && !bf.receivedBetween(result, started.stmt.End(), recv) {
+		if result != recv.obj && bf.locals[result] &&
+			!bf.receivedBetween(result, started.stmt.End(), recv, notStarted) {
 			return result
 		}
 	}
@@ -400,10 +403,54 @@ func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, recv chanOp) t
 	return nil
 }
 
+// casesSkipping returns the colon of each select case that rules out pos,
+// because pos sits in a different case of the same select. A select inside
+// a loop is left out, since a later pass can take another case after the
+// one holding pos started the goroutine.
+func (bf *bareReceiveFacts) casesSkipping(pos token.Pos) []token.Pos {
+	colons := make([]token.Pos, 0, len(bf.selects))
+
+	for _, stmt := range bf.selects {
+		if bf.inLoop(stmt.Pos()) {
+			continue
+		}
+
+		colons = append(colons, otherCaseColons(stmt, pickedCase(stmt, pos))...)
+	}
+
+	return colons
+}
+
+// inLoop reports whether pos sits inside the body of a loop in the test.
+func (bf *bareReceiveFacts) inLoop(pos token.Pos) bool {
+	return slices.ContainsFunc(bf.loopBodies, func(body *ast.BlockStmt) bool {
+		return spans(body, pos)
+	})
+}
+
+// otherCaseColons returns the colon of each case of stmt except the one at
+// picked, or nil when picked is -1 because pos sits in no case.
+func otherCaseColons(stmt *ast.SelectStmt, picked int) []token.Pos {
+	if picked < 0 {
+		return nil
+	}
+
+	var colons []token.Pos
+
+	for index, clause := range stmt.Body.List {
+		if comm, isComm := clause.(*ast.CommClause); isComm && index != picked {
+			colons = append(colons, comm.Colon)
+		}
+	}
+
+	return colons
+}
+
 // receivedBetween reports whether the body receives from obj, in a select
 // case, a range, or a bare receive, after from and before the receive until
-// runs, on every select path that reaches until.
-func (bf *bareReceiveFacts) receivedBetween(obj types.Object, from token.Pos, until chanOp) bool {
+// runs, on every select path that reaches until. A path through a case at
+// skipped needs no receive, since it never started the sender.
+func (bf *bareReceiveFacts) receivedBetween(obj types.Object, from token.Pos, until chanOp, skipped []token.Pos) bool {
 	var reads []token.Pos
 
 	for _, recv := range bf.receives {
@@ -412,7 +459,7 @@ func (bf *bareReceiveFacts) receivedBetween(obj types.Object, from token.Pos, un
 		}
 	}
 
-	return bf.anyOnEveryPath(reads, until.pos)
+	return bf.anyOnEveryPath(append(reads, skipped...), until.pos)
 }
 
 // anyOnEveryPath reports whether one of events, sitting before until, runs
@@ -477,8 +524,8 @@ func (bf *bareReceiveFacts) caseHolds(stmt *ast.SelectStmt, index int, until tok
 
 // leavesBefore reports whether comm, a case of stmt, never reaches until: it
 // ends in a return, a panic, a testing call that stops the test goroutine, or
-// a continue of a loop whose body holds until. Any other branch, such as a
-// break, leaves only the select.
+// a continue or labeled break of a loop whose body holds until. Any other
+// branch, such as a break with no label, leaves only the select.
 func (bf *bareReceiveFacts) leavesBefore(stmt *ast.SelectStmt, comm *ast.CommClause, until token.Pos) bool {
 	if len(comm.Body) == 0 {
 		return false
@@ -486,7 +533,7 @@ func (bf *bareReceiveFacts) leavesBefore(stmt *ast.SelectStmt, comm *ast.CommCla
 
 	switch last := comm.Body[len(comm.Body)-1].(type) {
 	case *ast.BranchStmt:
-		body := bf.continuedBody(last, stmt)
+		body := bf.branchedLoopBody(last, stmt)
 
 		return body != nil && spans(body, until)
 	case *ast.ExprStmt:
@@ -498,16 +545,17 @@ func (bf *bareReceiveFacts) leavesBefore(stmt *ast.SelectStmt, comm *ast.CommCla
 	return lastStmtTerminates(&ast.BlockStmt{List: comm.Body})
 }
 
-// continuedBody returns the body of the loop that branch, a continue at the
-// end of a case of stmt, starts over: the labeled loop, or else the innermost
-// loop holding stmt.
-func (bf *bareReceiveFacts) continuedBody(branch *ast.BranchStmt, stmt *ast.SelectStmt) *ast.BlockStmt {
-	if branch.Tok != token.CONTINUE {
-		return nil
+// branchedLoopBody returns the body of the loop whose current pass branch, at
+// the end of a case of stmt, cuts short: the labeled loop for a continue or
+// break with a label, or else the innermost loop holding stmt for a continue.
+// A break with no label ends only the select, so it returns nil.
+func (bf *bareReceiveFacts) branchedLoopBody(branch *ast.BranchStmt, stmt *ast.SelectStmt) *ast.BlockStmt {
+	if branch.Label != nil && (branch.Tok == token.CONTINUE || branch.Tok == token.BREAK) {
+		return bf.labeledLoops[bf.info.Uses[branch.Label]]
 	}
 
-	if branch.Label != nil {
-		return bf.labeledLoops[bf.info.Uses[branch.Label]]
+	if branch.Tok != token.CONTINUE {
+		return nil
 	}
 
 	var innermost *ast.BlockStmt
