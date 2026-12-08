@@ -1016,3 +1016,193 @@ func TestReportedStartingCaseContinues(t *testing.T) {
 		return
 	}
 }
+
+// Flagged: an earlier pass can take the case that starts the goroutine and
+// start the loop over, so a later pass waits on held in the default case with
+// done unread.
+func TestReportedStartedOnEarlierPass(t *testing.T) {
+	held := make(chan struct{})
+	start := make(chan struct{}, resultSlots)
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	for range resultSlots + 1 {
+		select {
+		case <-start:
+			go func() {
+				done <- fetch(srv)
+			}()
+			continue
+		default:
+			<-held // want `receive`
+		}
+	}
+}
+
+// Not flagged: the case that starts the goroutine returns, so no later pass
+// runs and the default case waits on held with nothing started.
+func TestPassesStartingCaseReturnsBeforeDefaultWait(t *testing.T) {
+	held := make(chan struct{})
+	start := make(chan struct{}, resultSlots)
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	for range resultSlots {
+		select {
+		case <-start:
+			go func() {
+				done <- fetch(srv)
+			}()
+			return
+		default:
+			if err := fetch(srv); err != nil {
+				t.Fatal(err)
+			}
+			<-held
+		}
+	}
+}
+
+// Not flagged: the case that starts the goroutine returns, so no later pass
+// runs and only the default case, which started nothing, reaches held.
+func TestPassesStartingCaseReturnsInLoop(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	for range resultSlots {
+		select {
+		case <-stop:
+			go func() {
+				done <- fetch(srv)
+			}()
+			return
+		default:
+			if err := fetch(srv); err != nil {
+				t.Fatal(err)
+			}
+		}
+		<-held
+	}
+}
+
+// Not flagged: each pass that starts the goroutine reads done before the next
+// pass, and the default case starts nothing, so no result sits unread at the
+// wait.
+func TestPassesStartingCaseReadsResultInLoop(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	for range resultSlots {
+		select {
+		case <-stop:
+			go func() {
+				done <- fetch(srv)
+			}()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		default:
+			if err := fetch(srv); err != nil {
+				t.Fatal(err)
+			}
+		}
+		<-held
+	}
+}
+
+// Not flagged: one case reads done and the other closes held, so no path
+// reaches the wait with done unread and held still open.
+func TestPassesOneCaseReadsOtherCloses(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	default:
+		close(held)
+	}
+	<-held
+}
+
+// Not flagged: the labeled break ends the outer select before the wait, so
+// the test reaches held only after reading done.
+func TestPassesLabeledSelectBreakSkipsWait(t *testing.T) {
+	held := make(chan struct{})
+	start := make(chan struct{}, resultSlots)
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	start <- struct{}{}
+Outer:
+	select {
+	case <-start:
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			break Outer
+		}
+		<-held
+	}
+}
+
+// Not flagged: the labeled break ends the switch before the wait, so the test
+// reaches held only after reading done.
+func TestPassesLabeledSwitchBreakSkipsWait(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+Outer:
+	switch {
+	case !testing.Short():
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			break Outer
+		}
+		<-held
+	}
+}
+
+// Not flagged: the labeled break ends the type switch before the wait, so the
+// test reaches held only after reading done.
+func TestPassesLabeledTypeSwitchBreakSkipsWait(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	var source any = srv
+Outer:
+	switch source.(type) {
+	case *fakeServer:
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			break Outer
+		}
+		<-held
+	}
+}

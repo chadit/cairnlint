@@ -110,33 +110,33 @@ type startedGoroutine struct {
 // bareReceiveFacts holds what one function body does with its channels,
 // in source order, leaving nested function literals to their own check.
 type bareReceiveFacts struct {
-	locals       map[types.Object]bool
-	fired        map[types.Object][]*ast.GoStmt
-	selectRecv   map[*ast.UnaryExpr]bool
-	runsAt       map[*ast.UnaryExpr]runPoint
-	caseSends    map[*ast.SendStmt]*ast.CommClause
-	deferred     map[*ast.CallExpr]bool
-	labeledLoops map[types.Object]*ast.BlockStmt
-	info         *types.Info
-	goroutines   []startedGoroutine
-	selects      []*ast.SelectStmt
-	loopBodies   []*ast.BlockStmt
-	receives     []chanOp
-	bodyFires    []chanFire
+	locals        map[types.Object]bool
+	fired         map[types.Object][]*ast.GoStmt
+	selectRecv    map[*ast.UnaryExpr]bool
+	runsAt        map[*ast.UnaryExpr]runPoint
+	caseSends     map[*ast.SendStmt]*ast.CommClause
+	deferred      map[*ast.CallExpr]bool
+	labeledBodies map[types.Object]*ast.BlockStmt
+	info          *types.Info
+	goroutines    []startedGoroutine
+	selects       []*ast.SelectStmt
+	loopBodies    []*ast.BlockStmt
+	receives      []chanOp
+	bodyFires     []chanFire
 }
 
 // collectBodyFacts walks body without entering nested function literals,
 // so a channel declared in an enclosing function is not local here.
 func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 	facts := &bareReceiveFacts{
-		locals:       map[types.Object]bool{},
-		fired:        map[types.Object][]*ast.GoStmt{},
-		selectRecv:   map[*ast.UnaryExpr]bool{},
-		runsAt:       map[*ast.UnaryExpr]runPoint{},
-		caseSends:    map[*ast.SendStmt]*ast.CommClause{},
-		deferred:     map[*ast.CallExpr]bool{},
-		labeledLoops: map[types.Object]*ast.BlockStmt{},
-		info:         info,
+		locals:        map[types.Object]bool{},
+		fired:         map[types.Object][]*ast.GoStmt{},
+		selectRecv:    map[*ast.UnaryExpr]bool{},
+		runsAt:        map[*ast.UnaryExpr]runPoint{},
+		caseSends:     map[*ast.SendStmt]*ast.CommClause{},
+		deferred:      map[*ast.CallExpr]bool{},
+		labeledBodies: map[types.Object]*ast.BlockStmt{},
+		info:          info,
 	}
 
 	ast.Inspect(body, func(node ast.Node) bool {
@@ -153,8 +153,8 @@ func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 }
 
 // record adds node to bf when it declares, sends on, closes, receives from,
-// or starts a goroutine over a channel, or when it is a loop a continue can
-// start over.
+// or starts a goroutine over a channel, or when it is a loop or a labeled
+// statement a branch can cut short.
 func (bf *bareReceiveFacts) record(node ast.Node) {
 	switch typed := node.(type) {
 	case *ast.Ident:
@@ -168,8 +168,8 @@ func (bf *bareReceiveFacts) record(node ast.Node) {
 	case *ast.UnaryExpr:
 		bf.recordReceive(typed)
 	case *ast.LabeledStmt:
-		if body := loopBody(typed.Stmt); body != nil {
-			bf.labeledLoops[bf.info.Defs[typed.Label]] = body
+		if body := breakableBody(typed.Stmt); body != nil {
+			bf.labeledBodies[bf.info.Defs[typed.Label]] = body
 		}
 	case *ast.ForStmt:
 		bf.loopBodies = append(bf.loopBodies, typed.Body)
@@ -198,13 +198,20 @@ func (bf *bareReceiveFacts) record(node ast.Node) {
 	}
 }
 
-// loopBody returns the body of stmt when it is a for or range loop, or nil.
-func loopBody(stmt ast.Stmt) *ast.BlockStmt {
-	switch loop := stmt.(type) {
+// breakableBody returns the body of stmt when a labeled break can end it, as
+// a loop, a switch, or a select, or nil.
+func breakableBody(stmt ast.Stmt) *ast.BlockStmt {
+	switch typed := stmt.(type) {
 	case *ast.ForStmt:
-		return loop.Body
+		return typed.Body
 	case *ast.RangeStmt:
-		return loop.Body
+		return typed.Body
+	case *ast.SwitchStmt:
+		return typed.Body
+	case *ast.TypeSwitchStmt:
+		return typed.Body
+	case *ast.SelectStmt:
+		return typed.Body
 	}
 
 	return nil
@@ -340,14 +347,9 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	bf.goroutines = append(bf.goroutines, started)
 }
 
-// waitsUnfired reports whether recv is a bare receive from a local channel
-// that the body has not sent on or closed, and that no goroutine started
-// before recv fires before returning, on every select path that reaches recv.
-func (bf *bareReceiveFacts) waitsUnfired(recv chanOp) bool {
-	if !recv.bare || !bf.locals[recv.obj] {
-		return false
-	}
-
+// firesBefore returns where the body sends on or closes the channel recv
+// reads, or starts a goroutine that does so before returning, ahead of recv.
+func (bf *bareReceiveFacts) firesBefore(recv chanOp) []token.Pos {
 	var fires []token.Pos
 
 	for _, stmt := range bf.fired[recv.obj] {
@@ -362,24 +364,19 @@ func (bf *bareReceiveFacts) waitsUnfired(recv chanOp) bool {
 		}
 	}
 
-	return !bf.anyOnEveryPath(fires, recv.pos)
-}
-
-// startedBefore reports whether stmt starts its goroutine before recv runs,
-// outside any select case that rules recv out.
-func (bf *bareReceiveFacts) startedBefore(stmt *ast.GoStmt, recv chanOp) bool {
-	return stmt.End() < recv.at && !bf.inSiblingCases(stmt.Pos(), recv.pos)
+	return fires
 }
 
 // unreadResult returns a local channel that a goroutine started before recv
-// sends on and that the body has not received from since, or nil.
-func (bf *bareReceiveFacts) unreadResult(recv chanOp) types.Object {
+// sends on and that the body has not received from since, on a path where
+// none of fires made the channel recv reads, or nil.
+func (bf *bareReceiveFacts) unreadResult(recv chanOp, fires []token.Pos) types.Object {
 	for _, started := range bf.goroutines {
-		if !bf.startedBefore(started.stmt, recv) {
+		if started.stmt.End() >= recv.at {
 			continue
 		}
 
-		if result := bf.firstUnread(started, recv); result != nil {
+		if result := bf.firstUnread(started, recv, fires); result != nil {
 			return result
 		}
 	}
@@ -389,13 +386,16 @@ func (bf *bareReceiveFacts) unreadResult(recv chanOp) types.Object {
 
 // firstUnread returns the first channel started sends on, other than the
 // one recv reads, that the body has not received from between the go
-// statement and recv, on a path that starts the goroutine.
-func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, recv chanOp) types.Object {
-	notStarted := bf.casesSkipping(started.stmt.Pos())
-
+// statement and recv, on a path that starts the goroutine and runs none of
+// fires.
+func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, recv chanOp, fires []token.Pos) types.Object {
 	for _, result := range started.sends {
-		if result != recv.obj && bf.locals[result] &&
-			!bf.receivedBetween(result, started.stmt.End(), recv, notStarted) {
+		if result == recv.obj || !bf.locals[result] {
+			continue
+		}
+
+		covered := append(bf.casesSkipping(started.stmt, result), fires...)
+		if !bf.receivedBetween(result, started.stmt.End(), recv, covered) {
 			return result
 		}
 	}
@@ -403,22 +403,45 @@ func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, recv chanOp) t
 	return nil
 }
 
-// casesSkipping returns the colon of each select case that rules out pos,
-// because pos sits in a different case of the same select. A select inside
-// a loop is left out, since a later pass can take another case after the
-// one holding pos started the goroutine.
-func (bf *bareReceiveFacts) casesSkipping(pos token.Pos) []token.Pos {
+// casesSkipping returns the colon of each select case other than the one
+// holding goStmt. In a loop, a later pass can take another case after that
+// one started the goroutine, so the select counts only when its case settles
+// result first.
+func (bf *bareReceiveFacts) casesSkipping(goStmt *ast.GoStmt, result types.Object) []token.Pos {
 	colons := make([]token.Pos, 0, len(bf.selects))
 
 	for _, stmt := range bf.selects {
-		if bf.inLoop(stmt.Pos()) {
+		picked := pickedCase(stmt, goStmt.Pos())
+		if picked < 0 {
 			continue
 		}
 
-		colons = append(colons, otherCaseColons(stmt, pickedCase(stmt, pos))...)
+		if bf.inLoop(stmt.Pos()) && !bf.caseSettles(stmt.Body.List[picked], goStmt, result) {
+			continue
+		}
+
+		colons = append(colons, otherCaseColons(stmt, picked)...)
 	}
 
 	return colons
+}
+
+// caseSettles reports whether clause, the select case holding goStmt, ends
+// the function or receives from result on every select path after goStmt, so
+// no later loop pass finds that goroutine's result unread.
+func (bf *bareReceiveFacts) caseSettles(clause ast.Stmt, goStmt *ast.GoStmt, result types.Object) bool {
+	comm, isComm := clause.(*ast.CommClause)
+	if !isComm {
+		return false
+	}
+
+	if bf.endsFunction(comm) {
+		return true
+	}
+
+	caseEnd := comm.End() - 1
+
+	return bf.receivedBetween(result, goStmt.End(), chanOp{pos: caseEnd, at: caseEnd}, nil)
 }
 
 // inLoop reports whether pos sits inside the body of a loop in the test.
@@ -429,12 +452,8 @@ func (bf *bareReceiveFacts) inLoop(pos token.Pos) bool {
 }
 
 // otherCaseColons returns the colon of each case of stmt except the one at
-// picked, or nil when picked is -1 because pos sits in no case.
+// picked.
 func otherCaseColons(stmt *ast.SelectStmt, picked int) []token.Pos {
-	if picked < 0 {
-		return nil
-	}
-
 	var colons []token.Pos
 
 	for index, clause := range stmt.Body.List {
@@ -523,19 +542,34 @@ func (bf *bareReceiveFacts) caseHolds(stmt *ast.SelectStmt, index int, until tok
 }
 
 // leavesBefore reports whether comm, a case of stmt, never reaches until: it
-// ends in a return, a panic, a testing call that stops the test goroutine, or
-// a continue or labeled break of a loop whose body holds until. Any other
-// branch, such as a break with no label, leaves only the select.
+// ends the function, or it ends in a continue of a loop or a labeled break of
+// a statement whose body holds until. Any other branch, such as a break with
+// no label, leaves only the select.
 func (bf *bareReceiveFacts) leavesBefore(stmt *ast.SelectStmt, comm *ast.CommClause, until token.Pos) bool {
+	if len(comm.Body) == 0 {
+		return false
+	}
+
+	if branch, isBranch := comm.Body[len(comm.Body)-1].(*ast.BranchStmt); isBranch {
+		body := bf.branchedBody(branch, stmt)
+
+		return body != nil && spans(body, until)
+	}
+
+	return bf.endsFunction(comm)
+}
+
+// endsFunction reports whether comm ends in a return, a panic, or a testing
+// call that stops the test goroutine, so nothing after it in the function
+// runs.
+func (bf *bareReceiveFacts) endsFunction(comm *ast.CommClause) bool {
 	if len(comm.Body) == 0 {
 		return false
 	}
 
 	switch last := comm.Body[len(comm.Body)-1].(type) {
 	case *ast.BranchStmt:
-		body := bf.branchedLoopBody(last, stmt)
-
-		return body != nil && spans(body, until)
+		return false
 	case *ast.ExprStmt:
 		if call, isCall := last.X.(*ast.CallExpr); isCall && isTestingMethodCall(call, bf.info, haltingFailMethods) {
 			return true
@@ -545,13 +579,13 @@ func (bf *bareReceiveFacts) leavesBefore(stmt *ast.SelectStmt, comm *ast.CommCla
 	return lastStmtTerminates(&ast.BlockStmt{List: comm.Body})
 }
 
-// branchedLoopBody returns the body of the loop whose current pass branch, at
-// the end of a case of stmt, cuts short: the labeled loop for a continue or
-// break with a label, or else the innermost loop holding stmt for a continue.
-// A break with no label ends only the select, so it returns nil.
-func (bf *bareReceiveFacts) branchedLoopBody(branch *ast.BranchStmt, stmt *ast.SelectStmt) *ast.BlockStmt {
+// branchedBody returns the body of the statement whose current pass branch,
+// at the end of a case of stmt, cuts short: the labeled statement for a
+// continue or break with a label, or else the innermost loop holding stmt for
+// a continue. A break with no label ends only the select, so it returns nil.
+func (bf *bareReceiveFacts) branchedBody(branch *ast.BranchStmt, stmt *ast.SelectStmt) *ast.BlockStmt {
 	if branch.Label != nil && (branch.Tok == token.CONTINUE || branch.Tok == token.BREAK) {
-		return bf.labeledLoops[bf.info.Uses[branch.Label]]
+		return bf.labeledBodies[bf.info.Uses[branch.Label]]
 	}
 
 	if branch.Tok != token.CONTINUE {
@@ -569,17 +603,6 @@ func (bf *bareReceiveFacts) branchedLoopBody(branch *ast.BranchStmt, stmt *ast.S
 	}
 
 	return innermost
-}
-
-// inSiblingCases reports whether first and second sit in different cases of
-// one select, outside the operands every case evaluates, so at most one of
-// them runs.
-func (bf *bareReceiveFacts) inSiblingCases(first, second token.Pos) bool {
-	return slices.ContainsFunc(bf.selects, func(stmt *ast.SelectStmt) bool {
-		firstCase, secondCase := pickedCase(stmt, first), pickedCase(stmt, second)
-
-		return firstCase >= 0 && secondCase >= 0 && firstCase != secondCase
-	})
 }
 
 // pickedCase returns the index of the case in stmt whose code at pos runs
@@ -603,15 +626,16 @@ func spans(node ast.Node, pos token.Pos) bool {
 	return node.Pos() <= pos && pos < node.End()
 }
 
-// reportBareReceives reports each bare receive that waits on an unfired
-// channel while a started goroutine's result sits unread.
+// reportBareReceives reports each bare receive from a local channel that a
+// path reaches with the channel unfired and a started goroutine's result
+// unread.
 func reportBareReceives(pass *analysis.Pass, facts *bareReceiveFacts) {
 	for _, recv := range facts.receives {
-		if !facts.waitsUnfired(recv) {
+		if !recv.bare || !facts.locals[recv.obj] {
 			continue
 		}
 
-		if result := facts.unreadResult(recv); result != nil {
+		if result := facts.unreadResult(recv, facts.firesBefore(recv)); result != nil {
 			pass.Reportf(recv.pos,
 				"bare receive from %s can block until the test times out if the goroutine that sends on %s ends first; receive both in one select",
 				recv.obj.Name(), result.Name())
