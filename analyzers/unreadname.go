@@ -12,6 +12,7 @@ import (
 	"go/token"
 	"go/types"
 	"io/fs"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -966,6 +967,9 @@ func (reads *nameReads) addImportReads(file *ast.File, fset *token.FileSet, dir 
 	}
 }
 
+// localBindings drops a binding to a predeclared name such as max, because a
+// package-level name shadows it once the whole package is checked, so the
+// identifier can still read that name.
 func localBindings(file *ast.File, fset *token.FileSet) map[*ast.Ident]types.Object {
 	info := types.Info{Uses: make(map[*ast.Ident]types.Object)}
 	config := types.Config{Error: func(error) {}}
@@ -973,6 +977,10 @@ func localBindings(file *ast.File, fset *token.FileSet) map[*ast.Ident]types.Obj
 	// Local bindings suffice to reject shadowed aliases. Dependencies and
 	// sibling files can be absent, so retain the bindings found despite errors.
 	_, _ = config.Check(file.Name.Name, fset, []*ast.File{file}, &info)
+
+	maps.DeleteFunc(info.Uses, func(_ *ast.Ident, obj types.Object) bool {
+		return obj.Parent() == types.Universe
+	})
 
 	return info.Uses
 }

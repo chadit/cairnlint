@@ -17,7 +17,9 @@ const (
 )
 
 // TestUnreadNameWithoutTestPackages covers a build that only loads the plain
-// package, even though a sibling test file reads one of its constants.
+// package, even though a sibling test file reads one of its constants. The
+// constant max shares a built-in's name, so checking the test file alone
+// resolves its read to the built-in.
 func TestUnreadNameWithoutTestPackages(t *testing.T) {
 	t.Parallel()
 
@@ -28,11 +30,14 @@ const (
 	Limit = 1
 	unread = 2
 	usedByTest = 3
+	max = 4
 )
 `,
 		fixtureTestFile: `package fixture
 
 var _ = usedByTest
+
+var _ [max + 1]byte
 `,
 		"_scratch_test.go": "package fixture\n\nfunc incomplete(\n",
 	})
