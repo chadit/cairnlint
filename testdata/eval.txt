@@ -223,9 +223,11 @@ flag dupconstliteral/example.go:82 dupconstliteral
 flag dupconstliteral/example.go:93 dupconstliteral
 flag dupconstliteral/example.go:99 dupconstliteral
 flag dupconstliteral/example_test.go:1 externaltestpkg
+flag dupconstliteral/label.go:21 dupconstliteral
 flag dupconstliteral/lineconst_test.go:1 externaltestpkg
 flag dupconstliteral/lineuse.go:5 agentstubbody
 flag dupconstliteral/linewalk.go:5 agentstubbody
+flag dupconstliteral/mode.go:14 dupconstliteral
 flag dupconstliteral/phase.go:20 agentstubbody
 flag dupconstliteral/phase.go:29 agentstubbody
 flag dupconstliteral/phase.go:37 dupconstliteral
@@ -715,6 +717,9 @@ quiet dupconstliteral/phase.go:30 dupconstliteral
 quiet dupconstliteral/status.go:12 dupconstliteral
 quiet dupconstliteral/emit.go:9 dupconstliteral
 quiet dupconstliteral/lineuse.go:6 dupconstliteral
+quiet dupconstliteral/label.go:9 dupconstliteral
+quiet dupconstliteral/label.go:14 dupconstliteral
+quiet dupconstliteral/mode.go:20 dupconstliteral
 quiet nodefaulthttpclient/example.go:28 nodefaulthttpclient
 quiet httpclienttimeout/example.go:22 httpclienttimeout
 quiet redundantbodydrain/example.go:23 redundantbodydrain
