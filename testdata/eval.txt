@@ -102,7 +102,11 @@ flag barechanreceive/example_test.go:443 barechanreceive
 flag barechanreceive/example_test.go:459 barechanreceive
 flag barechanreceive/example_test.go:511 barechanreceive
 flag barechanreceive/example_test.go:526 barechanreceive
+flag barechanreceive/example_test.go:546 barechanreceive
 flag barechanreceive/example_test.go:55 barechanreceive
+flag barechanreceive/example_test.go:604 barechanreceive
+flag barechanreceive/example_test.go:643 barechanreceive
+flag barechanreceive/example_test.go:689 barechanreceive
 flag benchreportallocs/example_test.go:1 externaltestpkg
 flag benchreportallocs/example_test.go:16 literalsize
 flag benchreportallocs/example_test.go:6 benchreportallocs
