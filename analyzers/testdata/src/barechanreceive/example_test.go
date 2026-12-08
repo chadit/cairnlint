@@ -1308,3 +1308,124 @@ func TestPassesInnerSelectReturns(t *testing.T) {
 		}
 	}
 }
+
+// Flagged: the inner select's default starts the loop over and skips the
+// return after it, so a later pass waits on held with done unread.
+func TestReportedInnerSelectContinuesBeforeReturn(t *testing.T) {
+	held := make(chan struct{})
+	start := make(chan struct{}, resultSlots)
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	for range resultSlots + 1 {
+		select {
+		case <-start:
+			go func() {
+				done <- fetch(srv)
+			}()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			default:
+				continue
+			}
+			return
+		default:
+			<-held // want `receive`
+		}
+	}
+}
+
+// Not flagged: the default case reads done before it waits on held, so a
+// later pass reads the result an earlier pass started before the wait.
+func TestPassesStartedOnEarlierPassReadsFirst(t *testing.T) {
+	held := make(chan struct{})
+	start := make(chan struct{}, resultSlots)
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	for range resultSlots + 1 {
+		select {
+		default:
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			<-held
+		case <-start:
+			go func() {
+				done <- fetch(srv)
+			}()
+			continue
+		}
+	}
+}
+
+// Not flagged: the goroutine an earlier pass starts closes held before it
+// reports, so a later pass waiting on held finds it closed.
+func TestPassesStartedWorkerClosesHeld(t *testing.T) {
+	held := make(chan struct{})
+	start := make(chan struct{}, resultSlots)
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	for range resultSlots + 1 {
+		select {
+		default:
+			<-held
+		case <-start:
+			go func() {
+				close(held)
+				done <- serve()
+			}()
+			continue
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the loop breaks right after starting the goroutine, so no
+// later pass receives from jobs with done unread.
+func TestPassesBreakAfterLaunch(t *testing.T) {
+	jobs := make(chan *fakeServer, resultSlots)
+	enqueue := func(job *fakeServer) { jobs <- job }
+	enqueue(newFakeServer(ping))
+	done := make(chan error, resultSlots)
+	for {
+		job := <-jobs
+		go func() {
+			done <- fetch(job)
+		}()
+		break
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A continue outside the select can retry serve, but the case that starts
+// the worker returns before reaching it.
+func TestPassesContinueOutsideReturningSelect(t *testing.T) {
+	held := make(chan struct{})
+	start := make(chan struct{}, resultSlots)
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	for {
+		if !testing.Short() {
+			select {
+			default:
+				<-held
+				return
+			case <-start:
+				go func() { done <- serve() }()
+				return
+			}
+		}
+		if err := serve(); err != nil {
+			continue
+		}
+		return
+	}
+}
