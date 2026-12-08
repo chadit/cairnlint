@@ -800,23 +800,84 @@ func inferredTypeArgs(info *types.Info, call *ast.CallExpr) map[ast.Expr]types.T
 	return typeArgs
 }
 
-// narrowerLiteral reports whether node is a composite literal whose type this
-// package declares in a file some build of the literal leaves out. That build
-// can give the type other field types, so only an untyped constant is sure to
-// fit its elements in both. An elided &T{} records *T, so a pointer is read
-// through.
+// narrowerLiteral reports whether node is a composite literal whose type or
+// struct fields this package declares in a file some build of the literal
+// leaves out. That build can change the element types, so only an untyped
+// constant is sure to fit them. A defined type keeps its source struct's
+// fields, as type record labelRec does.
 func (dc *dupConstChecker) narrowerLiteral(node ast.Node) bool {
 	lit, isLit := node.(*ast.CompositeLit)
 	if !isLit {
 		return false
 	}
 
-	litType := dc.pass.TypesInfo.TypeOf(lit)
+	litType := compositeType(dc.pass.TypesInfo, lit)
+
+	// One struct declares all its fields in one place, so the first field's
+	// file stands for every field's, keyed or by position.
+	fields, isStruct := compositeUnder(litType).(*types.Struct)
+	fieldsElsewhere := isStruct && fields.NumFields() > 0 && !dc.buildsWith(fields.Field(0).Pos(), lit.Pos())
+
+	return fieldsElsewhere || !dc.typeBuildsWith(litType, lit.Pos())
+}
+
+// compositeType returns the type lit builds. An elided &T{} records *T, so a
+// pointer is read through.
+func compositeType(info *types.Info, lit *ast.CompositeLit) types.Type {
+	litType := info.TypeOf(lit)
 	if pointer, isPointer := litType.(*types.Pointer); isPointer {
-		litType = pointer.Elem()
+		return pointer.Elem()
 	}
 
-	return !dc.typeBuildsWith(litType, lit.Pos())
+	return litType
+}
+
+// compositeUnder returns the underlying type whose elements a composite
+// literal of type typ fills. A type parameter has none of its own, so, as the
+// Go checker does, it takes the one every type term of its constraint shares,
+// such as []Note for T ~[]Note.
+func compositeUnder(typ types.Type) types.Type {
+	typeParam, isTypeParam := types.Unalias(typ).(*types.TypeParam)
+	if !isTypeParam {
+		return underlyingOf(typ)
+	}
+
+	unders := termUnders(typeParam.Constraint())
+	if len(unders) == 0 {
+		return nil
+	}
+
+	differs := func(under types.Type) bool { return !types.Identical(under, unders[0]) }
+	if slices.ContainsFunc(unders, differs) {
+		return nil
+	}
+
+	return unders[0]
+}
+
+// termUnders returns the underlying type of each type term in bound, through
+// unions and embedded interfaces.
+func termUnders(bound types.Type) []types.Type {
+	var unders []types.Type
+
+	if union, isUnion := bound.(*types.Union); isUnion {
+		for term := range union.Terms() {
+			unders = append(unders, termUnders(term.Type())...)
+		}
+
+		return unders
+	}
+
+	iface, isInterface := bound.Underlying().(*types.Interface)
+	if !isInterface {
+		return []types.Type{bound.Underlying()}
+	}
+
+	for embedded := range iface.EmbeddedTypes() {
+		unders = append(unders, termUnders(embedded)...)
+	}
+
+	return unders
 }
 
 // slotTypes maps each operand of node to the declared type of the slot it
@@ -857,14 +918,9 @@ func paramSlots(info *types.Info, call *ast.CallExpr) map[ast.Expr]types.Type {
 }
 
 // elementSlots maps each element value of lit to the element or field type it
-// fills. An elided &T{} records *T, so a pointer is read through.
+// fills.
 func elementSlots(info *types.Info, lit *ast.CompositeLit) map[ast.Expr]types.Type {
-	litType := info.TypeOf(lit)
-	if pointer, isPointer := litType.(*types.Pointer); isPointer {
-		litType = pointer.Elem()
-	}
-
-	container := underlyingOf(litType)
+	container := compositeUnder(compositeType(info, lit))
 	values := elementValues(lit)
 	slots := make(map[ast.Expr]types.Type, len(values))
 
