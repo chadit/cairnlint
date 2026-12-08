@@ -191,6 +191,8 @@ flag dupconstliteral/conversion.go:13 dupconstliteral
 flag dupconstliteral/conversion.go:26 dupconstliteral
 flag dupconstliteral/conversion.go:31 dupconstliteral
 flag dupconstliteral/conversion.go:37 dupconstliteral
+flag dupconstliteral/conversion.go:42 dupconstliteral
+flag dupconstliteral/conversion.go:48 dupconstliteral
 flag dupconstliteral/derived.go:20 dupconstliteral
 flag dupconstliteral/derived.go:24 dupconstliteral
 flag dupconstliteral/derived.go:28 dupconstliteral
@@ -687,6 +689,9 @@ quiet dupconstliteral/osname.go:15 dupconstliteral
 quiet dupconstliteral/conversion.go:19 dupconstliteral
 quiet dupconstliteral/cgouse.go:5 dupconstliteral
 quiet dupconstliteral/wordsize.go:14 dupconstliteral
+quiet dupconstliteral/slotdigit.go:9 dupconstliteral
+quiet dupconstliteral/shadow.go:15 dupconstliteral
+quiet dupconstliteral/conversion.go:54 dupconstliteral
 quiet nodefaulthttpclient/example.go:28 nodefaulthttpclient
 quiet httpclienttimeout/example.go:22 httpclienttimeout
 quiet redundantbodydrain/example.go:23 redundantbodydrain

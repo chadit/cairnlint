@@ -36,3 +36,20 @@ func copyReady(buf []byte) int {
 func taskQueued() TaskStatus {
 	return TaskStatus("queued") // want `string literal "queued" duplicates constant TaskQueued`
 }
+
+// readyLength measures the literal, and len(Ready) gives the same count.
+func readyLength() int {
+	return len("ready") // want `string literal "ready" duplicates constant Ready`
+}
+
+// appendReady spreads the literal into a []byte, and append takes a spread
+// string of any string type, so append(buf, Ready...) adds the same bytes.
+func appendReady(buf []byte) []byte {
+	return append(buf, "ready"...) // want `string literal "ready" duplicates constant Ready`
+}
+
+// appendReadyName keeps its literal: a []string takes string elements, and
+// Ready is a Status.
+func appendReadyName(names []string) []string {
+	return append(names, "ready")
+}

@@ -161,13 +161,18 @@ func (dc *dupConstChecker) stringConstsByValue() map[string][]*types.Const {
 }
 
 // fixed reports whether named holds the same value in every build that
-// compiles its file. A constant that reads runtime.GOOS or the word size
-// does not, so a literal equal to it on one target differs on another.
-// Results are cached because constants chain through one another.
+// compiles its file. A constant that reads runtime.GOOS, the word size, or an
+// array's length does not, so a literal equal to it on one target differs on
+// another. Results are cached because constants chain through one another,
+// and a re-entry counts as not fixed.
 func (dc *dupConstChecker) fixed(named *types.Const) bool {
 	if known, seen := dc.fixedConsts[named]; seen {
 		return known
 	}
+
+	// A shadowing constant can make an inherited initializer read the constant
+	// being checked, so a re-entry answers false instead of recursing.
+	dc.fixedConsts[named] = false
 
 	initializer, declared := dc.initializers[named]
 	isFixed := declared && dc.fixedExpr(initializer)
@@ -190,16 +195,17 @@ func (dc *dupConstChecker) fixedExpr(expr ast.Expr) bool {
 
 // fixedNode reports whether node, part of a constant's initializer, reads
 // nothing a build can change. iota, true, and false never vary. A constant
-// of another package can, as runtime.GOOS does. A constant of this package
-// stays fixed when its own initializer is fixed and its file is in every
-// build that compiles the reading file.
+// of another package can, as runtime.GOOS does, and so can the word size or
+// an array's length. A constant of this package stays fixed when its own
+// initializer is fixed and its file is in every build that compiles the
+// reading file.
 func (dc *dupConstChecker) fixedNode(node ast.Node) bool {
 	expr, isExpr := node.(ast.Expr)
 	if !isExpr {
 		return true
 	}
 
-	if wordSized(dc.pass.TypesInfo.TypeOf(expr)) {
+	if wordSized(dc.pass.TypesInfo.TypeOf(expr)) || arrayLength(dc.pass.TypesInfo, expr) {
 		return false
 	}
 
@@ -227,6 +233,33 @@ func wordSized(typ types.Type) bool {
 	basic, isBasic := typ.Underlying().(*types.Basic)
 
 	return isBasic && (basic.Kind() == types.Uint || basic.Kind() == types.Uintptr)
+}
+
+// arrayLength reports whether expr calls len or cap on an array or a pointer
+// to one. Go folds that to a constant from the array's type, which a file
+// another build swaps out can change.
+func arrayLength(info *types.Info, expr ast.Expr) bool {
+	call, isCall := expr.(*ast.CallExpr)
+	if !isCall || len(call.Args) != 1 || !info.Types[call.Fun].IsBuiltin() {
+		return false
+	}
+
+	if !isIdentNamed(call.Fun, "len") && !isIdentNamed(call.Fun, "cap") {
+		return false
+	}
+
+	argType := info.TypeOf(call.Args[0])
+	if argType == nil {
+		return false
+	}
+
+	if pointer, isPointer := argType.Underlying().(*types.Pointer); isPointer {
+		argType = pointer.Elem()
+	}
+
+	_, isArray := argType.Underlying().(*types.Array)
+
+	return isArray
 }
 
 // constraintKeys maps each file of the package to a key for the builds that
@@ -392,10 +425,10 @@ func elementValues(lit *ast.CompositeLit) []ast.Expr {
 }
 
 // conversionTarget returns T when node converts to a non-interface type T,
-// []byte when node calls the builtin copy, and nil otherwise. A string
-// literal can only be copy's source, beside a []byte destination, and any
-// string type works there. Converting a typed constant to an interface
-// would change the dynamic type.
+// []byte when node is a builtin call that takes a string of any string type,
+// and nil otherwise. Those are copy's source, len's argument, and append's
+// spread string, and every string type converts to []byte. Converting a
+// typed constant to an interface would change the dynamic type.
 func conversionTarget(info *types.Info, node ast.Node) types.Type {
 	call, isCall := node.(*ast.CallExpr)
 	if !isCall {
@@ -403,7 +436,7 @@ func conversionTarget(info *types.Info, node ast.Node) types.Type {
 	}
 
 	fun := info.Types[call.Fun]
-	if fun.IsBuiltin() && isIdentNamed(call.Fun, "copy") {
+	if fun.IsBuiltin() && takesAnyString(call) {
 		return types.NewSlice(types.Typ[types.Byte])
 	}
 
@@ -412,6 +445,17 @@ func conversionTarget(info *types.Info, node ast.Node) types.Type {
 	}
 
 	return fun.Type
+}
+
+// takesAnyString reports whether call, a builtin call, is copy, len, or a
+// spread append. Without the spread, append's element type decides, so a
+// []string would turn down a constant of a named string type.
+func takesAnyString(call *ast.CallExpr) bool {
+	if isIdentNamed(call.Fun, "append") {
+		return call.Ellipsis.IsValid()
+	}
+
+	return isIdentNamed(call.Fun, "copy") || isIdentNamed(call.Fun, "len")
 }
 
 func isIdentNamed(expr ast.Expr, name string) bool {
@@ -448,6 +492,11 @@ func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, conversion types.Type)
 	}
 
 	sameValue := dc.byValue[constant.StringVal(typeAndValue.Value)]
+	// Innermost scans the package's file scopes from the start, so a literal no
+	// constant holds stops before that walk.
+	if len(sameValue) == 0 {
+		return nil
+	}
 
 	match := dc.innermostFit(lit, sameValue, func(candidate types.Type) bool {
 		return types.AssignableTo(candidate, typeAndValue.Type)
