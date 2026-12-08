@@ -6,3 +6,7 @@ package dupconstliteral
 func emitLabel(label Phase) {
 	_ = label
 }
+
+func makeSender() func(Phase) {
+	return emitLabel
+}

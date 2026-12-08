@@ -4,3 +4,7 @@ package dupconstliteral
 func emitLabel(label string) {
 	_ = label
 }
+
+func makeSender() func(string) {
+	return emitLabel
+}
