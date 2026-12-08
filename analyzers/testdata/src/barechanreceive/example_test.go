@@ -149,3 +149,81 @@ func TestPassesResultReceivedFirst(t *testing.T) {
 	}
 	<-held
 }
+
+// Flagged: the goroutine that closes held starts only after the receive, so
+// it never runs while the test waits.
+func TestReportedFiringGoroutineStartsLater(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	<-held // want `receive`
+	go func() {
+		close(held)
+	}()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: a send evaluates its value first, so the send on held waits on its
+// own receive.
+func TestReportedSendWaitsOnItsOwnValue(t *testing.T) {
+	held := make(chan struct{}, resultSlots)
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	held <- <-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: a parenthesized receive is still a select case.
+func TestPassesParenthesizedSelectCase(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	select {
+	case (<-held):
+	case err := <-done:
+		t.Fatalf("fetch ended before reaching the held range: %v", err)
+	}
+}
+
+// Not flagged: the range over done reads the result before the test waits on
+// held.
+func TestPassesResultRangedFirst(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	for err := range done {
+		if err != nil {
+			t.Fatal(err)
+		}
+		break
+	}
+	<-held
+}
+
+// Not flagged: the bare receive is the wait for the result itself.
+func TestPassesBareReceiveFromResult(t *testing.T) {
+	done := make(chan error, resultSlots)
+	go func() {
+		if err := handshake(); err != nil {
+			return
+		}
+		done <- serve()
+	}()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
