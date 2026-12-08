@@ -9,14 +9,12 @@ import (
 	"github.com/chadit/cairnlint/analyzers"
 )
 
-// TestDupConstLiteral pins, through the fixture's want comments, each value
-// position read, the constant named when several share a value, same-build
-// pairs, derived and implicitly repeated constants, conversions, copy, len,
-// and spread append, and near misses: wrong-typed, out-of-scope, test-file,
-// build-constrained, and cgo-only constants, ones reading runtime.GOOS, the
-// word size, or an array's length, a shadowing constant's repeated
-// initializer, and any().
-// Wrapping the analyzer as main.go does keeps the generated fixture silent.
+// TestDupConstLiteral pins, through its fixture's want comments, each value
+// position, the constant named, derived constants, conversions, builtins
+// taking any string type, and generic calls, plus near misses: constants
+// whose type, scope, file, or build does not fit, whose value or type a build
+// can change, or that inference rejects. Wrapping the analyzer as main.go
+// does keeps the generated fixture silent.
 func TestDupConstLiteral(t *testing.T) {
 	t.Parallel()
 

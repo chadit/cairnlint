@@ -53,3 +53,47 @@ func appendReady(buf []byte) []byte {
 func appendReadyName(names []string) []string {
 	return append(names, "ready")
 }
+
+// printReady passes literals to print and println, which write the text of
+// any string type, so println(Ready) prints the same.
+func printReady() {
+	print("ready")   // want `string literal "ready" duplicates constant Ready`
+	println("ready") // want `string literal "ready" duplicates constant Ready`
+}
+
+// readyAs converts to a type parameter, and T(Ready) holds the same value for
+// every string type T allows.
+func readyAs[T ~string]() T {
+	return T("ready") // want `string literal "ready" duplicates constant Ready`
+}
+
+// pairTyped is a typed string, and pairUntyped an untyped one.
+const (
+	pairTyped   string = "pair-typed"
+	pairUntyped        = "pair-untyped"
+)
+
+// pair takes two values of the type its call infers.
+func pair[T any](first, second T) {}
+
+// pairAll takes any number of values of the type its call infers.
+func pairAll[T any](values ...T) {}
+
+// pairWithTyped keeps its literals: the calls infer T as any, and a typed
+// constant does not match an inferred interface, so pair(value, pairTyped)
+// does not compile.
+func pairWithTyped(value any) {
+	pair(value, "pair-typed")
+	pairAll(value, "pair-typed")
+}
+
+// pairWithUntyped infers T as any too, and an untyped constant still fits.
+func pairWithUntyped(value any) {
+	pair(value, "pair-untyped") // want `string literal "pair-untyped" duplicates constant pairUntyped`
+}
+
+// pairExplicit names T, so the typed constant converts to any as it would in
+// any other call.
+func pairExplicit(value any) {
+	pair[any](value, "pair-typed") // want `string literal "pair-typed" duplicates constant pairTyped`
+}
