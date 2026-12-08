@@ -163,10 +163,9 @@ func isRealTestFile(pass *analysis.Pass, file *ast.File) bool {
 func packageUses(pass *analysis.Pass) map[types.Object][]token.Pos {
 	scope := pass.Pkg.Scope()
 	uses := make(map[types.Object][]token.Pos, scope.Len())
-	targets := plainAssignmentTargets(pass.Files...)
 
 	for ident, obj := range pass.TypesInfo.Uses {
-		if obj.Parent() == scope && !targets[ident] {
+		if obj.Parent() == scope {
 			uses[obj] = append(uses[obj], ident.Pos())
 		}
 	}
@@ -174,61 +173,13 @@ func packageUses(pass *analysis.Pass) map[types.Object][]token.Pos {
 	return uses
 }
 
-// A compound assignment uses the target's current value. Assigning to a
-// selector or index can still read the receiver, collection or index.
-func plainAssignmentTargets(files ...*ast.File) map[*ast.Ident]bool {
-	targets := make(map[*ast.Ident]bool)
-
-	for _, file := range files {
-		ast.Inspect(file, func(node ast.Node) bool {
-			// A store in a Benchmark function or a function literal stays a
-			// read: it keeps the measured call alive, or makes a value escape
-			// for a closure handed to testing.AllocsPerRun. go test never runs
-			// a method, so a method named like a benchmark gets no such pass.
-			if _, isLit := node.(*ast.FuncLit); isLit {
-				return false
-			}
-
-			if funcDecl, isFunc := node.(*ast.FuncDecl); isFunc && funcDecl.Recv == nil && hasGoTestPrefix(funcDecl.Name.Name, benchmarkPrefix) {
-				return false
-			}
-
-			for _, expr := range plainAssignmentLHS(node) {
-				switch target := ast.Unparen(expr).(type) {
-				case *ast.Ident:
-					targets[target] = true
-				case *ast.SelectorExpr:
-					targets[target.Sel] = true
-				}
-			}
-
-			return true
-		})
-	}
-
-	return targets
-}
-
-func plainAssignmentLHS(node ast.Node) []ast.Expr {
-	switch stmt := node.(type) {
-	case *ast.AssignStmt:
-		if stmt.Tok == token.ASSIGN {
-			return stmt.Lhs
-		}
-	case *ast.RangeStmt:
-		if stmt.Tok == token.ASSIGN {
-			return []ast.Expr{stmt.Key, stmt.Value}
-		}
-	}
-
-	return nil
-}
-
 // asmConstReads takes .s files another GOARCH assembles too, since they can
 // read a constant this build never does, and every header they include,
-// since its #defines can name one. The assembler opens quoted includes from
-// the package directory first, so they resolve against dir. An unreadable
-// file is an error, because skipping it would report the constants it reads.
+// since its #defines can name one. The assembler opens an include as written
+// before it tries its -I path, and go build runs it in the package directory,
+// so a relative include resolves against dir and an absolute one stays as it
+// is. An unreadable file is an error, because skipping it would report the
+// constants it reads.
 func asmConstReads(pass *analysis.Pass, dir string) (map[string]bool, error) {
 	names := make(map[string]bool)
 	listed := slices.Concat(pass.OtherFiles, pass.IgnoredFiles)
@@ -252,7 +203,11 @@ func asmConstReads(pass *analysis.Pass, dir string) (map[string]bool, error) {
 		}
 
 		for _, include := range addAsmConstReads(names, content) {
-			pending = append(pending, filepath.Join(dir, include))
+			if !filepath.IsAbs(include) {
+				include = filepath.Join(dir, include)
+			}
+
+			pending = append(pending, include)
 		}
 	}
 
@@ -268,7 +223,7 @@ func readAsmFile(pass *analysis.Pass, listed []string, path string) ([]byte, err
 
 	readFile := os.ReadFile
 	if isListed {
-		readFile = pass.ReadFile
+		readFile = passReadFile(pass)
 	}
 
 	content, err := readFile(path)
@@ -281,6 +236,16 @@ func readAsmFile(pass *analysis.Pass, listed []string, path string) ([]byte, err
 	default:
 		return nil, fmt.Errorf("reading %s: %w", path, err)
 	}
+}
+
+// passReadFile falls back to os.ReadFile, since the analysis API leaves
+// pass.ReadFile optional for a driver.
+func passReadFile(pass *analysis.Pass) func(string) ([]byte, error) {
+	if pass.ReadFile != nil {
+		return pass.ReadFile
+	}
+
+	return os.ReadFile
 }
 
 // addAsmConstReads scans identifier tokens the way the assembler does, so a
@@ -344,7 +309,7 @@ func (reads *nameReads) scanUnloadedGoFiles(dir string) error {
 			continue
 		}
 
-		content, err := pass.ReadFile(path)
+		content, err := passReadFile(pass)(path)
 		if err != nil {
 			return fmt.Errorf("reading %s: %w", path, err)
 		}
@@ -443,10 +408,8 @@ func (reads *nameReads) parseGoReads(path string, src any) error {
 // addIdents skips an identifier that bound resolves, since it names a
 // declaration in file instead of one in the package.
 func addIdents(names map[string]bool, file *ast.File, bound map[*ast.Ident]types.Object) {
-	targets := plainAssignmentTargets(file)
-
 	ast.PreorderStack(file, nil, func(node ast.Node, stack []ast.Node) bool {
-		if ident, isIdent := node.(*ast.Ident); isIdent && !targets[ident] && bound[ident] == nil && identifierRead(ident, stack[len(stack)-1]) {
+		if ident, isIdent := node.(*ast.Ident); isIdent && bound[ident] == nil && identifierRead(ident, stack[len(stack)-1]) {
 			names[ident.Name] = true
 		}
 
@@ -841,10 +804,8 @@ func (reads *nameReads) addImportReads(file *ast.File, fset *token.FileSet) {
 		addIdents(reads.external, file, bound)
 	}
 
-	targets := plainAssignmentTargets(file)
-
 	for node := range ast.Preorder(file) {
-		if selector, isSelector := node.(*ast.SelectorExpr); isSelector && !targets[selector.Sel] && importedRead(selector, names, bound) {
+		if selector, isSelector := node.(*ast.SelectorExpr); isSelector && importedRead(selector, names, bound) {
 			reads.external[selector.Sel.Name] = true
 		}
 	}

@@ -4,7 +4,7 @@ import "testing"
 
 // Quiet: each closure's store makes new escape, so TestAllocsPerRun sees the
 // allocation it counts, as global does in go1.27.4's
-// src/testing/allocs_test.go. A store inside a function literal is a read.
+// src/testing/allocs_test.go.
 var global any
 
 var allocsPerRunTests = []struct {

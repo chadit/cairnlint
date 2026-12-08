@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -70,6 +71,55 @@ func TestUnreadNameUnreadableAssembly(t *testing.T) {
 	if !slices.ContainsFunc(errs, func(msg string) bool { return strings.Contains(msg, os.ErrPermission.Error()) }) {
 		t.Errorf("expected the assembly read error, got %q", errs)
 	}
+}
+
+// TestUnreadNameWithoutReadFile verifies that a driver that leaves
+// pass.ReadFile nil still gets the assembly and other-variant reads, which
+// the analysis API lets a driver do.
+func TestUnreadNameWithoutReadFile(t *testing.T) {
+	t.Parallel()
+
+	analyzer := *findAnalyzer("unreadname")
+	run := analyzer.Run
+	analyzer.Run = func(pass *analysis.Pass) (any, error) {
+		pass.ReadFile = nil
+
+		return run(pass)
+	}
+
+	analysistest.Run(t, analysistest.TestData(), &analyzer, "unreadname/constgroup", "unreadname/testread")
+}
+
+// TestUnreadNameAbsoluteInclude verifies that an assembly include given as an
+// absolute path is read where it points, as the assembler opens it, instead
+// of under the package directory.
+func TestUnreadNameAbsoluteInclude(t *testing.T) {
+	t.Parallel()
+
+	gopath := t.TempDir()
+	pkgDir := filepath.Join(gopath, "src", "absinclude")
+	header := filepath.Join(gopath, "include", "depth.h")
+
+	for _, dir := range []string{pkgDir, filepath.Dir(header)} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	files := map[string]string{
+		filepath.Join(pkgDir, "absinclude.go"): "package absinclude\n\nconst (\n\tLimit = 1\n" +
+			"\tdepth = 2\n\tunread = 3 // want `^constant unread is never read; `\n)\n",
+		filepath.Join(pkgDir, "depth.s"): "#include " + strconv.Quote(header) + "\n",
+		header:                           "#define DEPTH const_depth\n",
+	}
+
+	for path, content := range files {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	analysistest.Run(t, gopath, findAnalyzer("unreadname"), "absinclude")
 }
 
 // TestUnreadNameUnparsableExternalTest verifies that an external test
