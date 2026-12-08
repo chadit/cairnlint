@@ -461,6 +461,7 @@ flag dupconstliteral/derived.go:20 dupconstliteral
 flag dupconstliteral/derived.go:24 dupconstliteral
 flag dupconstliteral/derived.go:28 dupconstliteral
 flag dupconstliteral/derived.go:7 unreadname
+flag dupconstliteral/emit.go:16 dupconstliteral
 flag dupconstliteral/example.go:113 dupconstliteral
 flag dupconstliteral/example.go:14 unreadname
 flag dupconstliteral/example.go:15 unreadname
@@ -486,6 +487,11 @@ flag dupconstliteral/example.go:82 dupconstliteral
 flag dupconstliteral/example.go:93 dupconstliteral
 flag dupconstliteral/example.go:99 dupconstliteral
 flag dupconstliteral/example_test.go:1 externaltestpkg
+flag dupconstliteral/lineconst_test.go:1 externaltestpkg
+flag dupconstliteral/lineuse.go:1 unreadname
+flag dupconstliteral/lineuse.go:5 agentstubbody
+flag dupconstliteral/linewalk.go:5 agentstubbody
+flag dupconstliteral/linewalk.go:5 unreadname
 flag dupconstliteral/phase.go:20 agentstubbody
 flag dupconstliteral/phase.go:29 agentstubbody
 flag dupconstliteral/phase.go:37 dupconstliteral
@@ -496,6 +502,7 @@ flag dupconstliteral/spoolfile.go:10 dupconstliteral
 flag dupconstliteral/spoollegacy.go:2 plusbuild
 flag dupconstliteral/spoollegacy.go:8 agentstubbody
 flag dupconstliteral/spoollegacy.go:9 dupconstliteral
+flag dupconstliteral/status.go:11 agentstubbody
 flag emdash/example.go:10 agentstubbody
 flag emdash/example.go:3 emdash
 flag emdash/example.go:7 emdash
@@ -1061,6 +1068,9 @@ quiet dupconstliteral/conversion.go:86 dupconstliteral
 quiet dupconstliteral/phase.go:9 dupconstliteral
 quiet dupconstliteral/phase.go:21 dupconstliteral
 quiet dupconstliteral/phase.go:30 dupconstliteral
+quiet dupconstliteral/status.go:12 dupconstliteral
+quiet dupconstliteral/emit.go:9 dupconstliteral
+quiet dupconstliteral/lineuse.go:6 dupconstliteral
 quiet nodefaulthttpclient/example.go:28 nodefaulthttpclient
 quiet httpclienttimeout/example.go:22 httpclienttimeout
 quiet redundantbodydrain/example.go:23 redundantbodydrain
