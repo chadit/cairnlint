@@ -1206,3 +1206,105 @@ Outer:
 		<-held
 	}
 }
+
+// Flagged: the default case comes first in the source, but an earlier pass can
+// still take the case that starts the goroutine and start the loop over, so a
+// later pass waits on held with done unread.
+func TestReportedStartedOnEarlierPassDefaultFirst(t *testing.T) {
+	held := make(chan struct{})
+	start := make(chan struct{}, resultSlots)
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	for range resultSlots + 1 {
+		select {
+		default:
+			<-held // want `receive`
+		case <-start:
+			go func() {
+				done <- fetch(srv)
+			}()
+			continue
+		}
+	}
+}
+
+// Not flagged: the default case comes first in the source, and the case that
+// starts the goroutine returns, so no later pass waits on held.
+func TestPassesStartingCaseReturnsAfterDefaultWait(t *testing.T) {
+	held := make(chan struct{})
+	start := make(chan struct{}, resultSlots)
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	for range resultSlots {
+		select {
+		default:
+			if err := fetch(srv); err != nil {
+				t.Fatal(err)
+			}
+			<-held
+		case <-start:
+			go func() {
+				done <- fetch(srv)
+			}()
+			return
+		}
+	}
+}
+
+// Flagged: the inner select can take its default while done is still empty
+// and start the loop over, so a later pass waits on held with done unread.
+func TestReportedInnerSelectContinues(t *testing.T) {
+	held := make(chan struct{})
+	start := make(chan struct{}, resultSlots)
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	for range resultSlots + 1 {
+		select {
+		case <-start:
+			go func() {
+				done <- fetch(srv)
+			}()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			default:
+				continue
+			}
+		default:
+			<-held // want `receive`
+		}
+	}
+}
+
+// Not flagged: the inner select's default case returns, so a pass that starts
+// the goroutine reads done or ends the test before the loop comes around.
+func TestPassesInnerSelectReturns(t *testing.T) {
+	held := make(chan struct{})
+	start := make(chan struct{}, resultSlots)
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	for range resultSlots + 1 {
+		select {
+		case <-start:
+			go func() {
+				done <- fetch(srv)
+			}()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			default:
+				return
+			}
+		default:
+			<-held
+		}
+	}
+}
