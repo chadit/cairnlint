@@ -424,3 +424,107 @@ func TestReportedReturnInsideCallbackSkipsClose(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Flagged: the default case runs when done is not ready, so the test waits
+// on held with the result unread.
+func TestReportedWaitInDefaultCase(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	default:
+		<-held // want `receive`
+	}
+}
+
+// Flagged: with no receiver ready, the select takes the default case and
+// skips the send, so the test waits on held with the result unread.
+func TestReportedSkippedSelectSend(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	select {
+	case held <- struct{}{}:
+	default:
+	}
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: inside its own case the send on held has been made, so the
+// receive returns at once.
+func TestPassesReceiveInsideSelectSendCase(t *testing.T) {
+	held := make(chan struct{}, resultSlots)
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	select {
+	case held <- struct{}{}:
+		<-held
+	default:
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: Go reads done before it evaluates the index on the left, so
+// the result is read before the test waits on held.
+func TestPassesSelectAssignReadsResultFirst(t *testing.T) {
+	held := make(chan int)
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	results := map[int]error{}
+	go func() {
+		done <- fetch(srv)
+	}()
+	select {
+	case results[<-held] = <-done:
+	}
+	if err := results[0]; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the goroutine sends its result on its parameter before it points
+// the parameter elsewhere, so the result reaches done and sits unread.
+func TestReportedParameterSendBeforeReassignment(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		out <- fetch(srv)
+		out = nil
+	}(done)
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: parentheses around the channel the goroutine sends on still name
+// done.
+func TestReportedParenthesizedSendChannel(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		(done) <- fetch(srv)
+	}()
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

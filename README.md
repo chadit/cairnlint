@@ -632,7 +632,7 @@ is not. A literal passed straight to `WriteHeader`,
 | `tickerleak` | `NewTicker`/`NewTimer` without `defer Stop()` below Go 1.23 |
 | `chandirection` | Bidirectional `chan T` in function params |
 | `chandirclose` | `close()` on bidirectional channel param |
-| `barechanreceive` | A bare `<-ch` in a test that follows a `go` literal sending on another local channel the test has not read yet, so the test hangs if the goroutine ends before `ch` fires. A `select` on both channels, a receive from the result channel itself, a `synctest.Test` bubble, a `ch` that a `go` literal started before the receive sends on or closes before any `return`, and a `ch` the test sent on or closed first all pass |
+| `barechanreceive` | A bare `<-ch` in a test that follows a `go` literal sending on another local channel the test has not read yet, so the test hangs if the goroutine ends before `ch` fires. A `select` on both channels, a receive from the result channel itself, a `synctest.Test` bubble, a `ch` that a `go` literal started before the receive sends on or closes before any `return` that can end the function holding it, and a `ch` the test sent on or closed first all pass |
 | `stmtnoclose` | `db.Prepare` without `defer stmt.Close()` |
 | `poolresetbeforeput` | `sync.Pool.Put` without Reset (SSA) |
 
