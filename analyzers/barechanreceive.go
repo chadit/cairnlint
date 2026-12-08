@@ -61,11 +61,14 @@ func runBareChanReceive(pass *analysis.Pass) (any, error) {
 	return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
 }
 
-// chanOp is a send or receive on a channel named by an identifier. bare
-// marks a plain receive outside a select case.
+// chanOp is a send, close, or receive on a channel named by an identifier.
+// pos is where it is written. at is where it runs in source order: after its
+// operands for a send or close, and at the select's start for a receive in a
+// select case operand. bare marks a receive outside a select case.
 type chanOp struct {
 	obj  types.Object
 	pos  token.Pos
+	at   token.Pos
 	bare bool
 }
 
@@ -82,10 +85,11 @@ type bareReceiveFacts struct {
 	locals     map[types.Object]bool
 	fired      map[types.Object]token.Pos
 	selectRecv map[*ast.UnaryExpr]bool
+	enterAt    map[*ast.UnaryExpr]token.Pos
 	info       *types.Info
 	goroutines []startedGoroutine
 	receives   []chanOp
-	sends      []chanOp
+	bodyFires  []chanOp
 }
 
 // collectBodyFacts walks body without entering nested function literals,
@@ -95,6 +99,7 @@ func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 		locals:     map[types.Object]bool{},
 		fired:      map[types.Object]token.Pos{},
 		selectRecv: map[*ast.UnaryExpr]bool{},
+		enterAt:    map[*ast.UnaryExpr]token.Pos{},
 		info:       info,
 	}
 
@@ -111,8 +116,8 @@ func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 	return facts
 }
 
-// record adds node to bf when it declares, sends on, receives from, or
-// starts a goroutine over a channel.
+// record adds node to bf when it declares, sends on, closes, receives from,
+// or starts a goroutine over a channel.
 func (bf *bareReceiveFacts) record(node ast.Node) {
 	switch typed := node.(type) {
 	case *ast.Ident:
@@ -121,25 +126,68 @@ func (bf *bareReceiveFacts) record(node ast.Node) {
 		}
 	case *ast.GoStmt:
 		bf.recordGoroutine(typed)
-	case *ast.CommClause:
-		if recv := commReceive(typed.Comm); recv != nil {
-			bf.selectRecv[recv] = true
-		}
+	case *ast.SelectStmt:
+		bf.recordSelect(typed)
 	case *ast.UnaryExpr:
-		if obj := receivedChan(typed, bf.info); obj != nil {
-			bf.receives = append(bf.receives, chanOp{obj: obj, pos: typed.Pos(), bare: !bf.selectRecv[typed]})
-		}
+		bf.recordReceive(typed)
 	case *ast.RangeStmt:
 		if obj := rangedChan(typed, bf.info); obj != nil {
-			bf.receives = append(bf.receives, chanOp{obj: obj, pos: typed.Pos()})
+			bf.receives = append(bf.receives, chanOp{obj: obj, pos: typed.Pos(), at: typed.Pos()})
 		}
 	case *ast.SendStmt:
 		if obj := sentChan(typed, bf.info); obj != nil {
 			// A send evaluates its value first, so a receive inside that value
 			// happens before the send.
-			bf.sends = append(bf.sends, chanOp{obj: obj, pos: typed.End()})
+			bf.bodyFires = append(bf.bodyFires, chanOp{obj: obj, pos: typed.Pos(), at: typed.End()})
+		}
+	case *ast.CallExpr:
+		if obj := closedChan(typed, bf.info); obj != nil {
+			bf.bodyFires = append(bf.bodyFires, chanOp{obj: obj, pos: typed.Pos(), at: typed.End()})
 		}
 	}
+}
+
+// recordSelect marks each case's own receive as a select receive, and moves
+// each receive inside a case operand to the select's start, since Go
+// evaluates every case operand on entering the select, before any case
+// communicates.
+func (bf *bareReceiveFacts) recordSelect(stmt *ast.SelectStmt) {
+	for _, clause := range stmt.Body.List {
+		comm, isComm := clause.(*ast.CommClause)
+		if !isComm {
+			continue
+		}
+
+		if recv := commReceive(comm.Comm); recv != nil {
+			bf.selectRecv[recv] = true
+		}
+
+		for _, operand := range caseOperands(comm.Comm) {
+			ast.Inspect(operand, func(node ast.Node) bool {
+				if recv, isRecv := node.(*ast.UnaryExpr); isRecv && recv.Op == token.ARROW {
+					bf.enterAt[recv] = stmt.Pos()
+				}
+
+				return true
+			})
+		}
+	}
+}
+
+// recordReceive adds a receive expression that names its channel by
+// identifier, at the select's start when it sits in a select case operand.
+func (bf *bareReceiveFacts) recordReceive(expr *ast.UnaryExpr) {
+	obj := receivedChan(expr, bf.info)
+	if obj == nil {
+		return
+	}
+
+	at, entered := bf.enterAt[expr]
+	if !entered {
+		at = expr.Pos()
+	}
+
+	bf.receives = append(bf.receives, chanOp{obj: obj, pos: expr.Pos(), at: at, bare: !bf.selectRecv[expr]})
 }
 
 // recordGoroutine notes the channels a go statement's function literal sends
@@ -155,15 +203,38 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 
 	firstReturn := firstReturnPos(lit.Body)
 	started := startedGoroutine{end: stmt.End()}
+	passed := passedArgs(stmt, lit, bf.info)
 
-	ast.Inspect(lit.Body, func(node ast.Node) bool {
-		if obj := sentChan(node, bf.info); obj != nil {
-			started.sends = append(started.sends, obj)
-			bf.markFired(obj, node.Pos(), firstReturn, started.end)
+	// A send or close on a parameter reaches the channel the go statement
+	// passed for it. Anything else, nil included, stays as it is.
+	reached := func(ch types.Object) types.Object {
+		if arg, isParam := passed[ch]; isParam {
+			return arg
 		}
 
-		if obj := closedChan(node, bf.info); obj != nil {
-			bf.markFired(obj, node.Pos(), firstReturn, started.end)
+		return ch
+	}
+
+	// The earliest launch wins, since a receive only needs one goroutine
+	// started before it.
+	markFired := func(channel types.Object, pos token.Pos) {
+		if pos >= firstReturn {
+			return
+		}
+
+		if stored, seen := bf.fired[channel]; !seen || started.end < stored {
+			bf.fired[channel] = started.end
+		}
+	}
+
+	ast.Inspect(lit.Body, func(node ast.Node) bool {
+		if ch := reached(sentChan(node, bf.info)); ch != nil {
+			started.sends = append(started.sends, ch)
+			markFired(ch, node.Pos())
+		}
+
+		if ch := reached(closedChan(node, bf.info)); ch != nil {
+			markFired(ch, node.Pos())
 		}
 
 		return true
@@ -172,17 +243,131 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	bf.goroutines = append(bf.goroutines, started)
 }
 
-// markFired records obj as fired by a goroutine started at launch when the
-// statement at pos comes before the goroutine's first return. The earliest
-// launch wins, since a receive only needs one goroutine started before it.
-func (bf *bareReceiveFacts) markFired(obj types.Object, pos, firstReturn, launch token.Pos) {
-	if pos >= firstReturn {
-		return
+// waitsUnfired reports whether recv is a bare receive from a local channel
+// that no goroutine started before recv fires before returning, and that the
+// body has not sent on or closed.
+func (bf *bareReceiveFacts) waitsUnfired(recv chanOp) bool {
+	if !recv.bare || !bf.locals[recv.obj] {
+		return false
 	}
 
-	if stored, seen := bf.fired[obj]; !seen || launch < stored {
-		bf.fired[obj] = launch
+	if launch, fired := bf.fired[recv.obj]; fired && launch < recv.at {
+		return false
 	}
+
+	return !slices.ContainsFunc(bf.bodyFires, func(fire chanOp) bool {
+		return fire.obj == recv.obj && fire.at < recv.at
+	})
+}
+
+// unreadResult returns a local channel that a goroutine started before recv
+// sends on and that the body has not received from since, or nil.
+func (bf *bareReceiveFacts) unreadResult(recv chanOp) types.Object {
+	for _, started := range bf.goroutines {
+		if started.end > recv.at {
+			continue
+		}
+
+		if result := bf.firstUnread(started, recv); result != nil {
+			return result
+		}
+	}
+
+	return nil
+}
+
+// firstUnread returns the first channel started sends on, other than the
+// one recv reads, that the body has not received from between the go
+// statement and recv.
+func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, recv chanOp) types.Object {
+	for _, result := range started.sends {
+		if result != recv.obj && bf.locals[result] && !bf.receivedBetween(result, started.end, recv.at) {
+			return result
+		}
+	}
+
+	return nil
+}
+
+// receivedBetween reports whether the body receives from obj, in a select
+// case, a range, or a bare receive, after from and before until.
+func (bf *bareReceiveFacts) receivedBetween(obj types.Object, from, until token.Pos) bool {
+	return slices.ContainsFunc(bf.receives, func(recv chanOp) bool {
+		return recv.obj == obj && recv.at > from && recv.at < until
+	})
+}
+
+// reportBareReceives reports each bare receive that waits on an unfired
+// channel while a started goroutine's result sits unread.
+func reportBareReceives(pass *analysis.Pass, facts *bareReceiveFacts) {
+	for _, recv := range facts.receives {
+		if !facts.waitsUnfired(recv) {
+			continue
+		}
+
+		if result := facts.unreadResult(recv); result != nil {
+			pass.Reportf(recv.pos,
+				"bare receive from %s can block until the test times out if the goroutine that sends on %s ends first; receive both in one select",
+				recv.obj.Name(), result.Name())
+		}
+	}
+}
+
+// passedArgs maps each parameter of lit that its body never assigns to the
+// identifier the go statement passes for it, since Go copies each argument
+// into its parameter when the goroutine starts.
+func passedArgs(stmt *ast.GoStmt, lit *ast.FuncLit, info *types.Info) map[types.Object]types.Object {
+	sig, isSig := info.TypeOf(lit).(*types.Signature)
+	if !isSig {
+		return nil
+	}
+
+	params := sig.Params()
+
+	fixed := params.Len()
+	if sig.Variadic() {
+		// A variadic parameter collects its arguments into a new slice.
+		fixed--
+	}
+
+	// A call that spreads a multi-value result passes fewer arguments.
+	if len(stmt.Call.Args) < fixed {
+		return nil
+	}
+
+	assigned := assignedObjects(lit.Body, info)
+	passed := make(map[types.Object]types.Object, fixed)
+
+	for index := range fixed {
+		param := params.At(index)
+		if arg, _ := identObject(stmt.Call.Args[index], info); arg != nil && !assigned[param] {
+			passed[param] = arg
+		}
+	}
+
+	return passed
+}
+
+// assignedObjects returns the objects an assignment in body writes to.
+func assignedObjects(body *ast.BlockStmt, info *types.Info) map[types.Object]bool {
+	assigned := map[types.Object]bool{}
+
+	ast.Inspect(body, func(node ast.Node) bool {
+		assign, isAssign := node.(*ast.AssignStmt)
+		if !isAssign {
+			return true
+		}
+
+		for _, lhs := range assign.Lhs {
+			if obj, _ := identObject(lhs, info); obj != nil {
+				assigned[obj] = true
+			}
+		}
+
+		return true
+	})
+
+	return assigned
 }
 
 // firstReturnPos returns the position of the first return statement at any
@@ -200,6 +385,20 @@ func firstReturnPos(body *ast.BlockStmt) token.Pos {
 	})
 
 	return first
+}
+
+// caseOperands returns the expressions a select case evaluates on entering
+// the select: the channel and value of a send, or the channel of a receive.
+func caseOperands(comm ast.Stmt) []ast.Expr {
+	if send, isSend := comm.(*ast.SendStmt); isSend {
+		return []ast.Expr{send.Chan, send.Value}
+	}
+
+	if recv := commReceive(comm); recv != nil {
+		return []ast.Expr{recv.X}
+	}
+
+	return nil
 }
 
 // commReceive returns the receive expression a select case waits on, or nil
@@ -276,74 +475,4 @@ func closedChan(node ast.Node, info *types.Info) types.Object {
 	obj, _ := identObject(call.Args[0], info)
 
 	return obj
-}
-
-// reportBareReceives reports each bare receive that waits on an unfired
-// channel while a started goroutine's result sits unread.
-func reportBareReceives(pass *analysis.Pass, facts *bareReceiveFacts) {
-	for _, recv := range facts.receives {
-		if !facts.waitsUnfired(recv) {
-			continue
-		}
-
-		if result := facts.unreadResult(recv); result != nil {
-			pass.Reportf(recv.pos,
-				"bare receive from %s can block until the test times out if the goroutine that sends on %s ends first; receive both in one select",
-				recv.obj.Name(), result.Name())
-		}
-	}
-}
-
-// waitsUnfired reports whether recv is a bare receive from a local channel
-// that no goroutine started before recv fires before returning, and that the
-// body has not sent on.
-func (bf *bareReceiveFacts) waitsUnfired(recv chanOp) bool {
-	if !recv.bare || !bf.locals[recv.obj] {
-		return false
-	}
-
-	if launch, fired := bf.fired[recv.obj]; fired && launch < recv.pos {
-		return false
-	}
-
-	return !slices.ContainsFunc(bf.sends, func(send chanOp) bool {
-		return send.obj == recv.obj && send.pos < recv.pos
-	})
-}
-
-// unreadResult returns a local channel that a goroutine started before recv
-// sends on and that the body has not received from since, or nil.
-func (bf *bareReceiveFacts) unreadResult(recv chanOp) types.Object {
-	for _, started := range bf.goroutines {
-		if started.end > recv.pos {
-			continue
-		}
-
-		if result := bf.firstUnread(started, recv); result != nil {
-			return result
-		}
-	}
-
-	return nil
-}
-
-// firstUnread returns the first channel started sends on, other than the
-// one recv reads, that the body has not received from between the go
-// statement and recv.
-func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, recv chanOp) types.Object {
-	for _, result := range started.sends {
-		if result != recv.obj && bf.locals[result] && !bf.receivedBetween(result, started.end, recv.pos) {
-			return result
-		}
-	}
-
-	return nil
-}
-
-// receivedBetween reports whether the body receives from obj, in a select
-// case, a range, or a bare receive, after from and before until.
-func (bf *bareReceiveFacts) receivedBetween(obj types.Object, from, until token.Pos) bool {
-	return slices.ContainsFunc(bf.receives, func(recv chanOp) bool {
-		return recv.obj == obj && recv.pos > from && recv.pos < until
-	})
 }

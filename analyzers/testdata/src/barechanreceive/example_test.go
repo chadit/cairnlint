@@ -227,3 +227,97 @@ func TestPassesBareReceiveFromResult(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Not flagged: a second goroutine sends on held from inside its loop, with no
+// return ahead of the send.
+func TestPassesOtherGoroutineSendsInLoop(t *testing.T) {
+	held := make(chan int)
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	go func() {
+		for step := range 3 {
+			held <- step
+		}
+	}()
+	for range 3 {
+		<-held
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the goroutine sends its result on its parameter, which is done, so
+// the result sits unread while the test waits on held.
+func TestReportedResultSentThroughParameter(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		out <- fetch(srv)
+	}(done)
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the goroutine closes started through its parameter before
+// anything can return.
+func TestPassesStartedClosedThroughParameter(t *testing.T) {
+	started := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(ready chan<- struct{}) {
+		close(ready)
+		done <- serve()
+	}(started)
+	<-started
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the goroutine points its parameter at a new channel before
+// sending, so nothing it sends reaches done.
+func TestPassesReassignedParameter(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		out = make(chan error, resultSlots)
+		out <- fetch(srv)
+	}(done)
+	<-held
+}
+
+// Flagged: Go evaluates every case operand on entering the select, so the
+// send case waits on held before the select can pick done.
+func TestReportedSelectSendValueWaits(t *testing.T) {
+	held := make(chan struct{})
+	sink := make(chan struct{}, resultSlots)
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("serve ended before held fired: %v", err)
+	case sink <- <-held: // want `receive`
+	}
+}
+
+// Not flagged: the test closes held itself, so the receive returns at once.
+func TestPassesBodyClosesHeld(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	close(held)
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

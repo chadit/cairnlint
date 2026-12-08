@@ -91,6 +91,8 @@ flag aibuzzwords/example.go:9 aibuzzwords
 flag barechanreceive/example_test.go:1 externaltestpkg
 flag barechanreceive/example_test.go:161 barechanreceive
 flag barechanreceive/example_test.go:178 barechanreceive
+flag barechanreceive/example_test.go:261 barechanreceive
+flag barechanreceive/example_test.go:307 barechanreceive
 flag barechanreceive/example_test.go:37 barechanreceive
 flag barechanreceive/example_test.go:55 barechanreceive
 flag benchreportallocs/example_test.go:1 externaltestpkg
