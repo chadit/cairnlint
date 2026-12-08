@@ -704,3 +704,184 @@ func TestPassesParenthesizedReassignment(t *testing.T) {
 	}(done)
 	<-held
 }
+
+// Flagged: the default case skips close(held), so the test can wait on held
+// with the result unread.
+func TestReportedCloseInOneCase(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	select {
+	case <-stop:
+		close(held)
+	default:
+	}
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the default case skips the goroutine that closes held, so the test
+// can wait on held with the result unread.
+func TestReportedFiringGoroutineInOneCase(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	select {
+	case <-stop:
+		go func() {
+			close(held)
+		}()
+	default:
+	}
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: whichever case the select picks closes held, so the receive
+// returns at once.
+func TestPassesEveryCaseClosesHeld(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	select {
+	case <-stop:
+		close(held)
+	default:
+		close(held)
+	}
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: each case that reads done returns, so the path that reaches held
+// passes both defaults and leaves the result unread.
+func TestReportedNestedSelectMayNotRead(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	select {
+	case <-done:
+		return
+	default:
+		select {
+		case <-done:
+			return
+		default:
+		}
+	}
+	<-held // want `receive`
+}
+
+// Not flagged: every path past both selects reads done or stops the test, so
+// the result is read before the test waits on held.
+func TestPassesNestedSelectReads(t *testing.T) {
+	held := make(chan struct{})
+	timeout := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	default:
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-timeout:
+			t.Fatal("fetch did not finish")
+		}
+	}
+	<-held
+}
+
+// Not flagged: the default case starts the loop over before the wait, so the
+// test reaches held only after reading done.
+func TestPassesContinueSkipsWait(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	for {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			continue
+		}
+		<-held
+		return
+	}
+}
+
+// Not flagged: the labeled continue starts the outer loop over before the
+// wait, so the test reaches held only after reading done.
+func TestPassesLabeledContinueSkipsWait(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+Outer:
+	for {
+		for range resultSlots {
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			default:
+				continue Outer
+			}
+		}
+		<-held
+		return
+	}
+}
+
+// Flagged: the continue starts over a loop that ends before the wait, so the
+// test can reach held without reading done.
+func TestReportedContinueOutsideWaitLoop(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	for range resultSlots {
+		select {
+		case <-done:
+		default:
+			continue
+		}
+	}
+	<-held // want `receive`
+}
