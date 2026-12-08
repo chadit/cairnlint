@@ -83,6 +83,7 @@ func Categories() []Category {
 				tickerLeakAnalyzer(),
 				chanDirectionAnalyzer(),
 				chanDirCloseAnalyzer(),
+				bareChanReceiveAnalyzer(),
 				stmtNoCloseAnalyzer(),
 				poolResetBeforePutAnalyzer(),
 			},

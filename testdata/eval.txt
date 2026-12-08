@@ -88,6 +88,9 @@ flag aibuzzwords/example.go:3 aibuzzwords
 flag aibuzzwords/example.go:5 aibuzzwords
 flag aibuzzwords/example.go:7 aibuzzwords
 flag aibuzzwords/example.go:9 aibuzzwords
+flag barechanreceive/example_test.go:1 externaltestpkg
+flag barechanreceive/example_test.go:37 barechanreceive
+flag barechanreceive/example_test.go:55 barechanreceive
 flag benchreportallocs/example_test.go:1 externaltestpkg
 flag benchreportallocs/example_test.go:16 literalsize
 flag benchreportallocs/example_test.go:6 benchreportallocs
@@ -773,6 +776,7 @@ quiet preferwggofanout/example.go:182 preferwggofanout
 quiet tickerleak/current.go:10 tickerleak
 quiet chandirection/example.go:10 chandirection
 quiet chandirclose/example.go:10 chandirclose
+quiet barechanreceive/example_test.go:84 barechanreceive
 quiet stmtnoclose/example.go:37 stmtnoclose
 quiet poolresetbeforeput/example.go:24 poolresetbeforeput
 quiet signalhandling_good/example.go:11 signalhandling

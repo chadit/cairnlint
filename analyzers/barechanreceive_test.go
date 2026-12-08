@@ -1,0 +1,17 @@
+package analyzers_test
+
+import (
+	"testing"
+
+	"golang.org/x/tools/go/analysis/analysistest"
+)
+
+// TestBareChanReceive verifies the barechanreceive analyzer flags a bare
+// receive in a test that a goroutine's unread result can leave hanging, and
+// passes the select, exemption, synctest, and non-test shapes.
+func TestBareChanReceive(t *testing.T) {
+	t.Parallel()
+
+	testdata := analysistest.TestData()
+	analysistest.Run(t, testdata, findAnalyzer("barechanreceive"), "barechanreceive")
+}
