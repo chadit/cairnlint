@@ -1672,3 +1672,98 @@ func TestReportedContinueBeforeReturnAfterLaunch(t *testing.T) {
 		return
 	}
 }
+
+// Flagged: the break ends only the inner loop, so the outer loop's second
+// pass waits on held with the first pass's result unread in done.
+func TestReportedInnerBreakOuterLoop(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+	for i := range 2 {
+		for {
+			if i == 1 {
+				<-held // want `receive`
+			}
+			go func() {
+				done <- serve()
+			}()
+			break
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the return right after the launch ends the function, so the
+// outer loop never starts a second pass that waits on held.
+func TestPassesInnerReturnOuterLoop(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+	for i := range 2 {
+		for {
+			if i == 1 {
+				<-held
+			}
+			go func() {
+				done <- serve()
+			}()
+			return
+		}
+	}
+}
+
+// Not flagged: the labeled break ends the outer loop too, so no later pass
+// waits on held.
+func TestPassesLabeledBreakOuterLoop(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+outer:
+	for i := range 2 {
+		for {
+			if i == 1 {
+				<-held
+			}
+			go func() {
+				done <- serve()
+			}()
+			break outer
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the go statement passed the original done, so reading the
+// replacement channel leaves the worker's result unread while the test waits
+// on held.
+func TestReportedReadOfReplacedResult(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		out <- fetch(srv)
+	}(done)
+	done = make(chan error)
+	close(done)
+	<-done
+	<-held // want `receive`
+}
+
+// Not flagged: the test reads the worker's result from the original done
+// before giving done a new channel.
+func TestPassesResultReadBeforeReplacement(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		out <- fetch(srv)
+	}(done)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	done = make(chan error)
+	close(done)
+	<-done
+	<-held
+}

@@ -101,9 +101,11 @@ type runPoint struct {
 }
 
 // startedGoroutine is a go statement whose function literal sends on the
-// channels in sends.
+// channels in sends. bound marks each one it reached through a parameter,
+// since the go statement fixed that channel when it ran.
 type startedGoroutine struct {
 	stmt  *ast.GoStmt
+	bound map[types.Object]bool
 	sends []types.Object
 }
 
@@ -254,7 +256,8 @@ func (bf *bareReceiveFacts) recordReassignment(node ast.Node, at token.Pos) {
 // after that case's communication.
 func (bf *bareReceiveFacts) recordSelect(stmt *ast.SelectStmt) {
 	bf.selects = append(bf.selects, stmt)
-	seq := 0
+
+	var seq int
 
 	moveReceives := func(exprs []ast.Expr, at token.Pos) {
 		for _, expr := range exprs {
@@ -323,7 +326,7 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 		return
 	}
 
-	started := startedGoroutine{stmt: stmt}
+	started := startedGoroutine{stmt: stmt, bound: map[types.Object]bool{}}
 	passed := passedArgs(stmt, lit, bf.info)
 	assignedAt := firstAssignments(lit.Body, bf.info)
 
@@ -353,8 +356,10 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 			return
 		}
 
-		if ch := reached(sentChan(node, bf.info), node.Pos()); ch != nil {
+		if sent := sentChan(node, bf.info); sent != nil {
+			ch := reached(sent, node.Pos())
 			started.sends = append(started.sends, ch)
+			started.bound[ch] = started.bound[ch] || ch != sent
 			markFired(ch, node.Pos(), bound)
 		}
 
@@ -434,42 +439,50 @@ func (bf *bareReceiveFacts) unreadResult(wait pathGoal) types.Object {
 // wait.until reads, that sits unread when wait.until runs, either later in the
 // pass that started the goroutine or on a later pass of a loop holding both.
 func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, wait pathGoal) types.Object {
-	for _, result := range started.sends {
-		if result == wait.until.obj || !bf.locals[result] {
+	for _, obj := range started.sends {
+		if obj == wait.until.obj || !bf.locals[obj] {
 			continue
 		}
 
-		if bf.unreadSamePass(started.stmt, result, wait) || bf.unreadNextPass(started.stmt, result, wait) {
-			return result
+		result := pendingResult{launch: started.stmt, obj: obj, bound: started.bound[obj]}
+		if bf.unreadSamePass(result, wait) || bf.unreadNextPass(result, wait) {
+			return obj
 		}
 	}
 
 	return nil
 }
 
-// unreadSamePass reports whether a path that starts goStmt goes on to
-// wait.until without receiving from result or running any of wait.events.
-func (bf *bareReceiveFacts) unreadSamePass(goStmt *ast.GoStmt, result types.Object, wait pathGoal) bool {
-	if goStmt.End() >= wait.until.at {
+// unreadSamePass reports whether a path that starts the goroutine goes on to
+// wait.until without receiving the result or running any of wait.events.
+func (bf *bareReceiveFacts) unreadSamePass(result pendingResult, wait pathGoal) bool {
+	if result.launch.End() >= wait.until.at {
 		return false
 	}
 
-	covered := append(bf.casesSkipping(goStmt.Pos()), wait.events...)
+	covered := append(bf.casesSkipping(result.launch.Pos()), wait.events...)
 
-	return !bf.receivedBetween(result, goStmt.End(), pathGoal{events: covered, until: wait.until})
+	return !bf.receivedBetween(result, result.launch.End(), pathGoal{events: covered, until: wait.until})
 }
 
-// unreadNextPass reports whether a goroutine that goStmt starts on one pass
-// of a loop can leave result unread at wait.until on a later pass: some path
-// ends that pass without reading result or making the awaited channel, and
-// some path from the top of the loop reaches wait.until without reading
-// result or running one of wait.events.
-func (bf *bareReceiveFacts) unreadNextPass(goStmt *ast.GoStmt, result types.Object, wait pathGoal) bool {
-	loop := bf.innermostLoop(goStmt.Pos(), wait.until.pos)
-	if loop == nil {
-		return false
-	}
+// unreadNextPass reports whether some loop holding both the go statement and
+// wait.until lets the goroutine leave its result unread on a later pass. Each
+// loop is checked, since a break can end an inner loop's passes while an
+// outer one starts the launch again.
+func (bf *bareReceiveFacts) unreadNextPass(result pendingResult, wait pathGoal) bool {
+	return slices.ContainsFunc(bf.loopBodies, func(loop *ast.BlockStmt) bool {
+		return spans(loop, result.launch.Pos()) && spans(loop, wait.until.pos) &&
+			bf.unreadLaterPass(result, loop, wait)
+	})
+}
 
+// unreadLaterPass reports whether a goroutine started on one pass of loop
+// can leave its result unread at wait.until on a later pass: some path ends
+// that pass without reading the result or making the awaited channel, and
+// some path from the top of the loop reaches wait.until without reading the
+// result or running one of wait.events.
+func (bf *bareReceiveFacts) unreadLaterPass(result pendingResult, loop *ast.BlockStmt, wait pathGoal) bool {
+	goStmt := result.launch
 	skipped := bf.casesSkipping(goStmt.Pos())
 
 	// A fire anywhere on the pass, by goStmt itself or by another goroutine or
@@ -526,16 +539,15 @@ func (bf *bareReceiveFacts) nextPassPoints(goStmt *ast.GoStmt, loop *ast.BlockSt
 }
 
 // passLimit bounds the search for another iteration. After the launch, a
-// continue must precede any break or return sitting directly in the loop body
-// and stay inside any enclosing select case that ends the function.
+// continue must precede anything that ends loop's pass sitting directly in a
+// loop body that holds the launch, and stay inside any enclosing select case
+// that ends the function.
 func (bf *bareReceiveFacts) passLimit(goStmt *ast.GoStmt, loop *ast.BlockStmt) token.Pos {
 	limit := loop.End()
 
-	for _, stmt := range loop.List {
-		if stmt.Pos() > goStmt.End() && leavesLoop(stmt) {
-			limit = stmt.Pos()
-
-			break
+	for _, body := range bf.loopBodies {
+		if spans(body, goStmt.Pos()) && spans(loop, body.Pos()) {
+			limit = min(limit, bf.firstLeave(goStmt, body, loop))
 		}
 	}
 
@@ -553,15 +565,26 @@ func (bf *bareReceiveFacts) passLimit(goStmt *ast.GoStmt, loop *ast.BlockStmt) t
 	return limit
 }
 
-// innermostLoop returns the body of the innermost loop holding every one of
-// positions, or nil.
-func (bf *bareReceiveFacts) innermostLoop(positions ...token.Pos) *ast.BlockStmt {
+// firstLeave returns where the first statement sitting directly in body after
+// goStmt ends loop's pass, or the end of loop when none does.
+func (bf *bareReceiveFacts) firstLeave(goStmt *ast.GoStmt, body, loop *ast.BlockStmt) token.Pos {
+	for _, stmt := range body.List {
+		if stmt.Pos() > goStmt.End() && bf.leavesLoop(stmt, body, loop) {
+			return stmt.Pos()
+		}
+	}
+
+	return loop.End()
+}
+
+// innermostLoop returns the body of the innermost loop holding pos, or nil.
+func (bf *bareReceiveFacts) innermostLoop(pos token.Pos) *ast.BlockStmt {
 	var innermost *ast.BlockStmt
 
-	// Loops are recorded outermost first, so the last one holding them all is
-	// the innermost.
+	// Loops are recorded outermost first, so the last one holding pos is the
+	// innermost.
 	for _, body := range bf.loopBodies {
-		if spansAll(body, positions) {
+		if spans(body, pos) {
 			innermost = body
 		}
 	}
@@ -569,21 +592,54 @@ func (bf *bareReceiveFacts) innermostLoop(positions ...token.Pos) *ast.BlockStmt
 	return innermost
 }
 
-// receivedBetween reports whether the body receives from obj, in a select
-// case, a range, or a bare receive, after from and before goal.until runs, on
-// every select path that reaches goal.until. A path that runs one of
-// goal.events needs no receive, such as one through a case that never
-// started the sender.
-func (bf *bareReceiveFacts) receivedBetween(obj types.Object, from token.Pos, goal pathGoal) bool {
+// pendingResult is a channel a started goroutine sends its result on. bound
+// marks one the go statement passed as an argument, so a later assignment to
+// obj leaves the goroutine on the old channel.
+type pendingResult struct {
+	launch *ast.GoStmt
+	obj    types.Object
+	bound  bool
+}
+
+// receivedBetween reports whether every select path to goal.until receives
+// from result.obj after from, in a select case, a range, or a bare receive, or
+// runs one of goal.events, such as a case that never started the sender. A
+// path through an assignment to a bound channel needs the receive before it.
+func (bf *bareReceiveFacts) receivedBetween(result pendingResult, from token.Pos, goal pathGoal) bool {
+	events := slices.Concat(bf.readsBefore(result.obj, from, *goal.until), goal.events)
+	if !bf.anyOnEveryPath(pathGoal{events: events, until: goal.until}) {
+		return false
+	}
+
+	if !result.bound {
+		return true
+	}
+
+	return !slices.ContainsFunc(bf.reassigned[result.obj], func(change reassignment) bool {
+		changed := chanOp{pos: change.start, at: change.at}
+		if change.at <= from || !changed.runsBefore(*goal.until) {
+			return false
+		}
+
+		reads := bf.readsBefore(result.obj, from, changed)
+		events := slices.Concat(reads, bf.casesSkipping(change.start), goal.events)
+
+		return !bf.anyOnEveryPath(pathGoal{events: events, until: goal.until})
+	})
+}
+
+// readsBefore returns where the body receives from obj after from and before
+// until runs.
+func (bf *bareReceiveFacts) readsBefore(obj types.Object, from token.Pos, until chanOp) []token.Pos {
 	var reads []token.Pos
 
 	for _, recv := range bf.receives {
-		if recv.obj == obj && recv.at > from && recv.runsBefore(*goal.until) {
+		if recv.obj == obj && recv.at > from && recv.runsBefore(until) {
 			reads = append(reads, recv.pos)
 		}
 	}
 
-	return bf.anyOnEveryPath(pathGoal{events: append(reads, goal.events...), until: goal.until})
+	return reads
 }
 
 // anyOnEveryPath reports whether one of goal.events, sitting before
@@ -700,14 +756,26 @@ func (bf *bareReceiveFacts) branchedBody(branch *ast.BranchStmt) *ast.BlockStmt 
 	return bf.innermostLoop(branch.Pos())
 }
 
-// leavesLoop reports whether stmt, sitting directly in a loop body, ends the
-// loop whenever it runs: a break, or a return that ends the function.
-func leavesLoop(stmt ast.Stmt) bool {
+// leavesLoop reports whether stmt, sitting directly in body, a loop body
+// inside or equal to loop, ends loop's pass whenever it runs: a return, a
+// break of body when body is loop, or a labeled break of loop or a statement
+// holding it. A break of an inner loop goes on in loop.
+func (bf *bareReceiveFacts) leavesLoop(stmt ast.Stmt, body, loop *ast.BlockStmt) bool {
 	switch typed := stmt.(type) {
-	case *ast.BranchStmt:
-		return typed.Tok == token.BREAK
 	case *ast.ReturnStmt:
 		return true
+	case *ast.BranchStmt:
+		if typed.Tok != token.BREAK {
+			return false
+		}
+
+		if typed.Label == nil {
+			return body == loop
+		}
+
+		target := bf.branchedBody(typed)
+
+		return target != nil && spans(target, loop.Pos())
 	}
 
 	return false
@@ -765,17 +833,6 @@ func pickedCase(stmt *ast.SelectStmt, pos token.Pos) int {
 // spans reports whether pos falls inside node's source range.
 func spans(node ast.Node, pos token.Pos) bool {
 	return node.Pos() <= pos && pos < node.End()
-}
-
-// spansAll reports whether every one of positions falls inside node.
-func spansAll(node ast.Node, positions []token.Pos) bool {
-	for _, pos := range positions {
-		if !spans(node, pos) {
-			return false
-		}
-	}
-
-	return true
 }
 
 // reportBareReceives reports each bare receive from a local channel that a
