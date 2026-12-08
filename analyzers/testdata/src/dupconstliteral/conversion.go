@@ -18,3 +18,21 @@ func isReadyPayload(payload []byte) bool {
 func isReadyValue(value any) bool {
 	return value == any("ready")
 }
+
+// Label is another string type, and Label(Ready) holds the same Label value.
+type Label string
+
+func readyLabel() Label {
+	return Label("ready") // want `string literal "ready" duplicates constant Ready`
+}
+
+// copyReady passes a string source to copy, which takes any string type.
+func copyReady(buf []byte) int {
+	return copy(buf, "ready") // want `string literal "ready" duplicates constant Ready`
+}
+
+// taskQueued names TaskQueued over the earlier JobQueued, because the
+// conversion's own type comes first.
+func taskQueued() TaskStatus {
+	return TaskStatus("queued") // want `string literal "queued" duplicates constant TaskQueued`
+}
