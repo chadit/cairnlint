@@ -1,12 +1,14 @@
-// Package testread holds names its own tests read. Its same-package test
-// files make the test variant the one that reports, so this file expects no
-// diagnostics.
+// Package testread holds names its own tests read. Its plain variant and its
+// test variant both check this file, and the plain one counts its tests'
+// reads by name.
 package testread
 
-// Quiet: retryLimit is read only by hooks_test.go.
+// Quiet for retryLimit, which only hooks_test.go reads. Reported for
+// staleWorkers by both variants, so a -test=false run reports it too.
 const (
 	defaultWorkers = 4
 	retryLimit     = 3
+	staleWorkers   = 8 // want `^constant staleWorkers is never read; staticcheck's unused keeps it because another constant in its group is used, so delete it$`
 )
 
 // Workers returns the default worker count.

@@ -1,23 +1,26 @@
 package analyzers
 
 import (
+	"bytes"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"go/types"
-	"regexp"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"text/scanner"
 	"unicode"
-	"unicode/utf8"
 
 	"golang.org/x/tools/go/analysis"
 )
 
-// asmConstRef matches a constant that a .s file reads through go_asm.h. The
-// compiler writes `#define const_<name>` there for every package constant
-// that is not a float or complex.
-var asmConstRef = regexp.MustCompile(`\bconst_(\w+)`)
+// asmConstPrefix starts the name a .s file reads a constant by. The compiler
+// writes `#define const_<name>` into go_asm.h for every package constant that
+// is not a float or complex.
+const asmConstPrefix = "const_"
 
 // The kinds a test-file diagnostic names, spelled as the declaring keyword.
 const (
@@ -27,15 +30,16 @@ const (
 	typeKind  = "type"
 )
 
-// unreadNameAnalyzer flags package-level names nothing reads that
-// golangci-lint's unused leaves alone. unused marks a whole const group used
-// once one member is, and golangci-lint's ExportedIsUsed setting makes it
-// treat every exported name as used, even one in a _test.go file that
-// nothing reads.
+// unreadNameAnalyzer flags package-level names nothing reads. It covers two
+// gaps in golangci-lint's unused: unused marks a whole const group used once
+// one member is, and golangci-lint's ExportedIsUsed setting makes it treat
+// every exported name as used, even one in a _test.go file that nothing
+// reads. The test-file check reports unread unexported names too, which
+// unused also catches.
 func unreadNameAnalyzer() *analysis.Analyzer {
 	return &analysis.Analyzer{
 		Name: "unreadname",
-		Doc:  "flags an unexported constant nothing reads that unused keeps because another constant in its run of consecutive const lines is read or exported, and a package-level name in a _test.go file that no test reads; delete the name",
+		Doc:  "flags an unread unexported constant in a used const group or a package-level test declaration that no test reads",
 		Run:  runUnreadName,
 	}
 }
@@ -49,27 +53,30 @@ type declaredName struct {
 	own   []ast.Node
 }
 
-// nameReads answers whether a pass reads a package-level name. external
-// stays nil until an exported test-file name is found unread, because
-// filling it parses the external test package's files.
+// nameReads answers whether a pass reads a package-level name. The unloaded
+// and external maps also keep possible reads in Go files outside the pass.
 type nameReads struct {
 	pass     *analysis.Pass
 	uses     map[types.Object][]token.Pos
 	asm      map[string]bool
-	methods  map[string][]ast.Node
+	unloaded map[string]bool
 	external map[string]bool
+	methods  map[string][]ast.Node
 }
 
+// runUnreadName checks the non-test files in the plain variant and in
+// the test variant alike, because a driver run with -test=false, or
+// golangci-lint with run.tests: false, loads only the plain one. Where both
+// run, the drivers print a diagnostic reported at the same position once.
 func runUnreadName(pass *analysis.Pass) (any, error) {
-	if skipUnreadNamePass(pass) {
+	dir := unreadPackageDir(pass)
+	if pass.Pkg == nil || dir == "" {
 		return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
 	}
 
-	reads := &nameReads{
-		pass:    pass,
-		uses:    packageUses(pass),
-		asm:     asmConstReads(pass),
-		methods: methodsByReceiver(pass.Files),
+	reads, err := newNameReads(pass, dir)
+	if err != nil {
+		return nil, err
 	}
 
 	for _, file := range pass.Files {
@@ -86,16 +93,26 @@ func runUnreadName(pass *analysis.Pass) (any, error) {
 	return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
 }
 
-// skipUnreadNamePass drops the plain variant of a package that has
-// same-package _test.go files, since the test variant reads those files too
-// and reports the same constants. An external _test package is kept, because
-// its own files can hold names nothing reads.
-func skipUnreadNamePass(pass *analysis.Pass) bool {
-	if pass.Pkg == nil {
-		return true
+func newNameReads(pass *analysis.Pass, dir string) (*nameReads, error) {
+	asm, err := asmConstReads(pass)
+	if err != nil {
+		return nil, err
 	}
 
-	return !hasTestFiles(pass) && packageDirHasInternalTests(pass)
+	reads := &nameReads{
+		pass:     pass,
+		uses:     packageUses(pass),
+		asm:      asm,
+		unloaded: make(map[string]bool),
+		external: make(map[string]bool),
+		methods:  methodsByReceiver(pass.Files),
+	}
+
+	if err := reads.scanUnloadedGoFiles(dir); err != nil {
+		return nil, err
+	}
+
+	return reads, nil
 }
 
 // isRealTestFile reads the unadjusted name, because a //line directive can
@@ -109,9 +126,10 @@ func isRealTestFile(pass *analysis.Pass, file *ast.File) bool {
 func packageUses(pass *analysis.Pass) map[types.Object][]token.Pos {
 	scope := pass.Pkg.Scope()
 	uses := make(map[types.Object][]token.Pos, scope.Len())
+	targets := plainAssignmentTargets(pass.Files...)
 
 	for ident, obj := range pass.TypesInfo.Uses {
-		if obj.Parent() == scope {
+		if obj.Parent() == scope && !targets[ident] {
 			uses[obj] = append(uses[obj], ident.Pos())
 		}
 	}
@@ -119,27 +137,231 @@ func packageUses(pass *analysis.Pass) map[types.Object][]token.Pos {
 	return uses
 }
 
-// A .s file the pass cannot read counts as reading nothing, so the constants
-// it names stay reported.
-func asmConstReads(pass *analysis.Pass) map[string]bool {
+// A compound assignment uses the target's current value. Assigning to a
+// selector or index can still read the receiver, collection or index.
+func plainAssignmentTargets(files ...*ast.File) map[*ast.Ident]bool {
+	targets := make(map[*ast.Ident]bool)
+
+	for _, file := range files {
+		ast.Inspect(file, func(node ast.Node) bool {
+			for _, expr := range plainAssignmentLHS(node) {
+				switch target := ast.Unparen(expr).(type) {
+				case *ast.Ident:
+					targets[target] = true
+				case *ast.SelectorExpr:
+					targets[target.Sel] = true
+				}
+			}
+
+			return true
+		})
+	}
+
+	return targets
+}
+
+func plainAssignmentLHS(node ast.Node) []ast.Expr {
+	switch stmt := node.(type) {
+	case *ast.AssignStmt:
+		if stmt.Tok == token.ASSIGN {
+			return stmt.Lhs
+		}
+	case *ast.RangeStmt:
+		if stmt.Tok == token.ASSIGN {
+			return []ast.Expr{stmt.Key, stmt.Value}
+		}
+	}
+
+	return nil
+}
+
+// asmConstReads takes the .s files another GOARCH assembles too, since they
+// can read a constant this build never does. A file the pass cannot read is
+// an error, because skipping it would report the constants it reads.
+func asmConstReads(pass *analysis.Pass) (map[string]bool, error) {
 	names := make(map[string]bool)
 
-	for _, path := range pass.OtherFiles {
+	for _, path := range slices.Concat(pass.OtherFiles, pass.IgnoredFiles) {
 		if !strings.HasSuffix(path, ".s") {
 			continue
 		}
 
 		content, err := pass.ReadFile(path)
 		if err != nil {
+			return nil, fmt.Errorf("reading %s: %w", path, err)
+		}
+
+		addAsmConstReads(names, content)
+	}
+
+	return names, nil
+}
+
+// addAsmConstReads scans identifier tokens the way the assembler does, so a
+// const_ name in a comment reads nothing and a non-ASCII name stays whole.
+func addAsmConstReads(names map[string]bool, content []byte) {
+	var scan scanner.Scanner
+
+	scan.Init(bytes.NewReader(content))
+	scan.Mode = scanner.ScanChars | scanner.ScanFloats | scanner.ScanIdents | scanner.ScanInts |
+		scanner.ScanStrings | scanner.ScanComments | scanner.SkipComments
+	scan.IsIdentRune = isAsmIdentRune
+	scan.Error = func(*scanner.Scanner, string) {}
+
+	for tok := scan.Scan(); tok != scanner.EOF; tok = scan.Scan() {
+		if name, found := strings.CutPrefix(scan.TokenText(), asmConstPrefix); found && tok == scanner.Ident {
+			names[name] = true
+		}
+	}
+}
+
+// isAsmIdentRune follows cmd/asm, where a middle dot and a division slash
+// stand for the period and slash in a symbol name.
+func isAsmIdentRune(char rune, index int) bool {
+	switch {
+	case unicode.IsLetter(char), char == '_', char == '·', char == '∕':
+		return true
+	default:
+		return index > 0 && unicode.IsDigit(char)
+	}
+}
+
+// scanUnloadedGoFiles reads other build variants and sibling tests once.
+// The driver can supply overlays for its ignored files. Sibling tests
+// outside the pass have to come from the package directory.
+func (reads *nameReads) scanUnloadedGoFiles(dir string) error {
+	pass := reads.pass
+	seen := make(map[string]bool, len(pass.Files)+len(pass.IgnoredFiles))
+
+	for _, file := range pass.Files {
+		seen[pass.Fset.File(file.FileStart).Name()] = true
+	}
+
+	for _, path := range pass.IgnoredFiles {
+		seen[path] = true
+
+		if !strings.HasSuffix(path, ".go") {
 			continue
 		}
 
-		for _, match := range asmConstRef.FindAllSubmatch(content, -1) {
-			names[string(match[1])] = true
+		content, err := pass.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("reading %s: %w", path, err)
+		}
+
+		if err := reads.parseGoReads(path, content); err != nil {
+			return err
 		}
 	}
 
-	return names
+	return reads.scanSiblingTests(dir, seen)
+}
+
+// cgo can replace the package's Go files with extensionless build-cache
+// entries. Its generated copy carries the original package clause position.
+func unreadPackageDir(pass *analysis.Pass) string {
+	for _, file := range pass.Files {
+		path := pass.Fset.File(file.FileStart).Name()
+		if strings.HasSuffix(path, ".go") {
+			return filepath.Dir(path)
+		}
+	}
+
+	for _, file := range pass.Files {
+		path := pass.Fset.Position(file.Package).Filename
+		if filepath.IsAbs(path) && strings.HasSuffix(path, ".go") {
+			return filepath.Dir(path)
+		}
+	}
+
+	return ""
+}
+
+func (reads *nameReads) scanSiblingTests(dir string, seen map[string]bool) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("listing sibling tests: %w", err)
+	}
+
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || !strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+
+		path := filepath.Join(dir, name)
+		if seen[path] {
+			continue
+		}
+
+		if err := reads.parseGoReads(path, nil); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (reads *nameReads) parseGoReads(path string, src any) error {
+	pkg := reads.pass.Pkg
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, path, src, parser.SkipObjectResolution)
+
+	// An excluded generator can belong to another package entirely.
+	if file != nil && file.Name.Name != "" && file.Name.Name != pkg.Name() && file.Name.Name != pkg.Name()+"_test" {
+		return nil
+	}
+
+	if err != nil {
+		return fmt.Errorf("parsing %s: %w", path, err)
+	}
+
+	if file.Name.Name == pkg.Name() {
+		addIdents(reads.unloaded, file)
+
+		return nil
+	}
+
+	reads.addImportReads(file, fset)
+
+	return nil
+}
+
+func addIdents(names map[string]bool, file *ast.File) {
+	targets := plainAssignmentTargets(file)
+
+	ast.PreorderStack(file, nil, func(node ast.Node, stack []ast.Node) bool {
+		if ident, isIdent := node.(*ast.Ident); isIdent && !targets[ident] && identifierRead(ident, stack[len(stack)-1]) {
+			names[ident.Name] = true
+		}
+
+		return true
+	})
+}
+
+func identifierRead(ident *ast.Ident, parent ast.Node) bool {
+	switch syntax := parent.(type) {
+	case *ast.File, *ast.ImportSpec, *ast.BranchStmt:
+		return false
+	case *ast.AssignStmt:
+		return syntax.Tok != token.DEFINE || !slices.Contains(syntax.Lhs, ast.Expr(ident))
+	case *ast.RangeStmt:
+		return syntax.Tok != token.DEFINE || (ident != syntax.Key && ident != syntax.Value)
+	case *ast.SelectorExpr:
+		return syntax.Sel != ident
+	case *ast.FuncDecl:
+		return syntax.Name != ident
+	case *ast.TypeSpec:
+		return syntax.Name != ident
+	case *ast.ValueSpec:
+		return !slices.Contains(syntax.Names, ident)
+	case *ast.Field:
+		return !slices.Contains(syntax.Names, ident)
+	case *ast.LabeledStmt:
+		return syntax.Label != ident
+	default:
+		return true
+	}
 }
 
 func methodsByReceiver(files []*ast.File) map[string][]ast.Node {
@@ -222,12 +444,27 @@ func (reads *nameReads) keptByUnused(name declaredName) bool {
 
 func (reads *nameReads) checkTestDecl(decl ast.Decl) {
 	for _, name := range reads.testFileNames(decl) {
-		if reads.isRead(name) || reads.readByExternalTests(name) {
-			continue
+		if !reads.isRead(name) {
+			reads.reportTestName(name)
 		}
-
-		reads.pass.Reportf(name.ident.Pos(), "%s %s in a _test.go file is never read by the package's tests; delete it", name.kind, name.ident.Name)
 	}
+}
+
+// A nonconstant initializer can do work such as registering a flag or
+// receiving from a channel even when no test reads its result.
+func (reads *nameReads) reportTestName(name declaredName) {
+	var advice string
+
+	switch {
+	case name.kind != varKind:
+		advice = "; delete it"
+	case len(name.own) > 0:
+		if expr, ok := name.own[0].(ast.Expr); ok && reads.pass.TypesInfo.Types[expr].Value == nil {
+			advice = "; use _ to keep the initializer if its effects are needed"
+		}
+	}
+
+	reads.pass.Reportf(name.ident.Pos(), "%s %s in a _test.go file is never read by the package's tests%s", name.kind, name.ident.Name, advice)
 }
 
 func (reads *nameReads) testFileNames(decl ast.Decl) []declaredName {
@@ -287,13 +524,27 @@ func (reads *nameReads) valueNames(specs []ast.Spec, kind string) []declaredName
 func (reads *nameReads) specNames(valueSpec *ast.ValueSpec, kind string) []declaredName {
 	names := make([]declaredName, 0, len(valueSpec.Names))
 
-	for _, ident := range valueSpec.Names {
+	for index, ident := range valueSpec.Names {
 		if obj := reads.packageObject(ident); obj != nil {
-			names = append(names, declaredName{obj: obj, ident: ident, kind: kind, own: []ast.Node{valueSpec}})
+			names = append(names, declaredName{obj: obj, ident: ident, kind: kind, own: ownValue(valueSpec, index)})
 		}
 	}
 
 	return names
+}
+
+// ownValue gives each name only its own initializer, so in `const width,
+// Limit = 4, width + 1` Limit's value reads width. One call that returns
+// several values belongs to every name it initializes.
+func ownValue(valueSpec *ast.ValueSpec, index int) []ast.Node {
+	switch len(valueSpec.Values) {
+	case 0:
+		return nil
+	case len(valueSpec.Names):
+		return []ast.Node{valueSpec.Values[index]}
+	default:
+		return []ast.Node{valueSpec.Values[0]}
+	}
 }
 
 // A type's methods name it in their receivers, so they count as part of its
@@ -353,9 +604,14 @@ func (reads *nameReads) usesIota(expr ast.Expr) bool {
 	return false
 }
 
-// isRead reports whether the pass refers to name outside its own
-// declaration, or a .s file reads it when it is a constant.
+// isRead reports whether name is referred to outside its own declaration, by
+// the pass or by a Go file it does not type-check, or, for a constant, by a
+// .s file.
 func (reads *nameReads) isRead(name declaredName) bool {
+	if reads.unloaded[name.obj.Name()] || (name.ident.IsExported() && reads.external[name.obj.Name()]) {
+		return true
+	}
+
 	if _, isConst := name.obj.(*types.Const); isConst && reads.asm[name.obj.Name()] {
 		return true
 	}
@@ -371,51 +627,26 @@ func (name declaredName) inOwnDecl(pos token.Pos) bool {
 	})
 }
 
-// readByExternalTests reports whether the directory's external _test package
-// reads an exported name. The driver checks that package in a pass of its
-// own, so this pass parses its files, and only when a name is still unread.
-func (reads *nameReads) readByExternalTests(name declaredName) bool {
-	if !name.ident.IsExported() || strings.HasSuffix(reads.pass.Pkg.Name(), "_test") {
-		return false
+// Unqualified reads can resolve to a dot import even when the parser leaves
+// them unresolved.
+func (reads *nameReads) addImportReads(file *ast.File, fset *token.FileSet) {
+	pkg := reads.pass.Pkg
+
+	if dotImports(file, pkg) {
+		addIdents(reads.external, file)
 	}
 
-	if reads.external == nil {
-		reads.external = externalTestReads(reads.pass)
-	}
-
-	return reads.external[name.ident.Name]
-}
-
-func externalTestReads(pass *analysis.Pass) map[string]bool {
-	names := make(map[string]bool)
-	external := pass.Pkg.Name() + "_test"
-
-	for _, path := range siblingTestFiles(pass) {
-		file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.SkipObjectResolution)
-		if err != nil || file.Name.Name != external {
-			continue
-		}
-
-		addImportReads(names, file, pass.Pkg)
-	}
-
-	return names
-}
-
-// addImportReads adds the names file reads from pkg. Under a dot import any
-// identifier may be one of them, so every identifier counts, which can keep a
-// name quiet but never reports one.
-func addImportReads(names map[string]bool, file *ast.File, pkg *types.Package) {
-	dotted := dotImports(file, pkg)
 	alias := importAlias(file, pkg)
-
-	if !dotted && alias == "" {
+	if alias == "" {
 		return
 	}
 
+	targets := plainAssignmentTargets(file)
+	uses := localBindings(file, fset)
+
 	for node := range ast.Preorder(file) {
-		if name, read := importedRead(node, alias, dotted); read {
-			names[name] = true
+		if selector, isSelector := node.(*ast.SelectorExpr); isSelector && !targets[selector.Sel] && importedRead(selector, alias, uses) {
+			reads.external[selector.Sel.Name] = true
 		}
 	}
 }
@@ -428,32 +659,36 @@ func dotImports(file *ast.File, pkg *types.Package) bool {
 	})
 }
 
-func importedRead(node ast.Node, alias string, dotted bool) (string, bool) {
-	switch typed := node.(type) {
-	case *ast.Ident:
-		return typed.Name, dotted
-	case *ast.SelectorExpr:
-		pkgIdent, isIdent := typed.X.(*ast.Ident)
+func localBindings(file *ast.File, fset *token.FileSet) map[*ast.Ident]types.Object {
+	info := types.Info{Uses: make(map[*ast.Ident]types.Object)}
+	config := types.Config{Error: func(error) {}}
 
-		return typed.Sel.Name, isIdent && alias != "" && pkgIdent.Name == alias
+	// Local bindings suffice to reject shadowed aliases. Dependencies and
+	// sibling files can be absent, so retain the bindings found despite errors.
+	_, _ = config.Check(file.Name.Name, fset, []*ast.File{file}, &info)
+
+	return info.Uses
+}
+
+func importedRead(selector *ast.SelectorExpr, alias string, uses map[*ast.Ident]types.Object) bool {
+	pkgIdent, isIdent := selector.X.(*ast.Ident)
+	if !isIdent || pkgIdent.Name != alias {
+		return false
+	}
+
+	switch uses[pkgIdent].(type) {
+	case nil, *types.PkgName:
+		return true
 	default:
-		return "", false
+		return false
 	}
 }
 
 // calledByGo reports whether the toolchain calls a function by its name:
 // init, TestMain, and the Test, Benchmark, Fuzz, and Example functions that
-// go test finds. Like cmd/go, it takes TestFoo, Test, Test_foo, and Test386
-// as tests, and not Testfoo.
+// go test finds, such as TestFoo, Test, Test_foo, and Test386 but not
+// Testfoo.
 func calledByGo(name string) bool {
-	if name == "init" || name == testMainName {
-		return true
-	}
-
-	return slices.ContainsFunc([]string{testPrefix, benchmarkPrefix, fuzzPrefix, examplePrefix}, func(prefix string) bool {
-		suffix, found := strings.CutPrefix(name, prefix)
-		first, _ := utf8.DecodeRuneInString(suffix)
-
-		return found && !unicode.IsLower(first)
-	})
+	return name == "init" || name == testMainName ||
+		hasGoTestPrefix(name, testPrefix, benchmarkPrefix, fuzzPrefix, examplePrefix)
 }

@@ -16,3 +16,12 @@ func TestHook(t *testing.T) {
 		t.Fatal("hook did not run")
 	}
 }
+
+func TestDotWrites(*testing.T) {
+	(DotWriteOnly) = 1
+
+	for DotRangeOnly = range 1 {
+	}
+
+	DotCompoundCount++
+}

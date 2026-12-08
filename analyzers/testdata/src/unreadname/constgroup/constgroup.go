@@ -125,16 +125,39 @@ func RegionHeader() string {
 	return regionHeader
 }
 
-// Quiet: shard.s reads shardBits as $const_shardBits through go_asm.h.
+// Quiet for shardBits and café: shard.s reads $const_shardBits and
+// $const_café through go_asm.h. Reported for shardMask: shard.s names
+// const_shardMask only in a comment.
 const (
 	shardBits  = 6
 	shardLimit = 64
+	shardMask  = 63 // want `^constant shardMask is never read; staticcheck's unused keeps it because another constant in its group is used, so delete it$`
+	café       = 7
 )
 
-// shardShift is written in shard.s.
+// shardShift and shardSeed are written in shard.s.
 func shardShift() uint
 
-// Shards returns the shard count and its shift.
-func Shards() (int, uint) {
-	return shardLimit, shardShift()
+func shardSeed() uint
+
+// Shards returns the shard count, its shift, and its seed.
+func Shards() (int, uint, uint) {
+	return shardLimit, shardShift(), shardSeed()
 }
+
+// Quiet: constgroup_plan9.go reads workerQuota, and deleting it would break
+// the plan9 build.
+const (
+	MaxWorkers  = 8
+	workerQuota = 2
+)
+
+// Quiet: shard_plan9.s reads $const_plan9Stride, and no .s file in a linux
+// or darwin build does.
+const (
+	MaxStride   = 16
+	plan9Stride = 4
+)
+
+// Quiet: Limit's value reads width, even though both names share one spec.
+const width, Limit = 4, width + 1

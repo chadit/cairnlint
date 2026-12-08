@@ -1,7 +1,6 @@
 // Package spectable keeps constant tables that copy a spec on purpose, each
-// silenced by a //nolint:unreadname comment above its group. Its test file
-// makes the test variant the one that reports, so this file expects no
-// diagnostics.
+// silenced by a //nolint:unreadname comment above its group. Its plain and
+// test variants both check this file, so the directive has to hold in both.
 package spectable
 
 // Base type encodings, the value of AttrEncoding in a TagBaseType entry, as

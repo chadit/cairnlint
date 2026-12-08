@@ -1,6 +1,7 @@
 package testread
 
 import (
+	"flag"
 	"os"
 	"testing"
 )
@@ -33,7 +34,23 @@ func countdown(steps int) int { // want `^func countdown in a _test\.go file is 
 	return countdown(steps - 1)
 }
 
-var sampleRows = []string{"a", "b"} // want `^var sampleRows in a _test\.go file is never read by the package's tests; delete it$`
+var sampleRows = []string{"a", "b"} // want `^var sampleRows in a _test\.go file is never read by the package's tests; use _ to keep the initializer if its effects are needed$`
+
+// Reported with a note: deleting trace would also drop the -trace flag.
+var trace = flag.Bool("trace", false, "print each step") // want `^var trace in a _test\.go file is never read by the package's tests; use _ to keep the initializer if its effects are needed$`
+
+// Reported plainly: a conversion runs no code at init.
+var maxRows = int64(100) // want `^var maxRows in a _test\.go file is never read by the package's tests$`
+
+// Quiet: only hooks_plan9_test.go calls it.
+func plan9Path(name string) string {
+	return "/n/" + name
+}
+
+// Quiet: only the plan9 external test calls it.
+func Plan9Root() string {
+	return "/n"
+}
 
 // Reported: only its own field and method name it.
 type node struct { // want `^type node in a _test\.go file is never read by the package's tests; delete it$`
@@ -91,3 +108,6 @@ func init() {}
 func _() {}
 
 var _ int
+
+// Reset shares its name with the field on the local recorder in alias_test.go.
+func Reset() {} // want `^func Reset in a _test\.go file is never read by the package's tests; delete it$`

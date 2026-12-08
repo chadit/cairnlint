@@ -17,3 +17,32 @@ func TestAliasHook(t *testing.T) {
 		t.Fatalf("hook ran %d times, want 1", calls)
 	}
 }
+
+// TestShadowedAlias uses a local Reset field through the same name as the import.
+func TestShadowedAlias(t *testing.T) {
+	var reset bool
+
+	served := struct{ Reset func() }{Reset: func() { reset = true }}
+	served.Reset()
+
+	if !reset {
+		t.Fatal("local reset did not run")
+	}
+}
+
+func TestAliasWrites(*testing.T) {
+	(served.AliasWriteOnly) = 1
+	served.AliasRecord.Value = 1
+
+	for _, (served.AliasRangeOnly) = range []int{1} {
+	}
+}
+
+func TestAliasTypeSwitch(*testing.T) {
+	var value any
+
+	switch served := value.(type) {
+	case served.SwitchCaseType:
+		_ = served
+	}
+}
