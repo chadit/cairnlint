@@ -176,3 +176,51 @@ func fixtureName(prefix string) string {
 
 	return prefix + name
 }
+
+// suffixJSON is joined onto a name with +=.
+const suffixJSON = ".json"
+
+func withSuffix(name string) string {
+	name += ".json" // want `string literal ".json" duplicates constant suffixJSON`
+
+	return name
+}
+
+// JobStatus and TaskStatus are typed strings that share a value.
+type (
+	JobStatus  string
+	TaskStatus string
+)
+
+// JobQueued comes first, but only a TaskStatus constant can replace a
+// literal compared with a TaskStatus.
+const (
+	JobQueued  JobStatus  = "queued"
+	TaskQueued TaskStatus = "queued"
+)
+
+func isQueued(status TaskStatus) bool {
+	return status == "queued" // want `string literal "queued" duplicates constant TaskQueued`
+}
+
+// resizeLabel keeps its literal: OperationResize is an Operation, which a
+// string variable cannot take.
+var resizeLabel string = "resize"
+
+// inferredResize keeps its literal: OperationResize would make label an
+// Operation.
+func inferredResize(prefix string) string {
+	label := "resize"
+
+	return prefix + label + resizeLabel
+}
+
+// shellPath and spoolRoot repeat constants that a build constraint limits to
+// some builds, so the builds without them still need the literals.
+func shellPath() string {
+	return "/bin/bash"
+}
+
+func spoolRoot() string {
+	return "/var/spool/thaw"
+}
