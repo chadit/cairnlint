@@ -29,3 +29,13 @@ func sendWaiting() {
 
 	send("emit-pending") // want `string literal "emit-pending" duplicates constant emitPending`
 }
+
+// madeDone keeps its literal: outside linux, makeSender returns a func that
+// takes a Phase.
+func madeDone() {
+	makeSender()("emitted")
+}
+
+func madeWaiting() {
+	makeSender()("emit-pending") // want `string literal "emit-pending" duplicates constant emitPending`
+}

@@ -18,3 +18,8 @@ var labelList []Phase
 func pickLabel() Phase {
 	return label
 }
+
+// labelTally and labelSink take Phases outside linux.
+type labelTally map[Phase]int
+
+type labelSink func(Phase)

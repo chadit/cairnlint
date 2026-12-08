@@ -78,13 +78,15 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 
 		conversion := conversionTarget(pass.TypesInfo, node)
 		untypedOnly := inferredInterfaceArgs(pass.TypesInfo, node)
-		narrower := checker.narrowerCallee(node) || checker.narrowerLiteral(node)
+		narrower := checker.narrowerLiteral(node)
 		sources := typeSources(pass.TypesInfo, node)
+		deciders := typeDeciders(pass.TypesInfo, node)
 
 		for _, expr := range valueOperands(node) {
 			checker.report(expr, replacementContext{
 				source:      sources[expr],
 				conversion:  conversion,
+				deciders:    deciders[expr],
 				untypedOnly: untypedOnly[expr] || narrower,
 			})
 		}
@@ -563,6 +565,34 @@ func collectionSources(info *types.Info, call *ast.CallExpr) map[ast.Expr]ast.Ex
 	return sources
 }
 
+// typeDeciders maps each argument of a call to the expressions whose types
+// decide its own: the callee, which sets the parameter types, and every
+// argument when it fills a type parameter the call infers or is an operand of
+// min or max, since both take one type from all of them. duplicateOf checks
+// them once a typed constant could match.
+func typeDeciders(info *types.Info, node ast.Node) map[ast.Expr][]ast.Expr {
+	call, isCall := node.(*ast.CallExpr)
+	if !isCall {
+		return nil
+	}
+
+	callee := []ast.Expr{call.Fun}
+	everyOperand := append([]ast.Expr{call.Fun}, call.Args...)
+	jointlyTyped := info.Types[call.Fun].IsBuiltin() && (isIdentNamed(call.Fun, "min") || isIdentNamed(call.Fun, "max"))
+	inferred := inferredTypeArgs(info, call)
+	deciders := make(map[ast.Expr][]ast.Expr, len(call.Args))
+
+	for _, arg := range call.Args {
+		deciders[arg] = callee
+
+		if _, fillsInferred := inferred[arg]; jointlyTyped || fillsInferred {
+			deciders[arg] = everyOperand
+		}
+	}
+
+	return deciders
+}
+
 // caseValues returns the values every case clause of switchStmt lists.
 func caseValues(switchStmt *ast.SwitchStmt) []ast.Expr {
 	var values []ast.Expr
@@ -645,6 +675,19 @@ func inferredInterfaceArgs(info *types.Info, node ast.Node) map[ast.Expr]bool {
 		return nil
 	}
 
+	typeArgs := inferredTypeArgs(info, call)
+	untypedOnly := make(map[ast.Expr]bool, len(typeArgs))
+
+	for arg, typeArg := range typeArgs {
+		untypedOnly[arg] = types.IsInterface(typeArg)
+	}
+
+	return untypedOnly
+}
+
+// inferredTypeArgs maps each argument of call that fills a parameter typed by
+// a type parameter the call infers to the type argument inferred for it.
+func inferredTypeArgs(info *types.Info, call *ast.CallExpr) map[ast.Expr]types.Type {
 	ident, explicit := calleeIdent(call.Fun)
 	instance, isInstance := info.Instances[ident]
 	generic, isFunc := info.Uses[ident].(*types.Func)
@@ -654,32 +697,16 @@ func inferredInterfaceArgs(info *types.Info, node ast.Node) map[ast.Expr]bool {
 	}
 
 	signature := generic.Origin().Signature()
-	untypedOnly := make(map[ast.Expr]bool, len(call.Args))
+	typeArgs := make(map[ast.Expr]types.Type, len(call.Args))
 
 	for index, arg := range call.Args {
 		typeParam, isTypeParam := paramType(signature, index, call.Ellipsis.IsValid()).(*types.TypeParam)
-		if isTypeParam && typeParam.Index() >= explicit && types.IsInterface(instance.TypeArgs.At(typeParam.Index())) {
-			untypedOnly[arg] = true
+		if isTypeParam && typeParam.Index() >= explicit {
+			typeArgs[arg] = instance.TypeArgs.At(typeParam.Index())
 		}
 	}
 
-	return untypedOnly
-}
-
-// narrowerCallee reports whether node calls a function, method, or func value
-// this package declares in a file some build of the call leaves out. That
-// build can declare the callee with other parameter types, so only an untyped
-// constant is sure to fit both. A func variable declared without a type is
-// read through its initializer.
-func (dc *dupConstChecker) narrowerCallee(node ast.Node) bool {
-	call, isCall := node.(*ast.CallExpr)
-	if !isCall {
-		return false
-	}
-
-	ident, _ := calleeIdent(call.Fun)
-
-	return !dc.nameSharedWith(ident, call.Pos(), make(map[*types.Var]bool))
+	return typeArgs
 }
 
 // narrowerLiteral reports whether node is a composite literal whose type this
@@ -751,14 +778,15 @@ func isIdentNamed(expr ast.Expr, name string) bool {
 	return isIdent && ident.Name == name
 }
 
-// replacementContext is the type and build facts a literal is matched against.
-// source is the assignment target or comparison operand the literal takes a
-// type from, conversion is the type a surrounding conversion expects, and
-// untypedOnly limits the match to untyped constants when a typed one would
-// not compile in every build.
+// replacementContext holds what a literal is matched against. source is the
+// assignment target or comparison operand it takes a type from, conversion
+// is an expected conversion type, deciders are a callee or fellow operands
+// that can refuse a typed constant in another build, and untypedOnly limits
+// the match to untyped constants.
 type replacementContext struct {
 	source      ast.Expr
 	conversion  types.Type
+	deciders    []ast.Expr
 	untypedOnly bool
 }
 
@@ -795,11 +823,15 @@ func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, context replacementCon
 	// initializer, such as an inferred map's, so the checks wait for one.
 	if slices.ContainsFunc(sameValue, isTypedConst) {
 		// A literal whose type another build declares differently, or takes
-		// from a target or comparison that reads a name another build declares,
-		// accepts a typed constant in one build and refuses it in another, while
-		// an untyped one fits both.
+		// from a target, comparison, callee, or fellow operand that reads a name
+		// another build declares, accepts a typed constant in one build and
+		// refuses it in another, while an untyped one fits both.
+		notShared := func(expr ast.Expr) bool {
+			return expr != nil && !dc.sharedWith(expr, lit.Pos())
+		}
+
 		untypedOnly := context.untypedOnly || !dc.typeBuildsWith(typeAndValue.Type, lit.Pos()) ||
-			(context.source != nil && !dc.sharedWith(context.source, lit.Pos()))
+			notShared(context.source) || slices.ContainsFunc(context.deciders, notShared)
 		if untypedOnly {
 			sameValue = slices.DeleteFunc(slices.Clone(sameValue), isTypedConst)
 		}
@@ -838,20 +870,27 @@ func isTypedConst(named *types.Const) bool {
 	return !isUntyped(named.Type())
 }
 
-// sharedWith reports whether every name expr reads that this package declares
-// comes from a file in each build that compiles use's file. A name declared
-// in a file another build swaps out can have another type in that build.
+// sharedWith reports whether expr's own type, and every name expr reads that
+// this package declares, come from files in each build that compiles use's
+// file. A name or type declared in a file another build swaps out can differ
+// in that build.
 func (dc *dupConstChecker) sharedWith(expr ast.Expr, use token.Pos) bool {
-	return dc.namesSharedWith(expr, use, make(map[*types.Var]bool))
+	return dc.typeBuildsWith(dc.pass.TypesInfo.TypeOf(expr), use) && dc.namesSharedWith(expr, use, make(map[*types.Var]bool))
 }
 
 func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced map[*types.Var]bool) bool {
 	shared := true
 
 	ast.Inspect(expr, func(node ast.Node) bool {
-		ident, isIdent := node.(*ast.Ident)
-		if shared && isIdent {
-			shared = dc.nameSharedWith(ident, use, traced)
+		switch typed := node.(type) {
+		case *ast.Ident:
+			shared = shared && dc.nameSharedWith(typed, use, traced)
+		case *ast.FuncLit:
+			// A function literal's type is its signature, so a name its body
+			// reads cannot change it.
+			shared = shared && dc.namesSharedWith(typed.Type, use, traced)
+
+			return false
 		}
 
 		return shared
@@ -860,17 +899,18 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 	return shared
 }
 
-// nameSharedWith reports whether ident's declaration builds with use's file
-// when this package declares it. A variable declared without a type takes it
-// from its initializer, so that expression's names must build with use too.
-// traced visits each variable once, since a chain of them can repeat names.
+// nameSharedWith reports whether ident's declaration, and the type it declares
+// ident with, build with use's file when this package declares it. A variable
+// declared without a type takes it from its initializer, so that expression's
+// names must build with use too. traced visits each variable once, since a
+// chain of them can repeat names.
 func (dc *dupConstChecker) nameSharedWith(ident *ast.Ident, use token.Pos, traced map[*types.Var]bool) bool {
 	object := dc.pass.TypesInfo.ObjectOf(ident)
 	if object == nil || object.Pkg() != dc.pass.Pkg {
 		return true
 	}
 
-	if !dc.buildsWith(object.Pos(), use) {
+	if !dc.buildsWith(object.Pos(), use) || !dc.typeBuildsWith(object.Type(), use) {
 		return false
 	}
 

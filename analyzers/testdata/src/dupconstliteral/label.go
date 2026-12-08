@@ -116,3 +116,51 @@ func dropPending() {
 func addPending() {
 	labelList = append(labelList, "label-pending") // want `string literal "label-pending" duplicates constant labelPending`
 }
+
+// pairReady and minReady keep their literals: outside linux, T and min's
+// result take Phase from label, which labelReady cannot fill.
+func pairReady() {
+	pair(label, "label-ready")
+}
+
+func minReady() {
+	_ = min(label, "label-ready")
+}
+
+func pairPending() {
+	pair(label, "label-pending") // want `string literal "label-pending" duplicates constant labelPending`
+}
+
+func maxPending() {
+	_ = max(label, "label-pending") // want `string literal "label-pending" duplicates constant labelPending`
+}
+
+// tallyReady and sinkReady keep their literals: outside linux, labelTally
+// takes Phase keys and labelSink takes a Phase.
+func tallyReady(tally labelTally) {
+	tally["label-ready"]++
+}
+
+func sinkReady(send labelSink) {
+	send("label-ready")
+}
+
+var readySink labelSink
+
+func sinkFor() labelSink {
+	return readySink
+}
+
+// sinkForReady keeps its literal: sinkFor builds in every build, yet the
+// labelSink it returns takes a Phase outside linux.
+func sinkForReady() {
+	sinkFor()("label-ready")
+}
+
+// sendLiteralReady reports: send takes a string in every build, and reading
+// label in its body does not change that.
+func sendLiteralReady() {
+	send := func(text string) { _ = label }
+
+	send("label-ready") // want `string literal "label-ready" duplicates constant labelReady`
+}
