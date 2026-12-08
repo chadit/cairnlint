@@ -6,3 +6,15 @@ package dupconstliteral
 var label Phase
 
 const labelDefault Phase = "label-default"
+
+// labelCounts, labelRec, labelList, and pickLabel's result hold Phases
+// outside linux.
+var labelCounts map[Phase]int
+
+type labelRec struct{ Name Phase }
+
+var labelList []Phase
+
+func pickLabel() Phase {
+	return label
+}

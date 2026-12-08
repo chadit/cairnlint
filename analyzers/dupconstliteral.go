@@ -41,6 +41,7 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 		pass:         pass,
 		constraints:  constraintKeys(pass),
 		initializers: constInitializers(pass, insp),
+		inferred:     inferredVarSources(pass.TypesInfo, insp),
 		fixedConsts:  make(map[*types.Const]bool),
 	}
 	checker.byValue = checker.stringConstsByValue()
@@ -52,7 +53,7 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 		(*ast.AssignStmt)(nil),
 		(*ast.CallExpr)(nil),
 		(*ast.BinaryExpr)(nil),
-		(*ast.CaseClause)(nil),
+		(*ast.SwitchStmt)(nil),
 		(*ast.ReturnStmt)(nil),
 		(*ast.ValueSpec)(nil),
 		(*ast.IndexExpr)(nil),
@@ -75,11 +76,11 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 
 		conversion := conversionTarget(pass.TypesInfo, node)
 		untypedOnly := inferredInterfaceArgs(pass.TypesInfo, node)
-		narrowCallee := checker.narrowerCallee(node)
+		narrower := checker.narrowerCallee(node) || checker.narrowerLiteral(node)
 		sources := typeSources(node)
 
 		for _, expr := range valueOperands(node) {
-			checker.report(expr, sources[expr], conversion, untypedOnly[expr] || narrowCallee)
+			checker.report(expr, sources[expr], conversion, untypedOnly[expr] || narrower)
 		}
 
 		return true
@@ -101,6 +102,7 @@ type dupConstChecker struct {
 	byValue      map[string][]*types.Const
 	constraints  map[*token.File]string
 	initializers map[*types.Const]ast.Expr
+	inferred     map[*types.Var]ast.Expr
 	fixedConsts  map[*types.Const]bool
 }
 
@@ -140,6 +142,47 @@ func recordInitializers(info *types.Info, names []*ast.Ident, values []ast.Expr,
 	for index, name := range names {
 		if named, isConst := info.Defs[name].(*types.Const); isConst && index < len(values) {
 			initializers[named] = values[index]
+		}
+	}
+}
+
+// inferredVarSources maps each variable declared without a type, by :=, a
+// var spec with no type, or a range clause, to the expression it takes its
+// type from. picked := pick() is a string where pick returns one and a Phase
+// where another build's pick returns that, so picked varies with pick.
+func inferredVarSources(info *types.Info, insp *inspector.Inspector) map[*types.Var]ast.Expr {
+	sources := make(map[*types.Var]ast.Expr)
+	nodeFilter := []ast.Node{(*ast.AssignStmt)(nil), (*ast.ValueSpec)(nil), (*ast.RangeStmt)(nil)}
+
+	insp.Preorder(nodeFilter, func(node ast.Node) {
+		switch typed := node.(type) {
+		case *ast.AssignStmt:
+			if typed.Tok == token.DEFINE {
+				recordInferred(info, typed.Lhs, typed.Rhs, sources)
+			}
+		case *ast.ValueSpec:
+			if typed.Type == nil {
+				recordInferred(info, typed.Names, typed.Values, sources)
+			}
+		case *ast.RangeStmt:
+			if typed.Tok == token.DEFINE {
+				recordInferred(info, []ast.Expr{typed.Key, typed.Value}, []ast.Expr{typed.X}, sources)
+			}
+		}
+	})
+
+	return sources
+}
+
+// recordInferred maps each variable targets declare to the value it takes its
+// type from. A single call, comma-ok read, or range expression fills every
+// target, so the index stops at the last value. A target := redeclares is
+// left out, since it keeps the type of its first declaration.
+func recordInferred[Target ast.Expr](info *types.Info, targets []Target, values []ast.Expr, sources map[*types.Var]ast.Expr) {
+	for index, target := range targets {
+		ident, _ := ast.Expr(target).(*ast.Ident)
+		if variable, isVar := info.Defs[ident].(*types.Var); isVar {
+			sources[variable] = values[min(index, len(values)-1)]
 		}
 	}
 }
@@ -333,18 +376,20 @@ func constraintKey(file *ast.File, name string) string {
 // buildConstraint returns the file's build constraint, normalized so spacing
 // and redundant parentheses do not split two files that build together. The
 // go command reads only the //go:build line when a file has one, and falls
-// back to the // +build lines otherwise.
+// back to the // +build lines before legacyConstraintEnd otherwise.
 func buildConstraint(file *ast.File) string {
 	var (
 		goBuild   string
 		plusBuild []string
 	)
 
+	plusBuildStop := legacyConstraintEnd(file)
+
 	for _, comment := range headerComments(file) {
 		switch {
 		case constraint.IsGoBuild(comment.Text):
 			goBuild = normalizedBuildLine(comment.Text)
-		case constraint.IsPlusBuild(comment.Text):
+		case constraint.IsPlusBuild(comment.Text) && comment.Pos() < plusBuildStop:
 			plusBuild = append(plusBuild, normalizedBuildLine(comment.Text))
 		}
 	}
@@ -370,6 +415,27 @@ func headerComments(file *ast.File) []*ast.Comment {
 	}
 
 	return comments
+}
+
+// legacyConstraintEnd returns where go/build stops reading // +build lines:
+// the last blank line before the first line that does not open with //. That
+// leaves out the package doc comment, which no blank line parts from the
+// package clause, and the first group holding a /* */ comment and all after it.
+func legacyConstraintEnd(file *ast.File) token.Pos {
+	for _, group := range file.Comments {
+		if group.Pos() > file.Package {
+			break
+		}
+
+		blockComment := slices.ContainsFunc(group.List, func(comment *ast.Comment) bool {
+			return strings.HasPrefix(comment.Text, "/*")
+		})
+		if group == file.Doc || blockComment {
+			return group.Pos()
+		}
+	}
+
+	return file.Package
 }
 
 func normalizedBuildLine(text string) string {
@@ -419,8 +485,8 @@ func nameNamesPlatform(name string) bool {
 
 // valueOperands returns the expressions of node that take a value whole. A
 // map-literal key, a + operand, and a switch tag are left out on purpose,
-// while the right side of += is a whole value like any assignment's. A type
-// switch case and a generic instantiation hold types, never a literal.
+// while the right side of += is a whole value like any assignment's. A
+// generic instantiation holds types, never a literal.
 func valueOperands(node ast.Node) []ast.Expr {
 	switch typed := node.(type) {
 	case *ast.CompositeLit:
@@ -433,8 +499,8 @@ func valueOperands(node ast.Node) []ast.Expr {
 		if typed.Op == token.EQL || typed.Op == token.NEQ {
 			return []ast.Expr{typed.X, typed.Y}
 		}
-	case *ast.CaseClause:
-		return typed.List
+	case *ast.SwitchStmt:
+		return caseValues(typed)
 	case *ast.ReturnStmt:
 		return typed.Results
 	case *ast.ValueSpec:
@@ -447,9 +513,10 @@ func valueOperands(node ast.Node) []ast.Expr {
 }
 
 // typeSources maps each operand of node that takes its type from another
-// expression to that expression: the target an assignment stores it into, or
-// the other side of == or !=. Only a single call or comma-ok read fills
-// several targets, so a value list otherwise pairs one to one.
+// expression to that expression: the target an assignment stores it into, the
+// other side of == or !=, a switch tag, or the map an index reads. Only a
+// single call or comma-ok read fills several targets, so a value list
+// otherwise pairs one to one.
 func typeSources(node ast.Node) map[ast.Expr]ast.Expr {
 	switch typed := node.(type) {
 	case *ast.AssignStmt:
@@ -461,9 +528,31 @@ func typeSources(node ast.Node) map[ast.Expr]ast.Expr {
 		return targets
 	case *ast.BinaryExpr:
 		return map[ast.Expr]ast.Expr{typed.X: typed.Y, typed.Y: typed.X}
+	case *ast.SwitchStmt:
+		tags := make(map[ast.Expr]ast.Expr)
+		for _, value := range caseValues(typed) {
+			tags[value] = typed.Tag
+		}
+
+		return tags
+	case *ast.IndexExpr:
+		return map[ast.Expr]ast.Expr{typed.Index: typed.X}
 	}
 
 	return nil
+}
+
+// caseValues returns the values every case clause of switchStmt lists.
+func caseValues(switchStmt *ast.SwitchStmt) []ast.Expr {
+	var values []ast.Expr
+
+	for _, stmt := range switchStmt.Body.List {
+		if clause, isClause := stmt.(*ast.CaseClause); isClause {
+			values = append(values, clause.List...)
+		}
+	}
+
+	return values
 }
 
 // elementValues returns each element of lit, taking the value of a keyed
@@ -570,6 +659,25 @@ func (dc *dupConstChecker) narrowerCallee(node ast.Node) bool {
 	callee := dc.pass.TypesInfo.Uses[ident]
 
 	return callee != nil && callee.Pkg() == dc.pass.Pkg && !dc.buildsWith(callee.Pos(), call.Pos())
+}
+
+// narrowerLiteral reports whether node is a composite literal whose type this
+// package declares in a file some build of the literal leaves out. That build
+// can give the type other field types, so only an untyped constant is sure to
+// fit its elements in both. An elided &T{} records *T, so a pointer is read
+// through.
+func (dc *dupConstChecker) narrowerLiteral(node ast.Node) bool {
+	lit, isLit := node.(*ast.CompositeLit)
+	if !isLit {
+		return false
+	}
+
+	litType := dc.pass.TypesInfo.TypeOf(lit)
+	if pointer, isPointer := litType.(*types.Pointer); isPointer {
+		litType = pointer.Elem()
+	}
+
+	return !dc.typeBuildsWith(litType, lit.Pos())
 }
 
 // calleeIdent returns the identifier naming call's function, the package
@@ -699,19 +807,48 @@ func isUntyped(typ types.Type) bool {
 // comes from a file in each build that compiles use's file. A name declared
 // in a file another build swaps out can have another type in that build.
 func (dc *dupConstChecker) sharedWith(expr ast.Expr, use token.Pos) bool {
+	return dc.namesSharedWith(expr, use, make(map[*types.Var]bool))
+}
+
+func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced map[*types.Var]bool) bool {
 	shared := true
 
 	ast.Inspect(expr, func(node ast.Node) bool {
 		ident, isIdent := node.(*ast.Ident)
 		if shared && isIdent {
-			object := dc.pass.TypesInfo.ObjectOf(ident)
-			shared = object == nil || object.Pkg() != dc.pass.Pkg || dc.buildsWith(object.Pos(), use)
+			shared = dc.nameSharedWith(ident, use, traced)
 		}
 
 		return shared
 	})
 
 	return shared
+}
+
+// nameSharedWith reports whether ident's declaration builds with use's file
+// when this package declares it. A variable declared without a type takes it
+// from its initializer, so that expression's names must build with use too.
+// traced visits each variable once, since a chain of them can repeat names.
+func (dc *dupConstChecker) nameSharedWith(ident *ast.Ident, use token.Pos, traced map[*types.Var]bool) bool {
+	object := dc.pass.TypesInfo.ObjectOf(ident)
+	if object == nil || object.Pkg() != dc.pass.Pkg {
+		return true
+	}
+
+	if !dc.buildsWith(object.Pos(), use) {
+		return false
+	}
+
+	variable, _ := object.(*types.Var)
+
+	initializer, inferred := dc.inferred[variable]
+	if !inferred || traced[variable] {
+		return true
+	}
+
+	traced[variable] = true
+
+	return dc.namesSharedWith(initializer, use, traced)
 }
 
 // innermostFit returns the candidate whose type fits, whose file builds with
