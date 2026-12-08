@@ -53,6 +53,23 @@ func TestUnreadNameSkipsSiblingTestsWithNothingToReport(t *testing.T) {
 	}
 }
 
+// TestUnreadNameSkipsNamedFileRun covers a run on one named file, which loads
+// only that file. The constant it declares is read in a sibling file the run
+// never loads, so reporting it would be a false positive.
+func TestUnreadNameSkipsNamedFileRun(t *testing.T) {
+	t.Parallel()
+
+	root := writeModule(t, map[string]string{
+		fixtureFile: "package fixture\n\nconst (\n\tLimit     = 1\n\tbatchSize = 2\n)\n",
+		"reader.go": "package fixture\n\nfunc Batch() int { return batchSize }\n",
+	})
+
+	run := runTool(t, root, nil, "-unreadname", fixtureFile)
+	if run.code != exitClean || run.stderr != "" {
+		t.Errorf("exit code %d, want %d with no output; stderr:\n%s", run.code, exitClean, run.stderr)
+	}
+}
+
 // TestUnreadNameInRedirectedTestFile covers a //line directive before the
 // package clause that makes a test helper's reported position look like it
 // came from a non-test file.

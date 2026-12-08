@@ -80,10 +80,13 @@ type nameGroup struct {
 // runUnreadName checks the non-test files in the plain variant and in
 // the test variant alike, because a driver run with -test=false, or
 // golangci-lint with run.tests: false, loads only the plain one. Where both
-// run, the drivers print a diagnostic reported at the same position once.
+// run, plain-text output prints a diagnostic reported at the same position
+// once, but -json lists it under each package.
 func runUnreadName(pass *analysis.Pass) (any, error) {
 	dir := unreadPackageDir(pass)
-	if pass.Pkg == nil || dir == "" {
+	// A run on named files loads only those files, as command-line-arguments,
+	// so a reader in a sibling production file never reaches the pass.
+	if pass.Pkg == nil || dir == "" || pass.Pkg.Path() == "command-line-arguments" {
 		return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
 	}
 
@@ -221,12 +224,11 @@ func plainAssignmentLHS(node ast.Node) []ast.Expr {
 	return nil
 }
 
-// asmConstReads takes the .s files another GOARCH assembles too, since they
-// can read a constant this build never does, and every header they include,
-// since a #define there can name a const_ constant. The assembler runs in the
-// package directory and opens a quoted include from there first, so a nested
-// header or a .hpp one resolves against dir. A file that cannot be read is an
-// error, because skipping it would report the constants it reads.
+// asmConstReads takes .s files another GOARCH assembles too, since they can
+// read a constant this build never does, and every header they include,
+// since its #defines can name one. The assembler opens quoted includes from
+// the package directory first, so they resolve against dir. An unreadable
+// file is an error, because skipping it would report the constants it reads.
 func asmConstReads(pass *analysis.Pass, dir string) (map[string]bool, error) {
 	names := make(map[string]bool)
 	listed := slices.Concat(pass.OtherFiles, pass.IgnoredFiles)
