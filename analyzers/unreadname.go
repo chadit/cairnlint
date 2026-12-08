@@ -3,9 +3,11 @@ package analyzers
 import (
 	"bytes"
 	"errors"
+	"flag"
 	"fmt"
 	"go/ast"
 	"go/build"
+	"go/constant"
 	"go/parser"
 	"go/token"
 	"go/types"
@@ -204,24 +206,39 @@ func asmConstReads(pass *analysis.Pass, dir string) (map[string]bool, bool, erro
 			return nil, false, err
 		}
 
-		// The assembler runs in dir under go build, and it opens an include
-		// as written before it tries its -I path.
-		for _, include := range addAsmConstReads(names, content) {
-			includePath := include
-			if !filepath.IsAbs(includePath) {
-				includePath = filepath.Join(dir, includePath)
-			}
-
-			switch {
-			case slices.Contains(listed, includePath) || !missingFile(includePath):
-				pending = append(pending, includePath)
-			case !toolchainHeader(include):
-				complete = false
-			}
-		}
+		found, hidden := resolveAsmIncludes(dir, listed, addAsmConstReads(names, content))
+		pending = append(pending, found...)
+		complete = complete && !hidden
 	}
 
 	return names, complete, nil
+}
+
+// resolveAsmIncludes resolves each include the way the assembler does under
+// go build: it runs in dir and opens an include as written before it tries
+// its -I path. It reports whether an include is neither there nor among the
+// toolchain's headers.
+func resolveAsmIncludes(dir string, listed, includes []string) ([]string, bool) {
+	var (
+		found  []string
+		hidden bool
+	)
+
+	for _, include := range includes {
+		includePath := include
+		if !filepath.IsAbs(includePath) {
+			includePath = filepath.Join(dir, includePath)
+		}
+
+		switch {
+		case slices.Contains(listed, includePath) || !missingFile(includePath):
+			found = append(found, includePath)
+		case !toolchainHeader(include):
+			hidden = true
+		}
+	}
+
+	return found, hidden
 }
 
 // readAsmFile reads a listed file through the pass, which keeps the driver's
@@ -349,25 +366,24 @@ func (reads *nameReads) scanUnloadedGoFiles(dir string) error {
 		}
 	}
 
-	return reads.scanSiblingTests(reads.siblingTestDir(dir), seen)
+	return reads.scanSiblingTests(dir, seen)
 }
 
-// siblingTestDir prefers a _test.go file's directory over dir, because go vet
-// -overlay hands the pass a replaced production file at its replacement's
-// path, away from the external tests that read the package's test helpers.
-func (reads *nameReads) siblingTestDir(dir string) string {
-	for _, file := range reads.pass.Files {
-		if isRealTestFile(reads.pass, file) {
-			return filepath.Dir(reads.pass.Fset.File(file.FileStart).Name())
+// go vet runs its tool in the package directory, and with -overlay it hands
+// the pass each replaced file at the replacement's own path, so no file path
+// can be trusted there. cgo can replace the package's Go files with
+// extensionless build-cache entries. Its generated copy carries the original
+// package clause position.
+func unreadPackageDir(pass *analysis.Pass) string {
+	if vetToolMode() {
+		wd, err := os.Getwd()
+		if err != nil {
+			return ""
 		}
+
+		return wd
 	}
 
-	return dir
-}
-
-// cgo can replace the package's Go files with extensionless build-cache
-// entries. Its generated copy carries the original package clause position.
-func unreadPackageDir(pass *analysis.Pass) string {
 	for _, file := range pass.Files {
 		path := pass.Fset.File(file.FileStart).Name()
 		if strings.HasSuffix(path, ".go") {
@@ -383,6 +399,14 @@ func unreadPackageDir(pass *analysis.Pass) string {
 	}
 
 	return ""
+}
+
+// vetToolMode repeats the check multichecker.Main runs before it hands a go
+// vet config file to unitchecker.
+func vetToolMode() bool {
+	args := flag.Args()
+
+	return len(args) == 1 && strings.HasSuffix(args[0], ".cfg")
 }
 
 func (reads *nameReads) scanSiblingTests(dir string, seen map[string]bool) error {
@@ -811,22 +835,36 @@ func (reads *nameReads) usesIota(valueSpec *ast.ValueSpec) bool {
 }
 
 // isRead reports whether name is referred to outside its own declaration, by
-// the pass or by a Go file it does not type-check, or, for a constant, by
-// assembly or a header it includes. A header the analyzer cannot find makes
-// every constant read. A //go:linkname target counts as read, since another
-// package can reach it through the linker.
+// the pass or by a Go file it does not type-check, or, for a constant other
+// than a float or complex one, by assembly or a header it includes. A header
+// the analyzer cannot find makes every such constant read. A //go:linkname
+// target counts as read, since another package can reach it through the
+// linker.
 func (reads *nameReads) isRead(name declaredName) bool {
 	if reads.unloaded[name.obj.Name()] || reads.linknamed[name.obj.Name()] || (name.ident.IsExported() && reads.external[name.obj.Name()]) {
 		return true
 	}
 
-	if _, isConst := name.obj.(*types.Const); isConst && (reads.asmHidden || reads.asm[name.obj.Name()]) {
+	if asmReadable(name.obj) && (reads.asmHidden || reads.asm[name.obj.Name()]) {
 		return true
 	}
 
 	return slices.ContainsFunc(reads.uses[name.obj], func(pos token.Pos) bool {
 		return !name.inOwnDecl(pos)
 	})
+}
+
+// asmReadable leaves out float and complex constants, because the compiler
+// writes no const_ #define for them into go_asm.h.
+func asmReadable(obj types.Object) bool {
+	constObj, isConst := obj.(*types.Const)
+	if !isConst {
+		return false
+	}
+
+	kind := constObj.Val().Kind()
+
+	return kind != constant.Float && kind != constant.Complex
 }
 
 func (name declaredName) inOwnDecl(pos token.Pos) bool {
