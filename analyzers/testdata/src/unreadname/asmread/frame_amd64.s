@@ -1,6 +1,10 @@
 #include "go_asm.h"
 #include "textflag.h"
 
+// ·fileLocal<> is a file-local symbol, so it names nothing in Go.
+DATA	·fileLocal<>+0(SB)/8, $1
+GLOBL	·fileLocal<>(SB), RODATA, $8
+
 // go_asm.h defines const_testBuild only in the test build, the only build
 // that declares the names below. The TEXT line stays outside the guard
 // because the symbol-list pass runs against an empty go_asm.h.

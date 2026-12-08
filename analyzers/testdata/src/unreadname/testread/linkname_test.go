@@ -24,3 +24,10 @@ func samePackagePull()
 func TestSamePackagePull(*testing.T) {
 	samePackagePull()
 }
+
+//go:linkname callExternalHook unreadname/testread_test.externalHook
+func callExternalHook()
+
+func TestCallExternalHook(*testing.T) {
+	callExternalHook()
+}

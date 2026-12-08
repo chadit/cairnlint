@@ -9,6 +9,7 @@ func TestPlan9Path(t *testing.T) {
 }
 
 func TestPlan9Writes(plan9ParameterOnly *testing.T) {
+	plan9ParameterOnly.Helper()
 	plan9WriteOnly = 1
 	var record struct{ plan9FieldOnly int }
 	_ = record.plan9FieldOnly

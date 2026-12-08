@@ -24,6 +24,10 @@ var limit uint64 = 100
 // assembler resolves in package os instead of this one.
 var Args []string // want `^var Args in a _test.go file is never read by the package's tests$`
 
+// Reported for fileLocal, because frame_amd64.s reads only ·fileLocal<>, a
+// file-local symbol the assembler keeps apart from this package's names.
+var fileLocal uint64 // want `^var fileLocal in a _test.go file is never read by the package's tests$`
+
 // Reported for unusedFrame, because no Go file or assembly reads it or its
 // layout macros.
 type unusedFrame struct{ pc uintptr } // want `^type unusedFrame in a _test.go file is never read by the package's tests; delete it$`

@@ -16,8 +16,8 @@ var plan9WriteOnly int
 
 var plan9RangeOnly int
 
-// Reported: hooks_plan9_test.go only declares a field and a parameter with
-// these names.
+// Reported: hooks_plan9_test.go only declares a field with one of these names
+// and reads a parameter with the other.
 var plan9FieldOnly int // want `^var plan9FieldOnly in a _test\.go file is never read by the package's tests$`
 
 var plan9ParameterOnly int // want `^var plan9ParameterOnly in a _test\.go file is never read by the package's tests$`

@@ -306,16 +306,38 @@ func passReadFile(pass *analysis.Pass) func(string) ([]byte, error) {
 	return os.ReadFile
 }
 
-// addAsmIdents scans identifier tokens the way the assembler does, so a name
-// in a comment reads nothing and a non-ASCII name stays whole. It records
-// every identifier, because a const_ macro, a struct layout macro, and a
-// package symbol all reach assembly as one. It returns the names the file's
-// #include lines give.
+type asmToken struct {
+	text string
+	kind rune
+}
+
+// addAsmIdents records every identifier, because a const_ macro, a struct
+// layout macro, and a package symbol all reach assembly as one. It skips a
+// file-local symbol and returns the names the file's #include lines give.
 func addAsmIdents(names map[string]bool, content []byte) []string {
+	var includes []string
+
+	tokens := scanAsmTokens(content)
+	for index, tok := range tokens {
+		if tok.kind == scanner.Ident && !fileLocalSymbol(tokens[index+1:]) {
+			names[tok.text] = true
+		}
+
+		if include, err := strconv.Unquote(tok.text); err == nil && tok.kind == scanner.String && index >= 2 &&
+			tokens[index-2].text == "#" && tokens[index-1].text == "include" {
+			includes = append(includes, include)
+		}
+	}
+
+	return includes
+}
+
+// scanAsmTokens scans the way the assembler does, so a name in a comment
+// reads nothing and a non-ASCII name stays whole.
+func scanAsmTokens(content []byte) []asmToken {
 	var (
-		scan                 scanner.Scanner
-		includes             []string
-		twoBefore, oneBefore string
+		scan   scanner.Scanner
+		tokens []asmToken
 	)
 
 	scan.Init(bytes.NewReader(content))
@@ -325,19 +347,18 @@ func addAsmIdents(names map[string]bool, content []byte) []string {
 	scan.Error = func(*scanner.Scanner, string) {}
 
 	for tok := scan.Scan(); tok != scanner.EOF; tok = scan.Scan() {
-		text := scan.TokenText()
-		if tok == scanner.Ident {
-			names[text] = true
-		}
-
-		if include, err := strconv.Unquote(text); err == nil && tok == scanner.String && twoBefore == "#" && oneBefore == "include" {
-			includes = append(includes, include)
-		}
-
-		twoBefore, oneBefore = oneBefore, text
+		tokens = append(tokens, asmToken{kind: tok, text: scan.TokenText()})
 	}
 
-	return includes
+	return tokens
+}
+
+// fileLocalSymbol reports whether the tokens after a symbol give the <>
+// suffix, which keeps the symbol visible only in its own file, so it names
+// nothing in Go. An ABI selector such as <ABIInternal> still names the Go
+// function.
+func fileLocalSymbol(next []asmToken) bool {
+	return len(next) >= 2 && next[0].text == "<" && next[1].text == ">"
 }
 
 // isAsmIdentRune follows cmd/asm, where a middle dot and a division slash
@@ -464,7 +485,7 @@ func (reads *nameReads) parseGoReads(path string, src any) error {
 	file, err := parser.ParseFile(fset, path, src, parser.SkipObjectResolution|parser.ParseComments)
 
 	// An excluded generator can belong to another package entirely.
-	if file != nil && file.Name.Name != "" && file.Name.Name != pkg.Name() && file.Name.Name != pkg.Name()+"_test" {
+	if file != nil && file.Name.Name != "" && !siblingPackage(pkg.Name(), file.Name.Name) {
 		return nil
 	}
 
@@ -474,16 +495,24 @@ func (reads *nameReads) parseGoReads(path string, src any) error {
 
 	reads.addLinknameTargets(file)
 
-	if file.Name.Name == pkg.Name() {
-		addIdents(reads.unloaded, file, nil)
+	switch file.Name.Name {
+	case pkg.Name():
+		addIdents(reads.unloaded, file, localBindings(file, fset))
 		reads.addLinknameLocals(file)
-
-		return nil
+	case pkg.Name() + "_test":
+		reads.addImportReads(file, fset, filepath.Dir(path))
 	}
 
-	reads.addImportReads(file, fset, filepath.Dir(path))
-
 	return nil
+}
+
+// siblingPackage reports whether a file in package fileName can reach names
+// in package pkgName. An internal test can reach an external test package
+// only through a //go:linkname target, since importing it would be a cycle.
+func siblingPackage(pkgName, fileName string) bool {
+	tested, external := strings.CutSuffix(pkgName, "_test")
+
+	return fileName == pkgName || fileName == pkgName+"_test" || (external && fileName == tested)
 }
 
 // addIdents skips an identifier that bound resolves, since it names a
