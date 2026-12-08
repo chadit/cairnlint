@@ -5,13 +5,18 @@ import (
 	"testing"
 )
 
+const (
+	fixtureFile     = "fixture.go"
+	fixtureTestFile = "fixture_test.go"
+)
+
 // TestUnreadNameWithoutTestPackages covers a build that only loads the plain
 // package, even though a sibling test file reads one of its constants.
 func TestUnreadNameWithoutTestPackages(t *testing.T) {
 	t.Parallel()
 
 	root := writeModule(t, map[string]string{
-		"fixture.go": `package fixture
+		fixtureFile: `package fixture
 
 const (
 	Limit = 1
@@ -19,7 +24,7 @@ const (
 	usedByTest = 3
 )
 `,
-		"fixture_test.go": `package fixture
+		fixtureTestFile: `package fixture
 
 var _ = usedByTest
 `,
@@ -37,6 +42,23 @@ var _ = usedByTest
 	}
 }
 
+// TestUnreadNameSkipsSiblingTestsWithNothingToReport covers a plain package
+// with no candidate names, whose sibling test file does not parse. Only a
+// candidate needs the sibling tests' reads.
+func TestUnreadNameSkipsSiblingTestsWithNothingToReport(t *testing.T) {
+	t.Parallel()
+
+	root := writeModule(t, map[string]string{
+		fixtureFile:     "package fixture\n\nfunc Run() {}\n",
+		fixtureTestFile: "package fixture\n\nfunc TestRun( {\n",
+	})
+
+	run := runTool(t, root, nil, "-unreadname", "-test=false", ".")
+	if run.code != exitClean || run.stderr != "" {
+		t.Errorf("exit code %d, want %d with no output; stderr:\n%s", run.code, exitClean, run.stderr)
+	}
+}
+
 // TestUnreadNameInRedirectedTestFile covers a //line directive before the
 // package clause that makes a test helper's reported position look like it
 // came from a non-test file.
@@ -44,8 +66,8 @@ func TestUnreadNameInRedirectedTestFile(t *testing.T) {
 	t.Parallel()
 
 	root := writeModule(t, map[string]string{
-		"fixture.go": "package fixture\n",
-		"fixture_test.go": `//line original.go:20:1
+		fixtureFile: "package fixture\n",
+		fixtureTestFile: `//line original.go:20:1
 package fixture
 
 func unusedHelper() {}

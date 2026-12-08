@@ -16,9 +16,10 @@ import (
 
 // TestUnreadName verifies the analyzer flags an unread unexported constant
 // whose group unused keeps alive, and an unread name in a _test.go file.
-// Reads from the external test package, a dot import, a .s file, another
-// build's file, or a sibling's initializer keep names quiet, as do iota
-// groups, go test entry points, and in the plain variant the package's tests.
+// Reads from the external test package under any import name, a dot import,
+// a .s file, another build's file, or a sibling's initializer keep names
+// quiet, as do iota groups, go test entry points, stores in a benchmark, and
+// in the plain variant the package's tests.
 func TestUnreadName(t *testing.T) {
 	t.Parallel()
 
@@ -28,9 +29,9 @@ func TestUnreadName(t *testing.T) {
 }
 
 // TestUnreadNameNolint verifies that a //nolint:unreadname comment above a
-// const group or a function silences a spec table or a generated copy kept on
-// purpose, and nothing outside that declaration. The binary applies the same
-// wrapper.
+// const group or a function silences a spec table or the source of a
+// generated copy, and nothing outside that declaration. The binary applies the
+// same wrapper.
 func TestUnreadNameNolint(t *testing.T) {
 	t.Parallel()
 
@@ -104,6 +105,50 @@ func TestUnreadNameUnparsableExternalTest(t *testing.T) {
 	}) {
 		t.Fatalf("no parse error reported for broken_x_test.go, got %q", errs)
 	}
+}
+
+// TestUnreadNameSymlinkedSiblingTests verifies that the sibling test scan
+// follows a _test.go symlink to a file, as go build does, and skips one to a
+// directory instead of failing the pass on it.
+func TestUnreadNameSymlinkedSiblingTests(t *testing.T) {
+	t.Parallel()
+
+	gopath := t.TempDir()
+	pkgDir := filepath.Join(gopath, "src", "linked")
+	outside := filepath.Join(gopath, "outside")
+
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(outside, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	files := map[string]string{
+		filepath.Join(pkgDir, "linked.go"): "package linked\n\nconst (\n\tLimit = 1\n" +
+			"\tunread = 2 // want `^constant unread is never read; `\n\tusedByTest = 3\n)\n",
+		filepath.Join(outside, "shared.go"): "package linked\n\nvar _ = usedByTest\n",
+	}
+
+	for path, content := range files {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	links := map[string]string{
+		"dir_test.go":    filepath.Join(outside, "dir"),
+		"shared_test.go": filepath.Join(outside, "shared.go"),
+	}
+
+	for name, target := range links {
+		if err := os.Symlink(target, filepath.Join(pkgDir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	analysistest.Run(t, gopath, findAnalyzer("unreadname"), "linked")
 }
 
 // errorLog records what analysistest.Run reports, so a test can assert on an

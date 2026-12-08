@@ -25,3 +25,9 @@ func TestServeHook(t *testing.T) {
 		t.Fatalf("hook saw %d addresses, want 1", len(*seen))
 	}
 }
+
+func BenchmarkExternalWorkers(b *testing.B) {
+	for range b.N {
+		testread.ExternalSink = testread.Workers()
+	}
+}

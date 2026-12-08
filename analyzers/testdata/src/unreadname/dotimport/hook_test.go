@@ -5,7 +5,7 @@ func SetTestHook(hook func()) {
 	testHook = hook
 }
 
-// Reported: the dot import does not name it anywhere.
+// Reported: dot_test.go calls only a local ResetHooks that shadows it.
 func ResetHooks() { // want `^func ResetHooks in a _test\.go file is never read by the package's tests; delete it$`
 	testHook = nil
 }

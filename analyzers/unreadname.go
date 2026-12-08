@@ -64,6 +64,14 @@ type nameReads struct {
 	methods  map[string][]ast.Node
 }
 
+// nameGroup holds the names one check decides together: a run of constants
+// unused keeps or drops as a whole, or the names of one test-file
+// declaration.
+type nameGroup struct {
+	check func([]declaredName)
+	names []declaredName
+}
+
 // runUnreadName checks the non-test files in the plain variant and in
 // the test variant alike, because a driver run with -test=false, or
 // golangci-lint with run.tests: false, loads only the plain one. Where both
@@ -74,45 +82,57 @@ func runUnreadName(pass *analysis.Pass) (any, error) {
 		return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
 	}
 
-	reads, err := newNameReads(pass, dir)
-	if err != nil {
+	reads := &nameReads{pass: pass, uses: packageUses(pass), methods: methodsByReceiver(pass.Files)}
+
+	// A sibling test that does not parse fails the scan below, so a package
+	// with nothing to report skips it.
+	groups := reads.candidates()
+	if len(groups) == 0 {
+		return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
+	}
+
+	if err := reads.readOtherFiles(dir); err != nil {
 		return nil, err
 	}
 
-	for _, file := range pass.Files {
-		check := reads.checkConstGroup
-		if isRealTestFile(pass, file) {
-			check = reads.checkTestDecl
-		}
-
-		for _, decl := range file.Decls {
-			check(decl)
-		}
+	for _, group := range groups {
+		group.check(group.names)
 	}
 
 	return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
 }
 
-func newNameReads(pass *analysis.Pass, dir string) (*nameReads, error) {
-	asm, err := asmConstReads(pass)
+// candidates lists, in file order, the names a check could report.
+func (reads *nameReads) candidates() []nameGroup {
+	var groups []nameGroup
+
+	for _, file := range reads.pass.Files {
+		groupsOf := reads.constRuns
+		if isRealTestFile(reads.pass, file) {
+			groupsOf = reads.testDeclGroup
+		}
+
+		for _, decl := range file.Decls {
+			groups = append(groups, groupsOf(decl)...)
+		}
+	}
+
+	return groups
+}
+
+// readOtherFiles collects the reads in files the pass does not type-check:
+// assembly, other build variants, and sibling tests.
+func (reads *nameReads) readOtherFiles(dir string) error {
+	asm, err := asmConstReads(reads.pass)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	reads := &nameReads{
-		pass:     pass,
-		uses:     packageUses(pass),
-		asm:      asm,
-		unloaded: make(map[string]bool),
-		external: make(map[string]bool),
-		methods:  methodsByReceiver(pass.Files),
-	}
+	reads.asm = asm
+	reads.unloaded = make(map[string]bool)
+	reads.external = make(map[string]bool)
 
-	if err := reads.scanUnloadedGoFiles(dir); err != nil {
-		return nil, err
-	}
-
-	return reads, nil
+	return reads.scanUnloadedGoFiles(dir)
 }
 
 // isRealTestFile reads the unadjusted name, because a //line directive can
@@ -144,6 +164,12 @@ func plainAssignmentTargets(files ...*ast.File) map[*ast.Ident]bool {
 
 	for _, file := range files {
 		ast.Inspect(file, func(node ast.Node) bool {
+			// A store in a benchmark keeps the measured call alive, so it
+			// stays a read.
+			if funcDecl, isFunc := node.(*ast.FuncDecl); isFunc && hasGoTestPrefix(funcDecl.Name.Name, benchmarkPrefix) {
+				return false
+			}
+
 			for _, expr := range plainAssignmentLHS(node) {
 				switch target := ast.Unparen(expr).(type) {
 				case *ast.Ident:
@@ -285,12 +311,23 @@ func (reads *nameReads) scanSiblingTests(dir string, seen map[string]bool) error
 
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || !strings.HasSuffix(name, "_test.go") {
+		if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || !strings.HasSuffix(name, "_test.go") {
 			continue
 		}
 
 		path := filepath.Join(dir, name)
 		if seen[path] {
+			continue
+		}
+
+		// Go's loader follows a symlink here and skips one to a directory,
+		// which would not parse.
+		info, err := os.Stat(path)
+		if err != nil {
+			return fmt.Errorf("checking sibling test: %w", err)
+		}
+
+		if !info.Mode().IsRegular() {
 			continue
 		}
 
@@ -317,7 +354,7 @@ func (reads *nameReads) parseGoReads(path string, src any) error {
 	}
 
 	if file.Name.Name == pkg.Name() {
-		addIdents(reads.unloaded, file)
+		addIdents(reads.unloaded, file, nil)
 
 		return nil
 	}
@@ -327,11 +364,13 @@ func (reads *nameReads) parseGoReads(path string, src any) error {
 	return nil
 }
 
-func addIdents(names map[string]bool, file *ast.File) {
+// addIdents skips an identifier that bound resolves, since it names a
+// declaration in file instead of one in the package.
+func addIdents(names map[string]bool, file *ast.File, bound map[*ast.Ident]types.Object) {
 	targets := plainAssignmentTargets(file)
 
 	ast.PreorderStack(file, nil, func(node ast.Node, stack []ast.Node) bool {
-		if ident, isIdent := node.(*ast.Ident); isIdent && !targets[ident] && identifierRead(ident, stack[len(stack)-1]) {
+		if ident, isIdent := node.(*ast.Ident); isIdent && !targets[ident] && bound[ident] == nil && identifierRead(ident, stack[len(stack)-1]) {
 			names[ident.Name] = true
 		}
 
@@ -387,15 +426,24 @@ func addMethods(methods map[string][]ast.Node, file *ast.File) {
 	}
 }
 
-func (reads *nameReads) checkConstGroup(decl ast.Decl) {
+// constRuns leaves out a run with no unexported constant, since an exported
+// one is never reported.
+func (reads *nameReads) constRuns(decl ast.Decl) []nameGroup {
 	genDecl, isGen := decl.(*ast.GenDecl)
 	if !isGen || genDecl.Tok != token.CONST || reads.repeatsValues(genDecl) {
-		return
+		return nil
 	}
 
-	for _, group := range unusedConstGroups(reads.pass.Fset, genDecl.Specs) {
-		reads.checkConstRun(group)
+	var groups []nameGroup
+
+	for _, specs := range unusedConstGroups(reads.pass.Fset, genDecl.Specs) {
+		consts := reads.valueNames(specs, constKind)
+		if slices.ContainsFunc(consts, func(name declaredName) bool { return !name.ident.IsExported() }) {
+			groups = append(groups, nameGroup{names: consts, check: reads.checkConstRun})
+		}
 	}
+
+	return groups
 }
 
 // unusedConstGroups splits a const declaration the way staticcheck's unused
@@ -423,8 +471,7 @@ func unusedConstGroups(fset *token.FileSet, specs []ast.Spec) [][]ast.Spec {
 // checkConstRun reports the unexported constants of one unused group that
 // nothing reads, once another member is read or exported. A group with
 // neither is unused's to report.
-func (reads *nameReads) checkConstRun(specs []ast.Spec) {
-	consts := reads.valueNames(specs, constKind)
+func (reads *nameReads) checkConstRun(consts []declaredName) {
 	if !slices.ContainsFunc(consts, reads.keptByUnused) {
 		return
 	}
@@ -442,8 +489,17 @@ func (reads *nameReads) keptByUnused(name declaredName) bool {
 	return name.ident.IsExported() || reads.isRead(name)
 }
 
-func (reads *nameReads) checkTestDecl(decl ast.Decl) {
-	for _, name := range reads.testFileNames(decl) {
+func (reads *nameReads) testDeclGroup(decl ast.Decl) []nameGroup {
+	names := reads.testFileNames(decl)
+	if len(names) == 0 {
+		return nil
+	}
+
+	return []nameGroup{{names: names, check: reads.checkTestNames}}
+}
+
+func (reads *nameReads) checkTestNames(names []declaredName) {
+	for _, name := range names {
 		if !reads.isRead(name) {
 			reads.reportTestName(name)
 		}
@@ -628,35 +684,25 @@ func (name declaredName) inOwnDecl(pos token.Pos) bool {
 }
 
 // Unqualified reads can resolve to a dot import even when the parser leaves
-// them unresolved.
+// them unresolved. One file can import the package under several names.
 func (reads *nameReads) addImportReads(file *ast.File, fset *token.FileSet) {
-	pkg := reads.pass.Pkg
-
-	if dotImports(file, pkg) {
-		addIdents(reads.external, file)
-	}
-
-	alias := importAlias(file, pkg)
-	if alias == "" {
+	names := importNames(file, reads.pass.Pkg)
+	if len(names) == 0 {
 		return
 	}
 
+	bound := localBindings(file, fset)
+	if slices.Contains(names, ".") {
+		addIdents(reads.external, file, bound)
+	}
+
 	targets := plainAssignmentTargets(file)
-	uses := localBindings(file, fset)
 
 	for node := range ast.Preorder(file) {
-		if selector, isSelector := node.(*ast.SelectorExpr); isSelector && !targets[selector.Sel] && importedRead(selector, alias, uses) {
+		if selector, isSelector := node.(*ast.SelectorExpr); isSelector && !targets[selector.Sel] && importedRead(selector, names, bound) {
 			reads.external[selector.Sel.Name] = true
 		}
 	}
-}
-
-// dotImports covers the case importAlias leaves out, since a dot import gives
-// no selector to match.
-func dotImports(file *ast.File, pkg *types.Package) bool {
-	return slices.ContainsFunc(file.Imports, func(spec *ast.ImportSpec) bool {
-		return spec.Name != nil && spec.Name.Name == "." && strings.Trim(spec.Path.Value, "`\"") == pkg.Path()
-	})
 }
 
 func localBindings(file *ast.File, fset *token.FileSet) map[*ast.Ident]types.Object {
@@ -670,9 +716,11 @@ func localBindings(file *ast.File, fset *token.FileSet) map[*ast.Ident]types.Obj
 	return info.Uses
 }
 
-func importedRead(selector *ast.SelectorExpr, alias string, uses map[*ast.Ident]types.Object) bool {
+// names can hold a dot or blank import name, since neither can be a
+// selector's operand in code that compiles.
+func importedRead(selector *ast.SelectorExpr, names []string, uses map[*ast.Ident]types.Object) bool {
 	pkgIdent, isIdent := selector.X.(*ast.Ident)
-	if !isIdent || pkgIdent.Name != alias {
+	if !isIdent || !slices.Contains(names, pkgIdent.Name) {
 		return false
 	}
 

@@ -25,3 +25,15 @@ func TestDotWrites(*testing.T) {
 
 	DotCompoundCount++
 }
+
+// TestLocalResetHooks declares its own ResetHooks, which shadows the dot import.
+func TestLocalResetHooks(t *testing.T) {
+	var reset bool
+
+	ResetHooks := func() { reset = true }
+	ResetHooks()
+
+	if !reset {
+		t.Fatal("local reset did not run")
+	}
+}

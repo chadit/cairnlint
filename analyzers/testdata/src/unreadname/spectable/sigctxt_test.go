@@ -12,10 +12,11 @@ const (
 	lsxCtxSize   = 8*64 + 8 + 4
 )
 
-// A generator copies these from go/types, as in
-// cmd/compile/internal/types2/util_test.go, so both copies stay in step.
+// The go/types generator copies this helper from here into
+// go/types/util_test.go, where go/types tests read it, as with
+// cmd/compile/internal/types2/util_test.go.
 //
-//nolint:unreadname // generated copy of go/types/util_test.go
+//nolint:unreadname // source of the generated go/types/util_test.go copy
 func ScopeComment(comment string) string { return comment }
 
 // Reported: the directives above cover their own declarations only.

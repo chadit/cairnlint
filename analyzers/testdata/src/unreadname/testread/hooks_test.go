@@ -21,6 +21,9 @@ func SetTestHookAlias(hook func(string)) {
 	testHookAlias = hook
 }
 
+// Quiet: alias_test.go calls it through its second import name only.
+func ResetServeHook() { testHookServe = nil }
+
 func formatName(name string) string { // want `^func formatName in a _test\.go file is never read by the package's tests; delete it$`
 	return "name: " + name
 }

@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	served "unreadname/testread"
+	twin "unreadname/testread"
 )
 
 // SetTestHookAlias is read through the served alias only.
@@ -45,4 +46,9 @@ func TestAliasTypeSwitch(*testing.T) {
 	case served.SwitchCaseType:
 		_ = served
 	}
+}
+
+// ResetServeHook is read through the later import name, twin, only.
+func TestSecondImportName(*testing.T) {
+	twin.ResetServeHook()
 }

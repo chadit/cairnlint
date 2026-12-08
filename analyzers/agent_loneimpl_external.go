@@ -61,24 +61,38 @@ func externalTestTypes(pass *analysis.Pass) externalTestDecls {
 	return decls
 }
 
-// importAlias returns the name file uses for pkg. Without an explicit name
-// that is pkg's own name. A dot or blank import gives no selector to match.
+// importAlias returns the first name file uses for pkg. A dot or blank
+// import gives no selector to match.
 func importAlias(file *ast.File, pkg *types.Package) string {
+	for _, name := range importNames(file, pkg) {
+		if name != "." && name != "_" {
+			return name
+		}
+	}
+
+	return ""
+}
+
+// importNames returns every name file imports pkg under, in import order,
+// since one file can import a package more than once. Without an explicit
+// name that is pkg's own name.
+func importNames(file *ast.File, pkg *types.Package) []string {
+	var names []string
+
 	for _, spec := range file.Imports {
 		if strings.Trim(spec.Path.Value, "`\"") != pkg.Path() {
 			continue
 		}
 
-		if spec.Name == nil {
-			return pkg.Name()
+		name := pkg.Name()
+		if spec.Name != nil {
+			name = spec.Name.Name
 		}
 
-		if spec.Name.Name != "." && spec.Name.Name != "_" {
-			return spec.Name.Name
-		}
+		names = append(names, name)
 	}
 
-	return ""
+	return names
 }
 
 func (decls externalTestDecls) add(decl ast.Decl, source underTest) {
