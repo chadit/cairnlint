@@ -68,22 +68,30 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 		// skips both, nested literals such as len("thaw") included.
 		switch typed := node.(type) {
 		case *ast.File:
-			return !isTestFile(pass, typed)
+			return !inTestFile(pass.Fset, typed.Pos())
 		case *ast.GenDecl:
 			return typed.Tok != token.CONST
 		}
 
 		conversion := conversionTarget(pass.TypesInfo, node)
 		untypedOnly := inferredInterfaceArgs(pass.TypesInfo, node)
+		narrowCallee := checker.narrowerCallee(node)
 
 		for _, expr := range valueOperands(node) {
-			checker.report(expr, conversion, untypedOnly[expr])
+			checker.report(expr, conversion, untypedOnly[expr] || narrowCallee)
 		}
 
 		return true
 	})
 
 	return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
+}
+
+// inTestFile reports whether pos sits in a _test.go file. It reads the name
+// the file was parsed under, since a //line directive can rename the reported
+// position while the go command still compiles the file only into tests.
+func inTestFile(fset *token.FileSet, pos token.Pos) bool {
+	return strings.HasSuffix(fset.PositionFor(pos, false).Filename, "_test.go")
 }
 
 // dupConstChecker holds the package's string constants for one pass.
@@ -145,7 +153,7 @@ func (dc *dupConstChecker) stringConstsByValue() map[string][]*types.Const {
 
 	for ident, object := range dc.pass.TypesInfo.Defs {
 		strConst, isConst := object.(*types.Const)
-		if !isConst || strConst.Val().Kind() != constant.String || isTestFile(dc.pass, ident) || !dc.fixed(strConst) {
+		if !isConst || strConst.Val().Kind() != constant.String || inTestFile(dc.pass.Fset, ident.Pos()) || !dc.fixed(strConst) {
 			continue
 		}
 
@@ -163,11 +171,10 @@ func (dc *dupConstChecker) stringConstsByValue() map[string][]*types.Const {
 }
 
 // fixed reports whether named holds one value and type in every build that
-// compiles its file. A declared type or an initializer that reads
-// runtime.GOOS, the word size, an array's length, or a type another build
-// declares breaks that, so a matching literal may differ or fail to compile on
-// another target. Results are cached because constants chain, and a re-entry
-// counts as not fixed.
+// compiles its file. A declared type or initializer that reads runtime.GOOS,
+// the word size, an array's length, or a type another build declares breaks
+// that, so a matching literal may differ or fail to compile elsewhere. Results
+// are cached because constants chain.
 func (dc *dupConstChecker) fixed(named *types.Const) bool {
 	if known, seen := dc.fixedConsts[named]; seen {
 		return known
@@ -231,16 +238,27 @@ func (dc *dupConstChecker) fixedNode(node ast.Node) bool {
 // typeBuildsWith reports whether typ, when this package declares its name,
 // comes from a file in every build that compiles use's file. Another build may
 // declare the type differently, as an alias in one and a defined type in the
-// other, which changes what fits it.
+// other, which changes what fits it. An alias is checked through each name
+// its chain passes, since any of them can be the one another build swaps.
 func (dc *dupConstChecker) typeBuildsWith(typ types.Type, use token.Pos) bool {
-	named, hasName := typ.(interface{ Obj() *types.TypeName })
-	if !hasName {
-		return true
+	for {
+		named, hasName := typ.(interface{ Obj() *types.TypeName })
+		if !hasName {
+			return true
+		}
+
+		typeName := named.Obj()
+		if typeName.Pkg() == dc.pass.Pkg && !dc.buildsWith(typeName.Pos(), use) {
+			return false
+		}
+
+		alias, isAlias := typ.(*types.Alias)
+		if !isAlias {
+			return true
+		}
+
+		typ = alias.Rhs()
 	}
-
-	typeName := named.Obj()
-
-	return typeName.Pkg() != dc.pass.Pkg || dc.buildsWith(typeName.Pos(), use)
 }
 
 // wordSized reports whether typ is uint or uintptr at heart. Their size
@@ -515,6 +533,22 @@ func inferredInterfaceArgs(info *types.Info, node ast.Node) map[ast.Expr]bool {
 	}
 
 	return untypedOnly
+}
+
+// narrowerCallee reports whether node calls a function, method, or func value
+// this package declares in a file some build of the call leaves out. That
+// build declares the callee again, maybe with other parameter types, so only
+// an untyped constant is sure to fit its arguments in both.
+func (dc *dupConstChecker) narrowerCallee(node ast.Node) bool {
+	call, isCall := node.(*ast.CallExpr)
+	if !isCall {
+		return false
+	}
+
+	ident, _ := calleeIdent(call.Fun)
+	callee := dc.pass.TypesInfo.Uses[ident]
+
+	return callee != nil && callee.Pkg() == dc.pass.Pkg && !dc.buildsWith(callee.Pos(), call.Pos())
 }
 
 // calleeIdent returns the identifier naming call's function, the package
