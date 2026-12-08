@@ -77,9 +77,14 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 		conversion := conversionTarget(pass.TypesInfo, node)
 		untypedOnly := inferredInterfaceArgs(pass.TypesInfo, node)
 		narrowCallee := checker.narrowerCallee(node)
+		sources := typeSources(node)
 
 		for _, expr := range valueOperands(node) {
-			checker.report(expr, conversion, untypedOnly[expr] || narrowCallee)
+			checker.report(expr, replacementContext{
+				source:      sources[expr],
+				conversion:  conversion,
+				untypedOnly: untypedOnly[expr] || narrowCallee,
+			})
 		}
 
 		return true
@@ -236,9 +241,9 @@ func (dc *dupConstChecker) fixedNode(node ast.Node) bool {
 }
 
 // typeBuildsWith reports whether typ, when this package declares its name,
-// comes from a file in every build that compiles use's file. Another build
-// may declare it as an alias in one and a defined type in the other, which
-// changes what fits it. Each name in an alias chain is checked, since another
+// comes from a file in every build that compiles use's file. One build may
+// declare it as an alias and another as a defined type, which changes what
+// fits it. An alias is checked through each name in its chain, since another
 // build can swap any of them.
 func (dc *dupConstChecker) typeBuildsWith(typ types.Type, use token.Pos) bool {
 	for {
@@ -445,6 +450,26 @@ func valueOperands(node ast.Node) []ast.Expr {
 	return nil
 }
 
+// typeSources maps each operand of node that takes its type from another
+// expression to that expression: the target an assignment stores it into, or
+// the other side of == or !=. Only a single call or comma-ok read fills
+// several targets, so a value list otherwise pairs one to one.
+func typeSources(node ast.Node) map[ast.Expr]ast.Expr {
+	switch typed := node.(type) {
+	case *ast.AssignStmt:
+		targets := make(map[ast.Expr]ast.Expr, len(typed.Rhs))
+		for index, value := range typed.Rhs {
+			targets[value] = typed.Lhs[index]
+		}
+
+		return targets
+	case *ast.BinaryExpr:
+		return map[ast.Expr]ast.Expr{typed.X: typed.Y, typed.Y: typed.X}
+	}
+
+	return nil
+}
+
 // elementValues returns each element of lit, taking the value of a keyed
 // element and never its key.
 func elementValues(lit *ast.CompositeLit) []ast.Expr {
@@ -601,17 +626,25 @@ func isIdentNamed(expr ast.Expr, name string) bool {
 	return isIdent && ident.Name == name
 }
 
+// replacementContext is the type and build facts a literal is matched against.
+// source is the assignment target or comparison operand the literal takes a
+// type from, conversion is the type a surrounding conversion expects, and
+// untypedOnly limits the match to untyped constants when a typed one would
+// not compile in every build.
+type replacementContext struct {
+	source      ast.Expr
+	conversion  types.Type
+	untypedOnly bool
+}
+
 // report flags expr when it is a string literal a constant already holds.
-// conversion is what conversionTarget returned for the node holding expr, and
-// untypedOnly limits the match to untyped constants (see inferredInterfaceArgs
-// and duplicateOf).
-func (dc *dupConstChecker) report(expr ast.Expr, conversion types.Type, untypedOnly bool) {
+func (dc *dupConstChecker) report(expr ast.Expr, context replacementContext) {
 	lit, isLit := ast.Unparen(expr).(*ast.BasicLit)
 	if !isLit || lit.Kind != token.STRING {
 		return
 	}
 
-	match := dc.duplicateOf(lit, conversion, untypedOnly)
+	match := dc.duplicateOf(lit, context)
 	if match == nil {
 		return
 	}
@@ -620,11 +653,12 @@ func (dc *dupConstChecker) report(expr ast.Expr, conversion types.Type, untypedO
 }
 
 // duplicateOf returns a constant that holds lit's value and can replace it.
-// A constant assignable to the literal's own type comes first. Failing that,
-// a conversion or copy takes one it converts from, which compiles to the
-// same value, so Label(Ready) stands in for Label("ready") and []byte(Ready)
-// for []byte("ready").
-func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, conversion types.Type, untypedOnly bool) *types.Const {
+// A constant assignable to the literal's own type comes first, or any string
+// constant when the literal is compared with an untyped one. Otherwise, a
+// conversion or copy takes one it converts from, which compiles to the same
+// value, so Label(Ready) replaces Label("ready") and []byte(Ready) replaces
+// []byte("ready").
+func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, context replacementContext) *types.Const {
 	typeAndValue := dc.pass.TypesInfo.Types[lit]
 	if typeAndValue.Value == nil || typeAndValue.Value.Kind() != constant.String {
 		return nil
@@ -632,15 +666,15 @@ func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, conversion types.Type,
 
 	sameValue := dc.byValue[constant.StringVal(typeAndValue.Value)]
 
-	// A literal whose type another build declares differently accepts a typed
-	// constant in one build and refuses it in another, while an untyped one
-	// fits both.
-	untypedOnly = untypedOnly || !dc.typeBuildsWith(typeAndValue.Type, lit.Pos())
+	// A literal whose type another build declares differently, or takes from
+	// a target or comparison that reads a name another build declares, accepts
+	// a typed constant in one build and refuses it in another, while an untyped
+	// one fits both.
+	untypedOnly := context.untypedOnly || !dc.typeBuildsWith(typeAndValue.Type, lit.Pos()) ||
+		(context.source != nil && !dc.sharedWith(context.source, lit.Pos()))
 	if untypedOnly {
 		sameValue = slices.DeleteFunc(slices.Clone(sameValue), func(candidate *types.Const) bool {
-			basic, isBasic := candidate.Type().(*types.Basic)
-
-			return !isBasic || basic.Info()&types.IsUntyped == 0
+			return !isUntyped(candidate.Type())
 		})
 	}
 
@@ -650,16 +684,46 @@ func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, conversion types.Type,
 		return nil
 	}
 
+	// Only == and != leave a source untyped. Compared with an untyped constant,
+	// the literal stays untyped too, and that constant takes whatever string
+	// type the replacement has, so mode == Debug compiles for a Debug Mode.
+	comparedUntyped := context.source != nil && isUntyped(dc.pass.TypesInfo.TypeOf(context.source))
+
 	match := dc.innermostFit(lit, sameValue, func(candidate types.Type) bool {
-		return types.AssignableTo(candidate, typeAndValue.Type)
+		return comparedUntyped || types.AssignableTo(candidate, typeAndValue.Type)
 	})
-	if match != nil || conversion == nil {
+	if match != nil || context.conversion == nil {
 		return match
 	}
 
 	return dc.innermostFit(lit, sameValue, func(candidate types.Type) bool {
-		return types.ConvertibleTo(candidate, conversion)
+		return types.ConvertibleTo(candidate, context.conversion)
 	})
+}
+
+func isUntyped(typ types.Type) bool {
+	basic, isBasic := typ.(*types.Basic)
+
+	return isBasic && basic.Info()&types.IsUntyped != 0
+}
+
+// sharedWith reports whether every name expr reads that this package declares
+// comes from a file in each build that compiles use's file. A name declared
+// in a file another build swaps out can have another type in that build.
+func (dc *dupConstChecker) sharedWith(expr ast.Expr, use token.Pos) bool {
+	shared := true
+
+	ast.Inspect(expr, func(node ast.Node) bool {
+		ident, isIdent := node.(*ast.Ident)
+		if shared && isIdent {
+			object := dc.pass.TypesInfo.ObjectOf(ident)
+			shared = object == nil || object.Pkg() != dc.pass.Pkg || dc.buildsWith(object.Pos(), use)
+		}
+
+		return shared
+	})
+
+	return shared
 }
 
 // innermostFit returns the candidate whose type fits, whose file builds with
