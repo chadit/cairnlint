@@ -107,6 +107,15 @@ type startedGoroutine struct {
 	sends []types.Object
 }
 
+// reassignment is an assignment that gives an existing channel variable a
+// new value. start finds the select case holding it, since a case's source
+// range ends where its last statement does, and at is where the new value
+// takes effect.
+type reassignment struct {
+	start token.Pos
+	at    token.Pos
+}
+
 // pathGoal pairs a wait or loop boundary with the events that cover a path
 // to it. A loop boundary needs only the source position in until.
 type pathGoal struct {
@@ -124,7 +133,7 @@ type bareReceiveFacts struct {
 	caseSends     map[*ast.SendStmt]*ast.CommClause
 	deferred      map[*ast.CallExpr]bool
 	labeledBodies map[types.Object]*ast.BlockStmt
-	reassigned    map[types.Object][]token.Pos
+	reassigned    map[types.Object][]reassignment
 	info          *types.Info
 	goroutines    []startedGoroutine
 	selects       []*ast.SelectStmt
@@ -145,7 +154,7 @@ func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 		caseSends:     map[*ast.SendStmt]*ast.CommClause{},
 		deferred:      map[*ast.CallExpr]bool{},
 		labeledBodies: map[types.Object]*ast.BlockStmt{},
-		reassigned:    map[types.Object][]token.Pos{},
+		reassigned:    map[types.Object][]reassignment{},
 		info:          info,
 	}
 
@@ -234,7 +243,7 @@ func (bf *bareReceiveFacts) recordReassignment(node ast.Node, at token.Pos) {
 	for _, target := range assignedExprs(node) {
 		if ident, isIdent := ast.Unparen(target).(*ast.Ident); isIdent && bf.info.Uses[ident] != nil {
 			obj := bf.info.Uses[ident]
-			bf.reassigned[obj] = append(bf.reassigned[obj], at)
+			bf.reassigned[obj] = append(bf.reassigned[obj], reassignment{start: node.Pos(), at: at})
 		}
 	}
 }
@@ -383,21 +392,29 @@ func (bf *bareReceiveFacts) firesBetween(obj types.Object, from, until token.Pos
 // through the assignment needs a fire after it, the same way a path through a
 // go statement needs a read of its result.
 func (bf *bareReceiveFacts) unreadAtWait(recv chanOp) types.Object {
-	fireSets := [][]token.Pos{bf.firesBetween(recv.obj, token.NoPos, recv.at)}
-
-	for _, at := range bf.reassigned[recv.obj] {
-		if at < recv.at {
-			fireSets = append(fireSets, append(bf.firesBetween(recv.obj, at, recv.at), bf.casesSkipping(at)...))
-		}
-	}
-
-	for _, fires := range fireSets {
+	for _, fires := range bf.fireSets(recv.obj, token.NoPos, recv.at) {
 		if result := bf.unreadResult(pathGoal{events: fires, until: &recv}); result != nil {
 			return result
 		}
 	}
 
 	return nil
+}
+
+// fireSets returns the fires that can leave obj made at until, one set per
+// way a path that starts at from gets there: every fire in between, and for
+// each assignment to obj in between, the fires after it plus the select
+// cases that skip it, since the assignment starts obj over.
+func (bf *bareReceiveFacts) fireSets(obj types.Object, from, until token.Pos) [][]token.Pos {
+	sets := [][]token.Pos{bf.firesBetween(obj, from, until)}
+
+	for _, change := range bf.reassigned[obj] {
+		if change.at > from && change.at < until {
+			sets = append(sets, append(bf.firesBetween(obj, change.at, until), bf.casesSkipping(change.start)...))
+		}
+	}
+
+	return sets
 }
 
 // unreadResult returns a local channel that a goroutine started in the test
@@ -442,12 +459,11 @@ func (bf *bareReceiveFacts) unreadSamePass(goStmt *ast.GoStmt, result types.Obje
 	return !bf.receivedBetween(result, goStmt.End(), pathGoal{events: covered, until: wait.until})
 }
 
-// unreadNextPass reports whether a loop holding goStmt and wait.until can
-// start the goroutine on one pass and reach wait.until on a later one with
-// result unread: some path from goStmt to a point nextPassPoints returns
-// neither receives from result nor makes the awaited channel, and some path
-// from the top of the loop to wait.until neither receives from result nor
-// runs one of wait.events.
+// unreadNextPass reports whether a goroutine that goStmt starts on one pass
+// of a loop can leave result unread at wait.until on a later pass: some path
+// ends that pass without reading result or making the awaited channel, and
+// some path from the top of the loop reaches wait.until without reading
+// result or running one of wait.events.
 func (bf *bareReceiveFacts) unreadNextPass(goStmt *ast.GoStmt, result types.Object, wait pathGoal) bool {
 	loop := bf.innermostLoop(goStmt.Pos(), wait.until.pos)
 	if loop == nil {
@@ -456,17 +472,19 @@ func (bf *bareReceiveFacts) unreadNextPass(goStmt *ast.GoStmt, result types.Obje
 
 	skipped := bf.casesSkipping(goStmt.Pos())
 
-	for _, point := range bf.nextPassPoints(goStmt, loop) {
-		// A fire anywhere on the pass that starts goStmt, by goStmt itself or
-		// by another goroutine or the body, leaves the channel made for the
-		// next pass.
-		covered := append(bf.firesBetween(wait.until.obj, loop.Lbrace, point), skipped...)
-		if !bf.receivedBetween(result, goStmt.End(), pathGoal{events: covered, until: &chanOp{pos: point, at: point}}) {
-			return !bf.receivedBetween(result, loop.Lbrace, wait)
-		}
+	// A fire anywhere on the pass, by goStmt itself or by another goroutine or
+	// the body, leaves the channel made for the next pass unless an assignment
+	// after it starts the channel over.
+	passLeavesUnread := func(point token.Pos) bool {
+		passEnd := &chanOp{pos: point, at: point}
+
+		return slices.ContainsFunc(bf.fireSets(wait.until.obj, loop.Lbrace, point), func(fires []token.Pos) bool {
+			return !bf.receivedBetween(result, goStmt.End(), pathGoal{events: append(fires, skipped...), until: passEnd})
+		})
 	}
 
-	return false
+	return slices.ContainsFunc(bf.nextPassPoints(goStmt, loop), passLeavesUnread) &&
+		!bf.receivedBetween(result, loop.Lbrace, wait)
 }
 
 // casesSkipping returns the colon of each select case other than the one

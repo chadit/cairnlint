@@ -1485,6 +1485,106 @@ func TestPassesHeldReplacedInReturningCase(t *testing.T) {
 	}
 }
 
+// Not flagged: the case that reads done replaces held as its last statement,
+// so the default keeps the closed channel and the other path has read the
+// result.
+func TestPassesHeldReplacedLastInReadingCase(t *testing.T) {
+	held := make(chan struct{})
+	fallback := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	close(held)
+	close(fallback)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = fallback
+	default:
+	}
+	<-held
+}
+
+// Flagged: the pass that starts the worker closes held and then replaces it
+// before the continue, so a later pass waits on the new channel with done
+// unread.
+func TestReportedHeldReplacedBeforeContinue(t *testing.T) {
+	held := make(chan struct{})
+	start := make(chan struct{}, resultSlots)
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	for range resultSlots + 1 {
+		select {
+		default:
+			<-held // want `receive`
+		case <-start:
+			go func() {
+				done <- serve()
+			}()
+			close(held)
+			held = make(chan struct{})
+			continue
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the pass that starts the worker closes held and then replaces it
+// at the end of the pass, so the next pass waits on the new channel with done
+// unread.
+func TestReportedHeldReplacedAtEndOfPass(t *testing.T) {
+	held := make(chan struct{})
+	start := make(chan struct{}, resultSlots)
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	for range resultSlots + 1 {
+		select {
+		case <-start:
+			go func() {
+				done <- serve()
+			}()
+			close(held)
+			held = make(chan struct{})
+		default:
+			<-held // want `receive`
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the pass that starts the worker closes the new channel after
+// replacing held, so a later pass finds it closed.
+func TestPassesHeldClosedAgainBeforeContinue(t *testing.T) {
+	held := make(chan struct{})
+	start := make(chan struct{}, resultSlots)
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	for range resultSlots + 1 {
+		select {
+		default:
+			<-held
+		case <-start:
+			go func() {
+				done <- serve()
+			}()
+			close(held)
+			held = make(chan struct{})
+			close(held)
+			continue
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Not flagged: the pass that starts the worker also starts a goroutine that
 // closes held, so a later pass waiting on held finds it closed.
 func TestPassesSecondWorkerClosesHeld(t *testing.T) {
