@@ -193,6 +193,13 @@ flag dupconstliteral/conversion.go:31 dupconstliteral
 flag dupconstliteral/conversion.go:37 dupconstliteral
 flag dupconstliteral/conversion.go:42 dupconstliteral
 flag dupconstliteral/conversion.go:48 dupconstliteral
+flag dupconstliteral/conversion.go:60 dupconstliteral
+flag dupconstliteral/conversion.go:61 dupconstliteral
+flag dupconstliteral/conversion.go:67 dupconstliteral
+flag dupconstliteral/conversion.go:77 agentstubbody
+flag dupconstliteral/conversion.go:80 agentstubbody
+flag dupconstliteral/conversion.go:92 dupconstliteral
+flag dupconstliteral/conversion.go:98 dupconstliteral
 flag dupconstliteral/derived.go:20 dupconstliteral
 flag dupconstliteral/derived.go:24 dupconstliteral
 flag dupconstliteral/derived.go:28 dupconstliteral
@@ -215,6 +222,7 @@ flag dupconstliteral/example.go:82 dupconstliteral
 flag dupconstliteral/example.go:93 dupconstliteral
 flag dupconstliteral/example.go:99 dupconstliteral
 flag dupconstliteral/example_test.go:1 externaltestpkg
+flag dupconstliteral/phase.go:8 agentstubbody
 flag dupconstliteral/spool.go:10 agentstubbody
 flag dupconstliteral/spool.go:11 dupconstliteral
 flag dupconstliteral/spoolfile.go:10 dupconstliteral
@@ -692,6 +700,8 @@ quiet dupconstliteral/wordsize.go:14 dupconstliteral
 quiet dupconstliteral/slotdigit.go:9 dupconstliteral
 quiet dupconstliteral/shadow.go:15 dupconstliteral
 quiet dupconstliteral/conversion.go:54 dupconstliteral
+quiet dupconstliteral/conversion.go:86 dupconstliteral
+quiet dupconstliteral/phase.go:9 dupconstliteral
 quiet nodefaulthttpclient/example.go:28 nodefaulthttpclient
 quiet httpclienttimeout/example.go:22 httpclienttimeout
 quiet redundantbodydrain/example.go:23 redundantbodydrain

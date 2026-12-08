@@ -74,8 +74,10 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 		}
 
 		conversion := conversionTarget(pass.TypesInfo, node)
+		untypedOnly := inferredInterfaceArgs(pass.TypesInfo, node)
+
 		for _, expr := range valueOperands(node) {
-			checker.report(expr, conversion)
+			checker.report(expr, conversion, untypedOnly[expr])
 		}
 
 		return true
@@ -160,11 +162,11 @@ func (dc *dupConstChecker) stringConstsByValue() map[string][]*types.Const {
 	return byValue
 }
 
-// fixed reports whether named holds the same value in every build that
-// compiles its file. A constant that reads runtime.GOOS, the word size, or an
-// array's length does not, so a literal equal to it on one target differs on
-// another. Results are cached because constants chain through one another,
-// and a re-entry counts as not fixed.
+// fixed reports whether named holds one value and type in every build that
+// compiles its file. Reading runtime.GOOS, the word size, an array's length,
+// or a type another build declares breaks that, so a matching literal may
+// differ or fail to compile on another target. Results are cached because
+// constants chain, and a re-entry counts as not fixed.
 func (dc *dupConstChecker) fixed(named *types.Const) bool {
 	if known, seen := dc.fixedConsts[named]; seen {
 		return known
@@ -194,11 +196,10 @@ func (dc *dupConstChecker) fixedExpr(expr ast.Expr) bool {
 }
 
 // fixedNode reports whether node, part of a constant's initializer, reads
-// nothing a build can change. iota, true, and false never vary. A constant
-// of another package can, as runtime.GOOS does, and so can the word size or
-// an array's length. A constant of this package stays fixed when its own
-// initializer is fixed and its file is in every build that compiles the
-// reading file.
+// nothing a build can change. iota, true, and false never vary. Another
+// package's constant can, as runtime.GOOS does, and so can the word size and
+// array lengths. This package's constant or type is fixed when its file
+// builds wherever the reader does, a constant only if its initializer is too.
 func (dc *dupConstChecker) fixedNode(node ast.Node) bool {
 	expr, isExpr := node.(ast.Expr)
 	if !isExpr {
@@ -212,6 +213,12 @@ func (dc *dupConstChecker) fixedNode(node ast.Node) bool {
 	ident, isIdent := expr.(*ast.Ident)
 	if !isIdent {
 		return true
+	}
+
+	// Another build may declare the type differently, as an alias in one
+	// and a defined type in the other, which changes where the constant fits.
+	if typeName, isTypeName := dc.pass.TypesInfo.Uses[ident].(*types.TypeName); isTypeName {
+		return typeName.Pkg() != dc.pass.Pkg || dc.buildsWith(typeName.Pos(), ident.Pos())
 	}
 
 	named, isConst := dc.pass.TypesInfo.Uses[ident].(*types.Const)
@@ -424,10 +431,10 @@ func elementValues(lit *ast.CompositeLit) []ast.Expr {
 	return values
 }
 
-// conversionTarget returns T when node converts to a non-interface type T,
-// []byte when node is a builtin call that takes a string of any string type,
-// and nil otherwise. Those are copy's source, len's argument, and append's
-// spread string, and every string type converts to []byte. Converting a
+// conversionTarget returns T when node converts to T, a non-interface type or
+// a type parameter, []byte when node is a builtin call that takes a string of
+// any string type, and nil otherwise. Those builtins are listed at
+// takesAnyString, and every string type converts to []byte. Converting a
 // typed constant to an interface would change the dynamic type.
 func conversionTarget(info *types.Info, node ast.Node) types.Type {
 	call, isCall := node.(*ast.CallExpr)
@@ -440,22 +447,104 @@ func conversionTarget(info *types.Info, node ast.Node) types.Type {
 		return types.NewSlice(types.Typ[types.Byte])
 	}
 
-	if len(call.Args) != 1 || !fun.IsType() || types.IsInterface(fun.Type) {
+	// A type parameter reads as an interface through its constraint, yet
+	// converting to it yields the type argument, never an interface value.
+	_, toTypeParam := fun.Type.(*types.TypeParam)
+	if len(call.Args) != 1 || !fun.IsType() || (types.IsInterface(fun.Type) && !toTypeParam) {
 		return nil
 	}
 
 	return fun.Type
 }
 
-// takesAnyString reports whether call, a builtin call, is copy, len, or a
-// spread append. Without the spread, append's element type decides, so a
-// []string would turn down a constant of a named string type.
+// takesAnyString reports whether call, a builtin call, is copy, len, print,
+// println, or a spread append. print and println write a string type's text
+// and ignore its methods. Without the spread, append's element type decides,
+// so a []string would turn down a constant of a named string type.
 func takesAnyString(call *ast.CallExpr) bool {
 	if isIdentNamed(call.Fun, "append") {
 		return call.Ellipsis.IsValid()
 	}
 
-	return isIdentNamed(call.Fun, "copy") || isIdentNamed(call.Fun, "len")
+	return slices.ContainsFunc([]string{"copy", "len", "print", "println"}, func(name string) bool {
+		return isIdentNamed(call.Fun, name)
+	})
+}
+
+// inferredInterfaceArgs returns the arguments of call that fill a parameter
+// whose type parameter the call infers as an interface. Since Go 1.21 a typed
+// constant no longer matches an inferred interface (Go issue 60933), so
+// pair(x, Ready) fails where pair(x, "ready") compiles, and only an untyped
+// constant can stand in for such an argument.
+func inferredInterfaceArgs(info *types.Info, node ast.Node) map[ast.Expr]bool {
+	call, isCall := node.(*ast.CallExpr)
+	if !isCall {
+		return nil
+	}
+
+	ident, explicit := calleeIdent(call.Fun)
+	instance, isInstance := info.Instances[ident]
+	generic, isFunc := info.Uses[ident].(*types.Func)
+
+	if !isInstance || !isFunc {
+		return nil
+	}
+
+	signature := generic.Origin().Signature()
+	untypedOnly := make(map[ast.Expr]bool)
+
+	for index, arg := range call.Args {
+		typeParam, isTypeParam := paramType(signature, index, call.Ellipsis.IsValid()).(*types.TypeParam)
+		if isTypeParam && typeParam.Index() >= explicit && types.IsInterface(instance.TypeArgs.At(typeParam.Index())) {
+			untypedOnly[arg] = true
+		}
+	}
+
+	return untypedOnly
+}
+
+// calleeIdent returns the identifier naming call's function, the package
+// qualifier and any type arguments stripped, and how many type arguments the
+// call gives explicitly. Those the call leaves out are the ones it infers.
+func calleeIdent(fun ast.Expr) (*ast.Ident, int) {
+	explicit := 0
+
+	switch indexed := ast.Unparen(fun).(type) {
+	case *ast.IndexExpr:
+		fun, explicit = indexed.X, 1
+	case *ast.IndexListExpr:
+		fun, explicit = indexed.X, len(indexed.Indices)
+	}
+
+	switch callee := ast.Unparen(fun).(type) {
+	case *ast.Ident:
+		return callee, explicit
+	case *ast.SelectorExpr:
+		return callee.Sel, explicit
+	}
+
+	return nil, 0
+}
+
+// paramType returns the declared type of the parameter that argument index
+// fills, or nil past the last one. The trailing arguments of a variadic call
+// each fill the final parameter's element type, unless the call spreads a
+// slice into it.
+func paramType(signature *types.Signature, index int, spread bool) types.Type {
+	params := signature.Params()
+	last := params.Len() - 1
+
+	if signature.Variadic() && index >= last && !spread {
+		if variadic, isSlice := params.At(last).Type().(*types.Slice); isSlice {
+			return variadic.Elem()
+		}
+	}
+
+	if index > last {
+		return nil
+	}
+
+	return params.At(index).Type()
 }
 
 func isIdentNamed(expr ast.Expr, name string) bool {
@@ -465,14 +554,15 @@ func isIdentNamed(expr ast.Expr, name string) bool {
 }
 
 // report flags expr when it is a string literal a constant already holds.
-// conversion is what conversionTarget returned for the node holding expr.
-func (dc *dupConstChecker) report(expr ast.Expr, conversion types.Type) {
+// conversion is what conversionTarget returned for the node holding expr, and
+// untypedOnly limits the match to untyped constants (see inferredInterfaceArgs).
+func (dc *dupConstChecker) report(expr ast.Expr, conversion types.Type, untypedOnly bool) {
 	lit, isLit := ast.Unparen(expr).(*ast.BasicLit)
 	if !isLit || lit.Kind != token.STRING {
 		return
 	}
 
-	match := dc.duplicateOf(lit, conversion)
+	match := dc.duplicateOf(lit, conversion, untypedOnly)
 	if match == nil {
 		return
 	}
@@ -485,13 +575,21 @@ func (dc *dupConstChecker) report(expr ast.Expr, conversion types.Type) {
 // a conversion or copy takes one it converts from, which compiles to the
 // same value, so Label(Ready) stands in for Label("ready") and []byte(Ready)
 // for []byte("ready").
-func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, conversion types.Type) *types.Const {
+func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, conversion types.Type, untypedOnly bool) *types.Const {
 	typeAndValue := dc.pass.TypesInfo.Types[lit]
 	if typeAndValue.Value == nil || typeAndValue.Value.Kind() != constant.String {
 		return nil
 	}
 
 	sameValue := dc.byValue[constant.StringVal(typeAndValue.Value)]
+	if untypedOnly {
+		sameValue = slices.DeleteFunc(slices.Clone(sameValue), func(candidate *types.Const) bool {
+			basic, isBasic := candidate.Type().(*types.Basic)
+
+			return !isBasic || basic.Info()&types.IsUntyped == 0
+		})
+	}
+
 	// Innermost scans the package's file scopes from the start, so a literal no
 	// constant holds stops before that walk.
 	if len(sameValue) == 0 {
