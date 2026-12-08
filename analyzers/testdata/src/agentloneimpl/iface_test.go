@@ -93,7 +93,7 @@ func (p *partialPublisher) Publish(topic string) error {
 }
 
 // readerDouble gets Read from io.Reader, a type from another package that the
-// scan does not follow, so Source stays reported.
+// name scan does not follow. The type check does, so it clears Source.
 type readerDouble struct {
 	io.Reader
 }

@@ -233,7 +233,7 @@ The LLM's workflow looks like this:
 | `agentexportedintestfile` | Exported decls in augmented `_test.go` files |
 | `aibuzzwords` | AI-flavored vocabulary, hedging, and clichés in comments |
 | `agentstubbody` | Functions whose body does nothing their name or doc claims |
-| `agentloneimpl` | Interfaces with exactly one implementing type in the package |
+| `agentloneimpl` | Interfaces with exactly one implementing type in the module |
 | `agentpassthrough` | Forward-only methods and types whose every method forwards |
 | `agentloneparam` | Parameters given the same constant at every call site |
 
@@ -274,32 +274,41 @@ satisfier, null object) is left alone; the rest is for an
 LLM to confirm or dismiss.
 
 `agentloneimpl` flags an interface that exactly one type
-in the same package implements. An interface written for
-one implementation carries a generality nothing uses: the
+in its module implements, when that type is in the
+interface's own package. An interface written for one
+implementation carries a generality nothing uses: the
 concrete type can go into the signature instead, which
 removes the interface, any compile-time assertion, and
-the indirection at every call site. The count is
-package-scoped, because the analysis runs one package at
-a time. The external test package (`package foo_test`)
-in the same directory is read without type checking,
-skipping files the build leaves out. A type there counts
-as a test double and clears the finding when it has every
-method of the interface with the same name and the same
-number of parameters and results. A method with matching
-counts but different types still counts. Methods the type
-gets by embedding count when the embedded type is
+the indirection at every call site. A pass sees only its
+own package and the packages it imports, so the analyzer
+type-checks every package of the module once per run,
+test files included, under the run's GOOS, GOARCH, and
+build tags. That happens whatever package directories
+the command line names, so a run over one package still
+counts a type in a package that imports it. A package
+the command line names by its files, such as
+`cairnlint store/store.go`, is not checked, because the
+go command reports no module for it. A type in any other
+package of the module that implements the interface,
+through its own methods or ones it gets by embedding,
+clears the finding. An interface with no implementing
+type in its own package is not reported, since there is
+no concrete type there to put in its place. Types from
+outside the module, such as the standard library's, are
+not counted. In GOPATH mode the count covers the `src`
+directory the package sits under. The external test
+package (`package foo_test`) in the same directory is
+also read without type checking, skipping files the
+build leaves out. A type there clears the finding when
+it has every method of the interface with the same name
+and the same number of parameters and results, even
+when the types differ. Methods the type gets by
+embedding count for this match when the embedded type is
 declared in those same test files or belongs to the
-package under test, such as the interface itself. A type
-embedded from any other package is not followed, so the
-finding stays. So does a package where every file uses
-cgo, because the analysis then sees only generated copies
-in the build cache and finds no test files. An interface
-with an unexported method is never cleared this way,
-since no type outside its package can declare that
-method. Implementations in any other package are not
-counted. The message says what was and was not searched,
-and the LLM searches the module before acting. The plain
-variant of a package
+package under test, such as the interface itself. An
+interface with an unexported method is never cleared by
+this match, since no type outside its package can
+declare that method. The plain variant of a package
 that has in-package `_test.go` files is skipped, because
 the augmented variant sees any double declared there.
 

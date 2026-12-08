@@ -3,8 +3,8 @@ package remote
 
 import "agentloneimpl"
 
-// cacheFetcher is a second Fetcher that the declaring package's pass cannot
-// see.
+// cacheFetcher is a second Fetcher. The declaring package's pass cannot see
+// it, so only the count across every package finds it.
 type cacheFetcher struct{ entries map[string]string }
 
 // Fetch returns the cached value for key.

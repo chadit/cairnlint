@@ -162,10 +162,12 @@ func TestAgentFindingFallsBackToStderr(t *testing.T) {
 	}
 }
 
-// Where the lone-implementation tests write the package and its test file.
+// Where the lone-implementation tests write the package and its test file,
+// and the start of the finding agentloneimpl writes for Storer there.
 const (
 	loneImplFile  = "store/store.go"
 	storeTestFile = "store/store_test.go"
+	storerFinding = "store/store.go:4:6: [agent] interface Storer has exactly one implementing type"
 )
 
 // loneImplSource declares an interface with one implementation and no test
@@ -201,7 +203,7 @@ func TestLoneImplSurvivesTestFiles(t *testing.T) {
 			}
 
 			run := runTool(t, writeModule(t, files), []string{agentModeOn}, "./store")
-			if !strings.Contains(run.agentFile, "store/store.go:4:6: [agent] interface Storer has exactly one implementing type") {
+			if !strings.Contains(run.agentFile, storerFinding) {
 				t.Errorf("agent file lacks the Storer finding:\n%s\nstderr:\n%s", run.agentFile, run.stderr)
 			}
 		})
@@ -299,6 +301,142 @@ func TestLoneImplClearedByInternalTestDouble(t *testing.T) {
 
 	if run.code != exitClean && run.code != exitFindings {
 		t.Errorf("exit code %d; stderr:\n%s", run.code, run.stderr)
+	}
+}
+
+// TestLoneImplCountsOtherPackages checks that a type in another package of the
+// module implementing Storer clears the finding, wherever it sits and whether
+// or not that package imports store, even when the run names only ./store as
+// lint.sh does for an edit. A Load with another parameter type does not.
+func TestLoneImplCountsOtherPackages(t *testing.T) {
+	t.Parallel()
+
+	const (
+		cacheFile = "cache/cache.go"
+		importer  = "package cache\n\nimport \"example.com/fixture/store\"\n\n// memStore keeps records in memory.\n" +
+			"type memStore struct{ records map[string][]byte }\n\n// Load returns the record for id.\n" +
+			"func (m memStore) Load(id string) ([]byte, error) { return m.records[id], nil }\n\n" +
+			"// New returns an empty store.\nfunc New() store.Storer { return memStore{records: map[string][]byte{}} }\n"
+		stranger = "package disk\n\nimport \"os\"\n\n// Files reads records from a directory.\n" +
+			"type Files struct{ root string }\n\n// Load reads the record named id.\n" +
+			"func (f Files) Load(id string) ([]byte, error) { return os.ReadFile(f.root + id) }\n"
+		testDouble = "package cache\n\n// fakeStore finds no record.\ntype fakeStore struct{}\n\n" +
+			"// Load reports no record and no error.\nfunc (fakeStore) Load(id string) ([]byte, error) { return nil, nil }\n"
+		nearMiss = "package cache\n\n// indexStore loads records by number.\ntype indexStore struct{ records [][]byte }\n\n" +
+			"// Load returns record id.\nfunc (s indexStore) Load(id int) ([]byte, error) { return s.records[id], nil }\n"
+	)
+
+	onlyStore, everyPackage := []string{"./store"}, []string{"./..."}
+
+	cases := []struct {
+		files map[string]string
+		name  string
+		args  []string
+		want  bool
+	}{
+		{name: "importer, run names store", files: map[string]string{cacheFile: importer}, args: onlyStore},
+		{name: "importer, run names every package", files: map[string]string{cacheFile: importer}, args: everyPackage},
+		{name: "package that does not import store", files: map[string]string{"disk/disk.go": stranger}, args: onlyStore},
+		{
+			name:  "test file of another package",
+			files: map[string]string{cacheFile: source(cleanSource, "cache"), "cache/cache_test.go": testDouble},
+			args:  onlyStore,
+		},
+		{name: "near miss in another package", files: map[string]string{cacheFile: nearMiss}, args: everyPackage, want: true},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			testCase.files[loneImplFile] = loneImplSource
+
+			run := runTool(t, writeModule(t, testCase.files), []string{agentModeOn}, testCase.args...)
+			if got := strings.Contains(run.agentFile, storerFinding); got != testCase.want {
+				t.Errorf("Storer finding written %t, want %t; agent file:\n%s\nstderr:\n%s", got, testCase.want, run.agentFile, run.stderr)
+			}
+
+			if run.code != exitClean && run.code != exitFindings {
+				t.Errorf("exit code %d; stderr:\n%s", run.code, run.stderr)
+			}
+		})
+	}
+}
+
+// TestLoneImplCountsAgainstTestBuilds checks the count against the interface
+// a test build compiles, each case beside a control without the second type.
+// The external double's Load takes store.ID and it gets Close by embedding, so
+// only the type check sees it. The getter interface exists only in the test
+// build, and kv.Map implements it without importing store.
+func TestLoneImplCountsAgainstTestBuilds(t *testing.T) {
+	t.Parallel()
+
+	const (
+		idStore = "package store\n\n// Storer loads a record by id.\ntype Storer interface {\n" +
+			"\tLoad(id ID) ([]byte, error)\n\tClose() error\n}\n\n// ID names a record.\ntype ID string\n\n" +
+			"type fileStore struct{ root string }\n\n// Load reads the record from the configured root.\n" +
+			"func (f *fileStore) Load(id ID) ([]byte, error) { return []byte(f.root + string(id)), nil }\n\n" +
+			"// Close has nothing to release.\nfunc (*fileStore) Close() error { return nil }\n\n" +
+			"// New returns the store behind the interface.\nfunc New(root string) Storer { return &fileStore{root: root} }\n"
+		internalTest = "package store\n\nimport \"testing\"\n\n" +
+			"func TestNew(t *testing.T) {\n\tif New(\"r\") == nil {\n\t\tt.Fatal(\"no store\")\n\t}\n}\n"
+		externalDouble = "package store_test\n\nimport (\n\t\"io\"\n\n\t\"example.com/fixture/store\"\n)\n\n" +
+			"// fakeStore gets Close from the io.Closer it embeds.\ntype fakeStore struct{ io.Closer }\n\n" +
+			"// Load finds nothing.\nfunc (fakeStore) Load(id store.ID) ([]byte, error) { return nil, nil }\n"
+		lookupStore    = "package store\n\n// Lookup returns the value of key from g.\nfunc Lookup(g interface{ Get(key string) string }, key string) string { return g.Get(key) }\n"
+		testFileGetter = "package store\n\nimport \"testing\"\n\n// getter is what Lookup reads from.\ntype getter interface {\n" +
+			"\tGet(key string) string\n}\n\ntype fakeGetter struct{}\n\n// Get echoes key.\n" +
+			"func (fakeGetter) Get(key string) string { return key }\n\nfunc TestLookup(t *testing.T) {\n" +
+			"\tvar g getter = fakeGetter{}\n\tif Lookup(g, \"a\") != \"a\" {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n"
+		kvMap = "package kv\n\n// Map is a key-value map.\ntype Map map[string]string\n\n" +
+			"// Get returns the value of key.\nfunc (m Map) Get(key string) string { return m[key] }\n"
+		getterFinding = "store/store_test.go:6:6: [agent] interface getter has exactly one implementing type"
+	)
+
+	cases := []struct {
+		files   map[string]string
+		name    string
+		finding string
+		want    bool
+	}{
+		{
+			name:    "external double of the test build's interface",
+			files:   map[string]string{loneImplFile: idStore, storeTestFile: internalTest, "store/external_test.go": externalDouble},
+			finding: storerFinding,
+		},
+		{
+			name:    "no external double",
+			files:   map[string]string{loneImplFile: idStore, storeTestFile: internalTest},
+			finding: storerFinding,
+			want:    true,
+		},
+		{
+			name:    "interface in a test file, implemented in another package",
+			files:   map[string]string{loneImplFile: lookupStore, storeTestFile: testFileGetter, "kv/kv.go": kvMap},
+			finding: getterFinding,
+		},
+		{
+			name:    "interface in a test file, implemented nowhere else",
+			files:   map[string]string{loneImplFile: lookupStore, storeTestFile: testFileGetter},
+			finding: getterFinding,
+			want:    true,
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			run := runTool(t, writeModule(t, testCase.files), []string{agentModeOn}, "./store")
+			if got := strings.Contains(run.agentFile, testCase.finding); got != testCase.want {
+				t.Errorf("finding %q written %t, want %t; agent file:\n%s\nstderr:\n%s",
+					testCase.finding, got, testCase.want, run.agentFile, run.stderr)
+			}
+
+			if run.code != exitClean && run.code != exitFindings {
+				t.Errorf("exit code %d; stderr:\n%s", run.code, run.stderr)
+			}
+		})
 	}
 }
 

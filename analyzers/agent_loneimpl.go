@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/go/packages"
 )
 
 type declaredInterface struct {
@@ -19,21 +20,25 @@ type declaredInterface struct {
 	pos   token.Pos
 }
 
-// agentLoneImplAnalyzer flags an interface that exactly one type in the same
-// package implements. The concrete type can go straight into the signature,
-// removing the interface and its call-site indirection. It is agent-only
-// because the count is package-scoped: the external test package is matched
-// by method names only, and other packages are invisible to this pass.
+// agentLoneImplAnalyzer flags an interface that exactly one type in its module
+// implements, when that type is in the interface's own package. The concrete
+// type can go straight into the signature, removing the interface and its
+// call-site indirection. It is agent-only because types outside the module are
+// not counted, so an interface written for a standard library type is still
+// flagged.
 func agentLoneImplAnalyzer() *analysis.Analyzer {
+	loads := &treeLoads{trees: map[string]func() ([]*packages.Package, error){}}
+
 	return &analysis.Analyzer{
 		Name: "agentloneimpl",
-		Doc:  "[agent] flags interfaces with exactly one implementing type in the same package",
-		Run:  runAgentLoneImpl,
+		Doc:  "[agent] flags interfaces with exactly one implementing type in their module",
+		Run:  loads.runAgentLoneImpl,
 	}
 }
 
-func runAgentLoneImpl(pass *analysis.Pass) (any, error) {
-	if skipUncountablePass(pass) {
+func (loads *treeLoads) runAgentLoneImpl(pass *analysis.Pass) (any, error) {
+	tree, found := treeOf(pass)
+	if !found || skipUncountablePass(pass) {
 		return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
 	}
 
@@ -42,15 +47,23 @@ func runAgentLoneImpl(pass *analysis.Pass) (any, error) {
 		return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
 	}
 
-	implementers := namedTypes(pass)
+	implementers := namedTypes(pass.Pkg)
 	doubles := externalTestTypes(pass)
 
 	for _, decl := range decls {
-		if doubles.covers(decl.iface) {
+		sole, lone := soleImplementer(decl, implementers)
+		if !lone || doubles.covers(decl.iface) {
 			continue
 		}
 
-		reportLoneImpl(pass, decl, implementers)
+		elsewhere, err := loads.implementedElsewhere(tree, pass.Pkg.Path(), decl.name)
+		if err != nil {
+			return nil, err
+		}
+
+		if !elsewhere {
+			pass.Reportf(decl.pos, "[agent] interface %s has exactly one implementing type in its module (%s); no other package of the module, test files included, declares a type that implements it under this build's GOOS, GOARCH, and tags, so %s can take its place", decl.name, sole, sole)
+		}
 	}
 
 	return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
@@ -77,13 +90,10 @@ func skipUncountablePass(pass *analysis.Pass) bool {
 // the build includes, whichever package they declare. A file the build leaves
 // out by tag or GOOS makes no test variant and holds no double that runs.
 func siblingTestFiles(pass *analysis.Pass) []string {
-	if len(pass.Files) == 0 {
+	dir, found := packageDir(pass)
+	if !found {
 		return nil
 	}
-
-	// The unadjusted position, because a //line directive in a generated
-	// file would move Position to the source it names.
-	dir := filepath.Dir(pass.Fset.PositionFor(pass.Files[0].Pos(), false).Filename)
 
 	matches, err := filepath.Glob(filepath.Join(dir, "*_test.go"))
 	if err != nil {
@@ -178,8 +188,8 @@ func interfaceDecl(pass *analysis.Pass, typeSpec *ast.TypeSpec) (declaredInterfa
 	return declaredInterface{name: typeSpec.Name.Name, iface: iface, self: obj.Type(), pos: typeSpec.Name.Pos()}, true
 }
 
-func namedTypes(pass *analysis.Pass) []*types.TypeName {
-	scope := pass.Pkg.Scope()
+func namedTypes(pkg *types.Package) []*types.TypeName {
+	scope := pkg.Scope()
 
 	out := make([]*types.TypeName, 0, len(scope.Names()))
 
@@ -207,10 +217,11 @@ func countableType(typeName *types.TypeName) bool {
 	return !isIface
 }
 
-// The message names the scope of the count and how the external test package
-// was searched, because an implementation in another package is invisible to
-// this pass and the reader has to look there before acting.
-func reportLoneImpl(pass *analysis.Pass, decl declaredInterface, implementers []*types.TypeName) {
+// soleImplementer returns the name of the one type in this package that
+// implements decl, and false when none or several do. With none here there is
+// no concrete type to put in the interface's place, so the interface is not
+// reported even when one other package implements it.
+func soleImplementer(decl declaredInterface, implementers []*types.TypeName) (string, bool) {
 	var (
 		count int
 		sole  string
@@ -225,17 +236,7 @@ func reportLoneImpl(pass *analysis.Pass, decl declaredInterface, implementers []
 		sole = typeName.Name()
 	}
 
-	if count != 1 {
-		return
-	}
-
-	if hasUnexportedMethod(decl.iface) {
-		pass.Reportf(decl.pos, "[agent] interface %s has exactly one implementing type in this package (%s); it has an unexported method, so no type outside this package can declare it, but a type elsewhere can still get it by embedding, so search the module for one before using %s directly", decl.name, sole, sole)
-
-		return
-	}
-
-	pass.Reportf(decl.pos, "[agent] interface %s has exactly one implementing type in this package (%s); no type in its external test package has all its methods, matched by name and parameter and result count through methods it declares or embeds from that package or this one, and other packages are not counted, so search the module for a second implementation or a test double before using %s directly", decl.name, sole, sole)
+	return sole, count == 1
 }
 
 // A type satisfying the interface both as a value and through its pointer is

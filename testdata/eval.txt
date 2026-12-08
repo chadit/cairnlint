@@ -24,13 +24,11 @@ flag agentexportedintestfile/helpers_test.go:9 agentexportedintestfile
 flag agentloneimpl/iface.go:106 agentloneimpl
 flag agentloneimpl/iface.go:117 agentloneimpl
 flag agentloneimpl/iface.go:132 agentloneimpl
-flag agentloneimpl/iface.go:203 agentloneimpl
 flag agentloneimpl/iface.go:25 agentstubbody
 flag agentloneimpl/iface.go:32 agentstubbody
 flag agentloneimpl/iface.go:37 any
 flag agentloneimpl/iface.go:4 agentloneimpl
 flag agentloneimpl/iface.go:54 agentstubbody
-flag agentloneimpl/iface.go:61 agentloneimpl
 flag agentloneimpl/iface.go:74 agentloneimpl
 flag agentloneimpl/iface.go:87 agentstubbody
 flag agentloneparam/constants.go:12 agentloneparam
@@ -735,10 +733,12 @@ quiet ../gomod121/gomod121.go:23 rangeint
 quiet agentstubbody/stubs.go:58 agentstubbody
 quiet agentloneimpl/iface.go:18 agentloneimpl
 quiet agentloneimpl/iface.go:47 agentloneimpl
+quiet agentloneimpl/iface.go:61 agentloneimpl
 quiet agentloneimpl/iface.go:93 agentloneimpl
 quiet agentloneimpl/iface.go:147 agentloneimpl
 quiet agentloneimpl/iface.go:165 agentloneimpl
 quiet agentloneimpl/iface.go:188 agentloneimpl
+quiet agentloneimpl/iface.go:204 agentloneimpl
 quiet agentloneimpl/linedir/linedir.go:7 agentloneimpl
 quiet agentpassthrough/interfaces.go:45 agentpassthrough
 quiet agentpassthrough/interfaces.go:159 agentpassthrough

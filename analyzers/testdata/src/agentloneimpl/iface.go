@@ -1,7 +1,7 @@
 package agentloneimpl
 
 // Storer loads a record by id.
-type Storer interface { // want `^\[agent\] interface Storer has exactly one implementing type in this package \(fileStore\); no type in its external test package has all its methods, matched by name and parameter and result count through methods it declares or embeds from that package or this one, and other packages are not counted, so search the module for a second implementation or a test double before using fileStore directly$`
+type Storer interface { // want `^\[agent\] interface Storer has exactly one implementing type in its module \(fileStore\); no other package of the module, test files included, declares a type that implements it under this build's GOOS, GOARCH, and tags, so fileStore can take its place$`
 	Load(id string) ([]byte, error)
 }
 
@@ -36,8 +36,8 @@ func (smsNotifier) Notify(msg string) error {
 // Empty carries no method set, so there is nothing to count.
 type Empty interface{}
 
-// Unimplemented has no implementation in this package, so the count is zero
-// and the analyzer stays quiet rather than guessing about other packages.
+// Unimplemented has no implementation in this package, so there is no
+// concrete type here to use in its place and the analyzer stays quiet.
 type Unimplemented interface {
 	Reticulate(splines int) error
 }
@@ -55,10 +55,10 @@ func (systemClock) Now() int64 {
 	return 1
 }
 
-// Fetcher has one implementation here and a second in the remote package.
-// This pass cannot see the remote package, so it still reports, and the
-// message must not claim the remote one does not exist.
-type Fetcher interface { // want `^\[agent\] interface Fetcher has exactly one implementing type in this package \(diskFetcher\); no type in its external test package has all its methods, matched by name and parameter and result count through methods it declares or embeds from that package or this one, and other packages are not counted, so search the module for a second implementation or a test double before using diskFetcher directly$`
+// Fetcher has one implementation here and a second in the remote package,
+// which imports this one. This pass cannot see the remote package, but the
+// count covers every package in the tree, so the second one clears it.
+type Fetcher interface {
 	Fetch(key string) string
 }
 
@@ -71,7 +71,7 @@ func (d diskFetcher) Fetch(key string) string {
 
 // Mailer has one implementation here. The external test package splits its
 // methods across two types, and neither covers both names, so it reports.
-type Mailer interface { // want `^\[agent\] interface Mailer has exactly one implementing type in this package \(smtpMailer\); no type in its external test package has all its methods`
+type Mailer interface { // want `^\[agent\] interface Mailer has exactly one implementing type in its module \(smtpMailer\); no other package of the module`
 	Send(msg string) error
 	Close() error
 }
@@ -103,7 +103,7 @@ func (p fixedPair) Pair() string {
 
 // getter has an unexported method, which no external test type can
 // implement, so a same-named method there does not clear it.
-type getter interface { // want `^\[agent\] interface getter has exactly one implementing type in this package \(cell\); it has an unexported method`
+type getter interface { // want `^\[agent\] interface getter has exactly one implementing type in its module \(cell\); no other package of the module`
 	get() int
 }
 
@@ -114,7 +114,7 @@ func (c cell) get() int { return c.v }
 
 // Runner has one implementation here. The external test package's table
 // helper is also named Run, but it takes a *testing.T and returns nothing.
-type Runner interface { // want `^\[agent\] interface Runner has exactly one implementing type in this package \(jobRunner\); no type in its external test package`
+type Runner interface { // want `^\[agent\] interface Runner has exactly one implementing type in its module \(jobRunner\); no other package of the module`
 	Run(job string) error
 }
 
@@ -129,7 +129,7 @@ func (r *jobRunner) Run(job string) error {
 
 // Archiver's only double sits in an external test file that no build
 // includes, so it does not clear the finding.
-type Archiver interface { // want `^\[agent\] interface Archiver has exactly one implementing type in this package \(tarArchiver\); no type in its external test package`
+type Archiver interface { // want `^\[agent\] interface Archiver has exactly one implementing type in its module \(tarArchiver\); no other package of the module`
 	Archive(name string) error
 }
 
@@ -199,8 +199,9 @@ func (s *topicSubscriber) Subscribe(topic string) error {
 }
 
 // Source's only external test type gets Read by embedding io.Reader from
-// another package, which the scan does not follow, so it stays reported.
-type Source interface { // want `^\[agent\] interface Source has exactly one implementing type in this package \(bufSource\); no type in its external test package has all its methods`
+// another package. The name scan does not follow that embed, but the type
+// check of every package does, so the double clears it.
+type Source interface {
 	Read(p []byte) (int, error)
 }
 
