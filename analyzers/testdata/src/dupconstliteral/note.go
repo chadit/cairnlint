@@ -34,3 +34,26 @@ func noteFromName() Note {
 
 	return Note(name())
 }
+
+// keepNote takes a Note and a string in every build, though Note differs.
+func keepNote(note Note, name string) {}
+
+// noteHolder holds a Note and a string in every build.
+type noteHolder struct {
+	note Note
+	name string
+}
+
+// keepReady keeps each literal that fills a Note parameter, element, field,
+// or map key: outside linux, noteReady would hand that Note a string. The
+// literals filling a string, and an untyped constant, still report.
+func keepReady(counts map[Note]int, notes []Note) ([]Note, map[string]Note, noteHolder) {
+	keepNote("note-ready", "note-ready") // want `string literal "note-ready" duplicates constant noteReady`
+	keepNote("note-pending", "")         // want `string literal "note-pending" duplicates constant notePending`
+	counts["note-ready"]++
+	delete(counts, "note-ready")
+	notes = append(notes, "note-ready")
+	_ = noteHolder{"note-ready", "note-ready"} // want `string literal "note-ready" duplicates constant noteReady`
+
+	return []Note{"note-ready"}, map[string]Note{"ready": "note-ready"}, noteHolder{note: "note-ready", name: "note-ready"} // want `string literal "note-ready" duplicates constant noteReady`
+}
