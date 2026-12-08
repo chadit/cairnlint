@@ -101,24 +101,12 @@ func TestUnreadNameAbsoluteInclude(t *testing.T) {
 	pkgDir := filepath.Join(gopath, "src", "absinclude")
 	header := filepath.Join(gopath, "include", "depth.h")
 
-	for _, dir := range []string{pkgDir, filepath.Dir(header)} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	files := map[string]string{
+	writeFiles(t, map[string]string{
 		filepath.Join(pkgDir, "absinclude.go"): "package absinclude\n\nconst (\n\tLimit = 1\n" +
 			"\tdepth = 2\n\tunread = 3 // want `^constant unread is never read; `\n)\n",
 		filepath.Join(pkgDir, "depth.s"): "#include " + strconv.Quote(header) + "\n",
 		header:                           "#define DEPTH const_depth\n",
-	}
-
-	for path, content := range files {
-		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	})
 
 	analysistest.Run(t, gopath, findAnalyzer("unreadname"), "absinclude")
 }
@@ -132,21 +120,11 @@ func TestUnreadNameUnparsableExternalTest(t *testing.T) {
 	gopath := t.TempDir()
 	pkgDir := filepath.Join(gopath, "src", "broken")
 
-	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	files := map[string]string{
-		"broken.go":        "package broken\n",
-		"hooks_test.go":    "package broken\n\nfunc SetHook() {}\n",
-		"broken_x_test.go": "package broken_test\n\nfunc TestHook( {\n",
-	}
-
-	for name, content := range files {
-		if err := os.WriteFile(filepath.Join(pkgDir, name), []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeFiles(t, map[string]string{
+		filepath.Join(pkgDir, "broken.go"):        "package broken\n",
+		filepath.Join(pkgDir, "hooks_test.go"):    "package broken\n\nfunc SetHook() {}\n",
+		filepath.Join(pkgDir, "broken_x_test.go"): "package broken_test\n\nfunc TestHook( {\n",
+	})
 
 	var errs errorLog
 	analysistest.Run(&errs, gopath, findAnalyzer("unreadname"), "broken")
@@ -168,25 +146,15 @@ func TestUnreadNameSymlinkedSiblingTests(t *testing.T) {
 	pkgDir := filepath.Join(gopath, "src", "linked")
 	outside := filepath.Join(gopath, "outside")
 
-	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
 	if err := os.MkdirAll(filepath.Join(outside, "dir"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	files := map[string]string{
+	writeFiles(t, map[string]string{
 		filepath.Join(pkgDir, "linked.go"): "package linked\n\nconst (\n\tLimit = 1\n" +
 			"\tunread = 2 // want `^constant unread is never read; `\n\tusedByTest = 3\n)\n",
 		filepath.Join(outside, "shared.go"): "package linked\n\nvar _ = usedByTest\n",
-	}
-
-	for path, content := range files {
-		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	})
 
 	links := map[string]string{
 		"dir_test.go":    filepath.Join(outside, "dir"),
@@ -200,6 +168,22 @@ func TestUnreadNameSymlinkedSiblingTests(t *testing.T) {
 	}
 
 	analysistest.Run(t, gopath, findAnalyzer("unreadname"), "linked")
+}
+
+// writeFiles writes each file at its full path, making any parent directory
+// it lacks.
+func writeFiles(t *testing.T, files map[string]string) {
+	t.Helper()
+
+	for path, content := range files {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // errorLog records what analysistest.Run reports, so a test can assert on an

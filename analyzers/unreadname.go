@@ -349,7 +349,20 @@ func (reads *nameReads) scanUnloadedGoFiles(dir string) error {
 		}
 	}
 
-	return reads.scanSiblingTests(dir, seen)
+	return reads.scanSiblingTests(reads.siblingTestDir(dir), seen)
+}
+
+// siblingTestDir prefers a _test.go file's directory over dir, because go vet
+// -overlay hands the pass a replaced production file at its replacement's
+// path, away from the external tests that read the package's test helpers.
+func (reads *nameReads) siblingTestDir(dir string) string {
+	for _, file := range reads.pass.Files {
+		if isRealTestFile(reads.pass, file) {
+			return filepath.Dir(reads.pass.Fset.File(file.FileStart).Name())
+		}
+	}
+
+	return dir
 }
 
 // cgo can replace the package's Go files with extensionless build-cache

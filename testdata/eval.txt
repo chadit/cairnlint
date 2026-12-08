@@ -619,7 +619,7 @@ flag unattributedtodo/example.go:27 agentstubbody
 flag unattributedtodo/example.go:4 unattributedtodo
 flag unattributedtodo/example.go:6 unattributedtodo
 flag unreadname/constgroup/constgroup.go:135 unreadname
-flag unreadname/constgroup/constgroup.go:187 unreadname
+flag unreadname/constgroup/constgroup.go:175 unreadname
 flag unreadname/constgroup/constgroup.go:21 unreadname
 flag unreadname/constgroup/constgroup.go:25 unreadname
 flag unreadname/constgroup/constgroup.go:9 unreadname

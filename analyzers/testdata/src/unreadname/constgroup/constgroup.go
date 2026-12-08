@@ -137,21 +137,9 @@ const (
 	shardStride = 2
 )
 
-// shardShift, shardSeed, shardStep, shardLevels, and shardSpan are written
-// in shard.s.
-func shardShift() uint
-
-func shardSeed() uint
-
-func shardStep() uint
-
-func shardLevels() uint
-
-func shardSpan() uint
-
-// Shards returns the shard count, its shift, and its seed.
-func Shards() (int, uint, uint) {
-	return shardLimit, shardShift(), shardSeed()
+// Shards returns the shard count.
+func Shards() int {
+	return shardLimit
 }
 
 // Quiet: constgroup_plan9.go reads workerQuota, and deleting it would break
@@ -195,8 +183,3 @@ const (
 	shardDepth = 3
 	shardWidth = 5
 )
-
-// ShardLayout returns the shard tree depth and the width of each level.
-func ShardLayout() (uint, uint) {
-	return shardLevels(), shardSpan()
-}

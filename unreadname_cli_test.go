@@ -1,6 +1,10 @@
 package main_test
 
 import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -142,6 +146,54 @@ func TestHook(t *testing.T) { p.SetHook() }
 	env := []string{"GOPATH=" + t.TempDir(), "GO111MODULE=off", emptyGoFlags}
 	run := runTool(t, root, env, "-unreadname", ".")
 	wantOnlyFinding(t, run, "hook.go:5:2: constant unread is never read")
+}
+
+// TestUnreadNameVetOverlayExternalTest covers go vet -overlay replacing the
+// production file. The go command hands vet the replacement's own path, so
+// the external test that calls SetHook sits in another directory.
+func TestUnreadNameVetOverlayExternalTest(t *testing.T) {
+	t.Parallel()
+
+	hookSource := "package hook\n\nconst (\n\tLimit  = 1\n\tunread = 2\n)\n"
+	root := writeModule(t, map[string]string{
+		"hook.go":        hookSource,
+		"export_test.go": "package hook\n\nfunc SetHook() {}\n",
+		"hook_x_test.go": `package hook_test
+
+import (
+	"testing"
+
+	"example.com/fixture"
+)
+
+func TestHook(t *testing.T) { hook.SetHook() }
+`,
+	})
+
+	replacement := filepath.Join(t.TempDir(), "hook.go")
+	if err := os.WriteFile(replacement, []byte(hookSource), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	overlay, err := json.Marshal(map[string]map[string]string{
+		"Replace": {filepath.Join(root, "hook.go"): replacement},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	overlayPath := filepath.Join(t.TempDir(), "overlay.json")
+	if err := os.WriteFile(overlayPath, overlay, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.CommandContext(t.Context(), "go", "vet", "-vettool="+binaryPath, "-unreadname", "-overlay="+overlayPath, "./...")
+	cmd.Dir = root
+
+	run := runCommand(t, cmd, []string{emptyGoFlags})
+	if !strings.Contains(run.stderr, "constant unread is never read") || strings.Contains(run.stderr, "SetHook") {
+		t.Errorf("want the unread constant reported and SetHook kept, exit code %d; stderr:\n%s", run.code, run.stderr)
+	}
 }
 
 // wantOnlyFinding fails t unless run exited with findings and finding is its

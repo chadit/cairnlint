@@ -1,34 +1,28 @@
-// shardShift returns shardBits, which go_asm.h defines as const_shardBits.
+// Each DATA directive reads one constant, and DATA assembles on every
+// GOARCH, so the export-data build of this package passes on arm64 too.
 // shardMask's const_shardMask appears only in this comment, so it reads
-// nothing. The fixtures are type-checked only, so this file is never
-// assembled.
+// nothing.
 
 #include "go_asm.h"
 #include "textflag.h"
 #include "shard.h"
 #include "shard.hpp"
 
-TEXT ·shardShift(SB), NOSPLIT, $0-8
-	MOVQ	$const_shardBits, ret+0(FP)
-	RET
+DATA shardBits<>+0(SB)/8, $const_shardBits
+GLOBL shardBits<>(SB), (NOPTR+RODATA), $8
 
-// shardSeed returns café, a constant whose name is not ASCII.
-TEXT ·shardSeed(SB), NOSPLIT, $0-8
-	MOVQ	$const_café, ret+0(FP)
-	RET
+// café is a constant whose name is not ASCII.
+DATA shardSeed<>+0(SB)/8, $const_café
+GLOBL shardSeed<>(SB), (NOPTR+RODATA), $8
 
-// shardStep returns shardStride, which shard.h defines as STRIDE.
-TEXT ·shardStep(SB), NOSPLIT, $0-8
-	MOVQ	$STRIDE, ret+0(FP)
-	RET
+// shard.h defines STRIDE as shardStride.
+DATA shardStride<>+0(SB)/8, $STRIDE
+GLOBL shardStride<>(SB), (NOPTR+RODATA), $8
 
-// shardLevels returns shardDepth, which include/shard_depth.h defines as
-// DEPTH.
-TEXT ·shardLevels(SB), NOSPLIT, $0-8
-	MOVQ	$DEPTH, ret+0(FP)
-	RET
+// include/shard_depth.h defines DEPTH as shardDepth.
+DATA shardDepth<>+0(SB)/8, $DEPTH
+GLOBL shardDepth<>(SB), (NOPTR+RODATA), $8
 
-// shardSpan returns shardWidth, which shard.hpp defines as WIDTH.
-TEXT ·shardSpan(SB), NOSPLIT, $0-8
-	MOVQ	$WIDTH, ret+0(FP)
-	RET
+// shard.hpp defines WIDTH as shardWidth.
+DATA shardWidth<>+0(SB)/8, $WIDTH
+GLOBL shardWidth<>(SB), (NOPTR+RODATA), $8
