@@ -9,12 +9,12 @@ import (
 	"github.com/chadit/cairnlint/analyzers"
 )
 
-// TestDupConstLiteral runs the dupconstliteral analyzer over its fixture,
-// whose want comments pin each value position it reads, the constant it
-// names when several share a value, and the near misses it leaves alone:
-// wrong-typed, out-of-scope, test-file, other-package, and build-constrained
-// constants. The run wraps the analyzer the way main.go does, so the
-// generated fixture stays silent.
+// TestDupConstLiteral pins, through the fixture's want comments, each value
+// position read, the constant named when several share a value, the
+// same-build-line pair, the []byte conversion, and near misses: wrong-typed,
+// out-of-scope, test-file, other-package, build-constrained and cgo-only
+// constants, constants set from another constant, and an any() conversion.
+// Wrapping the analyzer as main.go does keeps the generated fixture silent.
 func TestDupConstLiteral(t *testing.T) {
 	t.Parallel()
 
