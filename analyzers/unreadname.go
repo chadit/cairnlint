@@ -843,6 +843,5 @@ func importedRead(selector *ast.SelectorExpr, names []string, uses map[*ast.Iden
 // go test finds, such as TestFoo, Test, Test_foo, and Test386 but not
 // Testfoo.
 func calledByGo(name string) bool {
-	return name == "init" || name == testMainName ||
-		hasGoTestPrefix(name, testPrefix, benchmarkPrefix, fuzzPrefix, examplePrefix)
+	return name == "init" || hasGoTestPrefix(name, testPrefix, benchmarkPrefix, fuzzPrefix, examplePrefix)
 }

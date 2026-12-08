@@ -7,6 +7,7 @@ import (
 	"go/types"
 	"maps"
 	"strconv"
+	"strings"
 
 	"golang.org/x/tools/go/analysis"
 )
@@ -79,10 +80,12 @@ func importAlias(file *ast.File, pkg *types.Package) string {
 func importNames(file *ast.File, pkg *types.Package) []string {
 	var names []string
 
+	importPath := vendorlessPath(pkg.Path())
+
 	for _, spec := range file.Imports {
 		// A path that does not unquote cannot name pkg, and the parser has
 		// already reported it.
-		if path, err := strconv.Unquote(spec.Path.Value); err != nil || path != pkg.Path() {
+		if path, err := strconv.Unquote(spec.Path.Value); err != nil || path != importPath {
 			continue
 		}
 
@@ -95,6 +98,17 @@ func importNames(file *ast.File, pkg *types.Package) []string {
 	}
 
 	return names
+}
+
+// vendorlessPath returns the path an import names pkgPath by. A GOPATH
+// package in a vendor directory reports its path as d/vendor/p, and the go
+// command rejects any import spelled that way, so imports always name it p.
+func vendorlessPath(pkgPath string) string {
+	if _, after, found := strings.CutLast(pkgPath, "/vendor/"); found {
+		return after
+	}
+
+	return strings.TrimPrefix(pkgPath, "vendor/")
 }
 
 func (decls externalTestDecls) add(decl ast.Decl, source underTest) {

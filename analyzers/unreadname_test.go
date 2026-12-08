@@ -26,7 +26,7 @@ func TestUnreadName(t *testing.T) {
 	testdata := analysistest.TestData()
 	analysistest.Run(t, testdata, findAnalyzer("unreadname"),
 		"unreadname/constgroup", "unreadname/testread", "unreadname/dotimport",
-		"unreadname/linkdot.v2")
+		"unreadname/linkdot.v2", "unreadname/vendorhost/vendor/vendored")
 }
 
 // TestUnreadNameNolint verifies that a //nolint:unreadname comment above a
