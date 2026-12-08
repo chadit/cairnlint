@@ -117,6 +117,33 @@ const (
 	wantOnlyFinding(t, run, "fixture.go:13:2: constant unread is never read")
 }
 
+// TestUnreadNameLocalImportInExternalTest covers GOPATH mode outside GOPATH,
+// where an external test can import the package under test as ".". The go
+// command resolves that to the package's directory, so the hook it calls is
+// read even though "." is not the package's import path.
+func TestUnreadNameLocalImportInExternalTest(t *testing.T) {
+	t.Parallel()
+
+	root := writeModule(t, map[string]string{
+		"hook.go":        "package hook\n\nconst (\n\tLimit  = 1\n\tunread = 2\n)\n",
+		"export_test.go": "package hook\n\nfunc SetHook() {}\n",
+		"hook_x_test.go": `package hook_test
+
+import (
+	"testing"
+
+	p "."
+)
+
+func TestHook(t *testing.T) { p.SetHook() }
+`,
+	})
+
+	env := []string{"GOPATH=" + t.TempDir(), "GO111MODULE=off", emptyGoFlags}
+	run := runTool(t, root, env, "-unreadname", ".")
+	wantOnlyFinding(t, run, "hook.go:5:2: constant unread is never read")
+}
+
 // wantOnlyFinding fails t unless run exited with findings and finding is its
 // only output line.
 func wantOnlyFinding(t *testing.T, run toolRun, finding string) {

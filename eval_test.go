@@ -77,8 +77,8 @@ func evalCorpora(t *testing.T) (string, []corpus) {
 	src := filepath.Join(testdata, "src")
 
 	return src, []corpus{
-		{dir: src, env: []string{"GOPATH=" + testdata, "GO111MODULE=off", "GOFLAGS=", agentModeOn}},
-		{dir: filepath.Join(testdata, "gomod121"), env: []string{"GOFLAGS=", agentModeOn}},
+		{dir: src, env: []string{"GOPATH=" + testdata, "GO111MODULE=off", emptyGoFlags, agentModeOn}},
+		{dir: filepath.Join(testdata, "gomod121"), env: []string{emptyGoFlags, agentModeOn}},
 	}
 }
 

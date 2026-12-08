@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/token"
 	"go/types"
@@ -67,6 +68,7 @@ type nameReads struct {
 	external  map[string]bool
 	methods   map[string][]ast.Node
 	linknamed map[string]bool
+	asmHidden bool
 }
 
 // nameGroup holds the names one check decides together: a run of constants
@@ -140,12 +142,13 @@ func (reads *nameReads) candidates() []nameGroup {
 // readOtherFiles collects the reads in files the pass does not type-check:
 // assembly, other build variants, and sibling tests.
 func (reads *nameReads) readOtherFiles(dir string) error {
-	asm, err := asmConstReads(reads.pass, dir)
+	asm, complete, err := asmConstReads(reads.pass, dir)
 	if err != nil {
 		return err
 	}
 
 	reads.asm = asm
+	reads.asmHidden = !complete
 	reads.unloaded = make(map[string]bool)
 	reads.external = make(map[string]bool)
 
@@ -173,18 +176,17 @@ func packageUses(pass *analysis.Pass) map[types.Object][]token.Pos {
 	return uses
 }
 
-// asmConstReads takes .s files another GOARCH assembles too, since they can
-// read a constant this build never does, and every header they include,
-// since its #defines can name one. The assembler opens an include as written
-// before it tries its -I path, and go build runs it in the package directory,
-// so a relative include resolves against dir and an absolute one stays as it
-// is. An unreadable file is an error, because skipping it would report the
-// constants it reads.
-func asmConstReads(pass *analysis.Pass, dir string) (map[string]bool, error) {
+// asmConstReads takes the .s files of every build variant, and headers they
+// include, whose #defines can name a constant. An unreadable file is an
+// error, because skipping it would report the constants it reads. It reports
+// false for an include in neither dir nor the toolchain's headers, since
+// -asmflags can add an -I directory the pass never sees.
+func asmConstReads(pass *analysis.Pass, dir string) (map[string]bool, bool, error) {
 	names := make(map[string]bool)
 	listed := slices.Concat(pass.OtherFiles, pass.IgnoredFiles)
 	pending := slices.DeleteFunc(slices.Clone(listed), func(path string) bool { return filepath.Ext(path) != ".s" })
 	seen := make(map[string]bool)
+	complete := true
 
 	for len(pending) > 0 {
 		path := pending[len(pending)-1]
@@ -199,43 +201,71 @@ func asmConstReads(pass *analysis.Pass, dir string) (map[string]bool, error) {
 
 		content, err := readAsmFile(pass, listed, path)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 
+		// The assembler runs in dir under go build, and it opens an include
+		// as written before it tries its -I path.
 		for _, include := range addAsmConstReads(names, content) {
-			if !filepath.IsAbs(include) {
-				include = filepath.Join(dir, include)
+			includePath := include
+			if !filepath.IsAbs(includePath) {
+				includePath = filepath.Join(dir, includePath)
 			}
 
-			pending = append(pending, include)
+			switch {
+			case slices.Contains(listed, includePath) || !missingFile(includePath):
+				pending = append(pending, includePath)
+			case !toolchainHeader(include):
+				complete = false
+			}
 		}
 	}
 
-	return names, nil
+	return names, complete, nil
 }
 
 // readAsmFile reads a listed file through the pass, which keeps the driver's
-// overlays and rejects any path it did not list. An include missing from the
-// package directory comes from the assembler's -I path, such as go_asm.h in
-// the object directory or textflag.h in GOROOT, so it adds no read.
+// overlays and rejects any path it did not list, and any other file from
+// disk.
 func readAsmFile(pass *analysis.Pass, listed []string, path string) ([]byte, error) {
-	isListed := slices.Contains(listed, path)
-
 	readFile := os.ReadFile
-	if isListed {
+	if slices.Contains(listed, path) {
 		readFile = passReadFile(pass)
 	}
 
 	content, err := readFile(path)
-
-	switch {
-	case err == nil:
-		return content, nil
-	case !isListed && errors.Is(err, fs.ErrNotExist):
-		return nil, nil
-	default:
+	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w", path, err)
 	}
+
+	return content, nil
+}
+
+// missingFile leaves any other stat error to the read, which reports it.
+func missingFile(path string) bool {
+	_, err := os.Stat(path)
+
+	return errors.Is(err, fs.ErrNotExist)
+}
+
+// toolchainHeader reports whether include is on the -I path go build always
+// passes the assembler: go_asm.h in the object directory, or a header in
+// GOROOT/pkg/include, which defines no const_ names. With no GOROOT to look
+// in, the answer is false, so the include withholds reports instead of
+// risking a false one.
+func toolchainHeader(include string) bool {
+	if filepath.Clean(include) == "go_asm.h" {
+		return true
+	}
+
+	goroot := build.Default.GOROOT
+	if goroot == "" {
+		return false
+	}
+
+	_, err := os.Stat(filepath.Join(goroot, "pkg", "include", include))
+
+	return err == nil
 }
 
 // passReadFile falls back to os.ReadFile, since the analysis API leaves
@@ -400,7 +430,7 @@ func (reads *nameReads) parseGoReads(path string, src any) error {
 		return nil
 	}
 
-	reads.addImportReads(file, fset)
+	reads.addImportReads(file, fset, filepath.Dir(path))
 
 	return nil
 }
@@ -769,14 +799,15 @@ func (reads *nameReads) usesIota(valueSpec *ast.ValueSpec) bool {
 
 // isRead reports whether name is referred to outside its own declaration, by
 // the pass or by a Go file it does not type-check, or, for a constant, by
-// assembly or a header it includes. A name a //go:linkname directive names
-// counts as read, since another package can reach it through the linker.
+// assembly or a header it includes. A header the analyzer cannot find makes
+// every constant read. A //go:linkname target counts as read, since another
+// package can reach it through the linker.
 func (reads *nameReads) isRead(name declaredName) bool {
 	if reads.unloaded[name.obj.Name()] || reads.linknamed[name.obj.Name()] || (name.ident.IsExported() && reads.external[name.obj.Name()]) {
 		return true
 	}
 
-	if _, isConst := name.obj.(*types.Const); isConst && reads.asm[name.obj.Name()] {
+	if _, isConst := name.obj.(*types.Const); isConst && (reads.asmHidden || reads.asm[name.obj.Name()]) {
 		return true
 	}
 
@@ -792,9 +823,10 @@ func (name declaredName) inOwnDecl(pos token.Pos) bool {
 }
 
 // Unqualified reads can resolve to a dot import even when the parser leaves
-// them unresolved. One file can import the package under several names.
-func (reads *nameReads) addImportReads(file *ast.File, fset *token.FileSet) {
-	names := importNames(file, reads.pass.Pkg)
+// them unresolved. One file can import the package under several names. dir
+// is the directory holding file, against which a local import resolves.
+func (reads *nameReads) addImportReads(file *ast.File, fset *token.FileSet, dir string) {
+	names := importNames(file, reads.pass.Pkg, dir)
 	if len(names) == 0 {
 		return
 	}
