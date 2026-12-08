@@ -253,6 +253,11 @@ flag dupconstliteral/note.go:19 dupconstliteral
 flag dupconstliteral/note.go:24 agentstubbody
 flag dupconstliteral/note.go:25 dupconstliteral
 flag dupconstliteral/note.go:32 dupconstliteral
+flag dupconstliteral/note.go:39 agentstubbody
+flag dupconstliteral/note.go:51 dupconstliteral
+flag dupconstliteral/note.go:52 dupconstliteral
+flag dupconstliteral/note.go:56 dupconstliteral
+flag dupconstliteral/note.go:58 dupconstliteral
 flag dupconstliteral/note.go:8 agentstubbody
 flag dupconstliteral/phase.go:20 agentstubbody
 flag dupconstliteral/phase.go:29 agentstubbody

@@ -79,9 +79,11 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 		narrower := checker.narrowerLiteral(node)
 		sources := typeSources(pass.TypesInfo, node, stack)
 		deciders := typeDeciders(pass.TypesInfo, node)
+		slots := slotTypes(pass.TypesInfo, node)
 
 		for _, expr := range valueOperands(node) {
-			checker.report(expr, sources[expr], deciders[expr], conversion, untypedOnly[expr] || narrower)
+			narrowerSlot := !checker.typeBuildsWith(slots[expr], expr.Pos())
+			checker.report(expr, sources[expr], deciders[expr], conversion, untypedOnly[expr] || narrower || narrowerSlot)
 		}
 
 		return true
@@ -817,6 +819,120 @@ func (dc *dupConstChecker) narrowerLiteral(node ast.Node) bool {
 	return !dc.typeBuildsWith(litType, lit.Pos())
 }
 
+// slotTypes maps each operand of node to the declared type of the slot it
+// fills inside another type: a call's parameter, a composite literal's element
+// or field, or a map index's key. An interface slot records the literal's
+// default type, so only the slot shows that another build declares it as a
+// type a typed constant does not fit.
+func slotTypes(info *types.Info, node ast.Node) map[ast.Expr]types.Type {
+	switch typed := node.(type) {
+	case *ast.CallExpr:
+		return paramSlots(info, typed)
+	case *ast.CompositeLit:
+		return elementSlots(info, typed)
+	case *ast.IndexExpr:
+		return mapKeySlot(info, typed)
+	}
+
+	return nil
+}
+
+// paramSlots maps each argument of call to its parameter's type. go/types
+// records the instantiated signature for a generic call and a call-specific
+// one for a builtin, so append's elements and delete's key come out typed.
+func paramSlots(info *types.Info, call *ast.CallExpr) map[ast.Expr]types.Type {
+	fun := info.Types[call.Fun]
+
+	signature, isSignature := underlyingOf(fun.Type).(*types.Signature)
+	if fun.IsType() || !isSignature {
+		return nil
+	}
+
+	slots := make(map[ast.Expr]types.Type, len(call.Args))
+	for index, arg := range call.Args {
+		slots[arg] = paramType(signature, index, call.Ellipsis.IsValid())
+	}
+
+	return slots
+}
+
+// elementSlots maps each element value of lit to the element or field type it
+// fills. An elided &T{} records *T, so a pointer is read through.
+func elementSlots(info *types.Info, lit *ast.CompositeLit) map[ast.Expr]types.Type {
+	litType := info.TypeOf(lit)
+	if pointer, isPointer := litType.(*types.Pointer); isPointer {
+		litType = pointer.Elem()
+	}
+
+	container := underlyingOf(litType)
+	values := elementValues(lit)
+	slots := make(map[ast.Expr]types.Type, len(values))
+
+	for index, value := range values {
+		slots[value] = elementSlot(info, container, lit.Elts[index], index)
+	}
+
+	return slots
+}
+
+// elementSlot returns the type that element elt, at position index, fills in
+// a composite literal whose underlying type is container.
+func elementSlot(info *types.Info, container types.Type, elt ast.Expr, index int) types.Type {
+	switch typed := container.(type) {
+	case *types.Slice:
+		return typed.Elem()
+	case *types.Array:
+		return typed.Elem()
+	case *types.Map:
+		return typed.Elem()
+	case *types.Struct:
+		return fieldSlot(info, typed, elt, index)
+	}
+
+	return nil
+}
+
+// fieldSlot returns the type of the struct field elt sets, by its key when
+// keyed and by its position otherwise.
+func fieldSlot(info *types.Info, fields *types.Struct, elt ast.Expr, index int) types.Type {
+	if keyValue, isKeyed := elt.(*ast.KeyValueExpr); isKeyed {
+		key, _ := keyValue.Key.(*ast.Ident)
+		field, isField := info.ObjectOf(key).(*types.Var)
+
+		if !isField {
+			return nil
+		}
+
+		return field.Type()
+	}
+
+	if index >= fields.NumFields() {
+		return nil
+	}
+
+	return fields.Field(index).Type()
+}
+
+// mapKeySlot maps the key of a map index to the map's key type.
+func mapKeySlot(info *types.Info, index *ast.IndexExpr) map[ast.Expr]types.Type {
+	mapType, isMap := underlyingOf(info.TypeOf(index.X)).(*types.Map)
+	if !isMap {
+		return nil
+	}
+
+	return map[ast.Expr]types.Type{index.Index: mapType.Key()}
+}
+
+// underlyingOf returns typ's underlying type, or nil when go/types recorded no
+// type.
+func underlyingOf(typ types.Type) types.Type {
+	if typ == nil {
+		return nil
+	}
+
+	return typ.Underlying()
+}
+
 // calleeIdent returns the identifier naming call's function, the package
 // qualifier and any type arguments stripped, and how many type arguments the
 // call gives explicitly. Those the call leaves out are the ones it infers.
@@ -871,7 +987,7 @@ func isIdentNamed(expr ast.Expr, name string) bool {
 // source is what typeSources mapped expr to, deciders is what typeDeciders
 // mapped expr to, conversion is what conversionTarget returned for the node
 // holding expr, and untypedOnly limits the match to untyped constants (see
-// inferredInterfaceArgs and duplicateOf).
+// inferredInterfaceArgs, slotTypes, and duplicateOf).
 func (dc *dupConstChecker) report(expr, source ast.Expr, deciders []ast.Expr, conversion types.Type, untypedOnly bool) {
 	lit, isLit := ast.Unparen(expr).(*ast.BasicLit)
 	if !isLit || lit.Kind != token.STRING {
