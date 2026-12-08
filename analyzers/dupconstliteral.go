@@ -59,7 +59,7 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 		(*ast.IndexExpr)(nil),
 	}
 
-	insp.Nodes(nodeFilter, func(node ast.Node, push bool) bool {
+	insp.WithStack(nodeFilter, func(node ast.Node, push bool, stack []ast.Node) bool {
 		if !push {
 			return true
 		}
@@ -77,7 +77,7 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 		conversion := conversionTarget(pass.TypesInfo, node)
 		untypedOnly := inferredInterfaceArgs(pass.TypesInfo, node)
 		narrower := checker.narrowerLiteral(node)
-		sources := typeSources(pass.TypesInfo, node)
+		sources := typeSources(pass.TypesInfo, node, stack)
 		deciders := typeDeciders(pass.TypesInfo, node)
 
 		for _, expr := range valueOperands(node) {
@@ -513,14 +513,21 @@ func valueOperands(node ast.Node) []ast.Expr {
 	return nil
 }
 
-// typeSources maps each operand of node to the expression it takes its type
-// from: an assignment's target, the other side of == or !=, a switch tag, the
-// map an index or delete uses, or the slice a non-spread append grows. A value
-// list pairs one to one unless a call or comma-ok read fills several targets.
-func typeSources(info *types.Info, node ast.Node) map[ast.Expr]ast.Expr {
+// typeSources maps each operand of node to what decides its type: an
+// assignment's target, a var spec's declared type, the result a return fills,
+// the other side of == or !=, a switch tag, the map an index or delete uses,
+// or a non-spread append's slice. Values pair one to one unless a call or
+// comma-ok read fills several.
+func typeSources(info *types.Info, node ast.Node, stack []ast.Node) map[ast.Expr]ast.Expr {
 	switch typed := node.(type) {
 	case *ast.CallExpr:
 		return collectionSources(info, typed)
+	case *ast.ValueSpec:
+		return declaredSources(typed)
+	case *ast.ReturnStmt:
+		funcType, _ := enclosingFunc(stack)
+
+		return resultSources(typed, funcType)
 	case *ast.AssignStmt:
 		targets := make(map[ast.Expr]ast.Expr, len(typed.Rhs))
 		for index, value := range typed.Rhs {
@@ -544,6 +551,59 @@ func typeSources(info *types.Info, node ast.Node) map[ast.Expr]ast.Expr {
 	return nil
 }
 
+// declaredSources maps each value of a var spec that names a type to that
+// type expression. Go gives a literal its default type when the declared type
+// is an interface, so the literal's own type can miss a declared name another
+// build defines differently.
+func declaredSources(spec *ast.ValueSpec) map[ast.Expr]ast.Expr {
+	if spec.Type == nil {
+		return nil
+	}
+
+	sources := make(map[ast.Expr]ast.Expr, len(spec.Values))
+	for _, value := range spec.Values {
+		sources[value] = spec.Type
+	}
+
+	return sources
+}
+
+// resultSources maps each result of ret to the result type it fills in
+// funcType, for the reason declaredSources maps a var spec's values. A bare
+// return or one returning a multi-value call lists fewer results than the
+// function declares, so it maps nothing.
+func resultSources(ret *ast.ReturnStmt, funcType *ast.FuncType) map[ast.Expr]ast.Expr {
+	resultTypes := flattenedResults(funcType)
+	if len(resultTypes) != len(ret.Results) {
+		return nil
+	}
+
+	sources := make(map[ast.Expr]ast.Expr, len(ret.Results))
+	for index, value := range ret.Results {
+		sources[value] = resultTypes[index]
+	}
+
+	return sources
+}
+
+// flattenedResults returns one type expression per result funcType declares,
+// so a field naming two results gives its type twice.
+func flattenedResults(funcType *ast.FuncType) []ast.Expr {
+	if funcType == nil || funcType.Results == nil {
+		return nil
+	}
+
+	var resultTypes []ast.Expr
+
+	for _, field := range funcType.Results.List {
+		for range max(len(field.Names), 1) {
+			resultTypes = append(resultTypes, field.Type)
+		}
+	}
+
+	return resultTypes
+}
+
 // collectionSources maps the key a builtin delete removes to its map, and
 // each element a non-spread append adds to its slice, since the map's key
 // type and the slice's element type decide what fits there. A spread append
@@ -564,9 +624,9 @@ func collectionSources(info *types.Info, call *ast.CallExpr) map[ast.Expr]ast.Ex
 
 // typeDeciders maps each argument of a call to the expressions whose types
 // decide its own: the callee, which sets the parameter types, and every
-// argument when it fills a type parameter the call infers or is an operand of
-// min or max, since both take one type from all of them. duplicateOf checks
-// them once a typed constant could match.
+// operand of min or max, which share one type. An argument filling a type
+// parameter the call infers adds the arguments inference reads (see
+// typeParamArgs). duplicateOf checks them once a typed constant could match.
 func typeDeciders(info *types.Info, node ast.Node) map[ast.Expr][]ast.Expr {
 	call, isCall := node.(*ast.CallExpr)
 	if !isCall {
@@ -575,19 +635,52 @@ func typeDeciders(info *types.Info, node ast.Node) map[ast.Expr][]ast.Expr {
 
 	callee := []ast.Expr{call.Fun}
 	everyOperand := append([]ast.Expr{call.Fun}, call.Args...)
+	inferenceInputs := append([]ast.Expr{call.Fun}, typeParamArgs(info, call)...)
 	jointlyTyped := info.Types[call.Fun].IsBuiltin() && (isIdentNamed(call.Fun, "min") || isIdentNamed(call.Fun, "max"))
 	inferred := inferredTypeArgs(info, call)
 	deciders := make(map[ast.Expr][]ast.Expr, len(call.Args))
 
 	for _, arg := range call.Args {
-		deciders[arg] = callee
+		_, fillsInferred := inferred[arg]
 
-		if _, fillsInferred := inferred[arg]; jointlyTyped || fillsInferred {
+		switch {
+		case jointlyTyped:
 			deciders[arg] = everyOperand
+		case fillsInferred:
+			deciders[arg] = inferenceInputs
+		default:
+			deciders[arg] = callee
 		}
 	}
 
 	return deciders
+}
+
+// typeParamArgs returns the arguments of call whose parameter type names a
+// type parameter of the callee, the only ones go/types unifies when it infers
+// type arguments. Instantiation rewrites exactly those parameter types, so
+// they are the ones whose declared and instantiated types differ.
+func typeParamArgs(info *types.Info, call *ast.CallExpr) []ast.Expr {
+	ident, _ := calleeIdent(call.Fun)
+	generic, isFunc := info.Uses[ident].(*types.Func)
+	instantiated, isInstance := info.Instances[ident].Type.(*types.Signature)
+
+	if !isFunc || !isInstance {
+		return nil
+	}
+
+	origin := generic.Origin().Signature()
+	spread := call.Ellipsis.IsValid()
+
+	var args []ast.Expr
+
+	for index, arg := range call.Args {
+		if !types.Identical(paramType(origin, index, spread), paramType(instantiated, index, spread)) {
+			args = append(args, arg)
+		}
+	}
+
+	return args
 }
 
 // caseValues returns the values every case clause of switchStmt lists.
@@ -639,7 +732,7 @@ func conversionTarget(info *types.Info, node ast.Node) types.Type {
 
 	// A type parameter reads as an interface through its constraint, yet
 	// converting to it yields the type argument, never an interface value.
-	_, toTypeParam := fun.Type.(*types.TypeParam)
+	_, toTypeParam := types.Unalias(fun.Type).(*types.TypeParam)
 	if len(call.Args) != 1 || !fun.IsType() || (types.IsInterface(fun.Type) && !toTypeParam) {
 		return nil
 	}
@@ -811,9 +904,9 @@ func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, source ast.Expr, decid
 	// initializer, such as an inferred map's, so the checks wait for one.
 	if slices.ContainsFunc(sameValue, isTypedConst) {
 		// A literal whose type another build declares differently, or takes
-		// from a target, comparison, callee, or fellow operand that reads a name
-		// another build declares, accepts a typed constant in one build and
-		// refuses it in another, while an untyped one fits both.
+		// from a target, declared type, comparison, callee, or fellow operand
+		// that reads a name another build declares, accepts a typed constant in
+		// one build and refuses it in another, while an untyped one fits both.
 		notShared := func(expr ast.Expr) bool {
 			return expr != nil && !dc.sharedWith(expr, lit.Pos())
 		}

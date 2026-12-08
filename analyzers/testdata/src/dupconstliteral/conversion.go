@@ -67,6 +67,14 @@ func readyAs[T ~string]() T {
 	return T("ready") // want `string literal "ready" duplicates constant Ready`
 }
 
+// readyAsAlias converts through a local alias of T, which is still the type
+// parameter, so alias(Ready) holds the same value as T(Ready).
+func readyAsAlias[T ~string]() T {
+	type alias = T
+
+	return alias("ready") // want `string literal "ready" duplicates constant Ready`
+}
+
 // pairTyped is a typed string, and pairUntyped an untyped one.
 const (
 	pairTyped   string = "pair-typed"
