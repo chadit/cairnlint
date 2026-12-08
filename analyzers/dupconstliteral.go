@@ -163,10 +163,11 @@ func (dc *dupConstChecker) stringConstsByValue() map[string][]*types.Const {
 }
 
 // fixed reports whether named holds one value and type in every build that
-// compiles its file. Reading runtime.GOOS, the word size, an array's length,
-// or a type another build declares breaks that, so a matching literal may
-// differ or fail to compile on another target. Results are cached because
-// constants chain, and a re-entry counts as not fixed.
+// compiles its file. A declared type or an initializer that reads
+// runtime.GOOS, the word size, an array's length, or a type another build
+// declares breaks that, so a matching literal may differ or fail to compile on
+// another target. Results are cached because constants chain, and a re-entry
+// counts as not fixed.
 func (dc *dupConstChecker) fixed(named *types.Const) bool {
 	if known, seen := dc.fixedConsts[named]; seen {
 		return known
@@ -177,7 +178,7 @@ func (dc *dupConstChecker) fixed(named *types.Const) bool {
 	dc.fixedConsts[named] = false
 
 	initializer, declared := dc.initializers[named]
-	isFixed := declared && dc.fixedExpr(initializer)
+	isFixed := declared && dc.typeBuildsWith(named.Type(), named.Pos()) && dc.fixedExpr(initializer)
 	dc.fixedConsts[named] = isFixed
 
 	return isFixed
@@ -215,10 +216,8 @@ func (dc *dupConstChecker) fixedNode(node ast.Node) bool {
 		return true
 	}
 
-	// Another build may declare the type differently, as an alias in one
-	// and a defined type in the other, which changes where the constant fits.
 	if typeName, isTypeName := dc.pass.TypesInfo.Uses[ident].(*types.TypeName); isTypeName {
-		return typeName.Pkg() != dc.pass.Pkg || dc.buildsWith(typeName.Pos(), ident.Pos())
+		return dc.typeBuildsWith(typeName.Type(), ident.Pos())
 	}
 
 	named, isConst := dc.pass.TypesInfo.Uses[ident].(*types.Const)
@@ -227,6 +226,21 @@ func (dc *dupConstChecker) fixedNode(node ast.Node) bool {
 	}
 
 	return named.Pkg() == dc.pass.Pkg && dc.buildsWith(named.Pos(), ident.Pos()) && dc.fixed(named)
+}
+
+// typeBuildsWith reports whether typ, when this package declares its name,
+// comes from a file in every build that compiles use's file. Another build may
+// declare the type differently, as an alias in one and a defined type in the
+// other, which changes what fits it.
+func (dc *dupConstChecker) typeBuildsWith(typ types.Type, use token.Pos) bool {
+	named, hasName := typ.(interface{ Obj() *types.TypeName })
+	if !hasName {
+		return true
+	}
+
+	typeName := named.Obj()
+
+	return typeName.Pkg() != dc.pass.Pkg || dc.buildsWith(typeName.Pos(), use)
 }
 
 // wordSized reports whether typ is uint or uintptr at heart. Their size
@@ -555,7 +569,8 @@ func isIdentNamed(expr ast.Expr, name string) bool {
 
 // report flags expr when it is a string literal a constant already holds.
 // conversion is what conversionTarget returned for the node holding expr, and
-// untypedOnly limits the match to untyped constants (see inferredInterfaceArgs).
+// untypedOnly limits the match to untyped constants (see inferredInterfaceArgs
+// and duplicateOf).
 func (dc *dupConstChecker) report(expr ast.Expr, conversion types.Type, untypedOnly bool) {
 	lit, isLit := ast.Unparen(expr).(*ast.BasicLit)
 	if !isLit || lit.Kind != token.STRING {
@@ -582,6 +597,11 @@ func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, conversion types.Type,
 	}
 
 	sameValue := dc.byValue[constant.StringVal(typeAndValue.Value)]
+
+	// A literal whose type another build declares differently accepts a typed
+	// constant in one build and refuses it in another, while an untyped one
+	// fits both.
+	untypedOnly = untypedOnly || !dc.typeBuildsWith(typeAndValue.Type, lit.Pos())
 	if untypedOnly {
 		sameValue = slices.DeleteFunc(slices.Clone(sameValue), func(candidate *types.Const) bool {
 			basic, isBasic := candidate.Type().(*types.Basic)
