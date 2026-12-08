@@ -234,28 +234,61 @@ func TestHook(t *testing.T) { hook.SetHook() }
 				t.Fatal(err)
 			}
 
-			overlay, err := json.Marshal(map[string]map[string]string{
-				"Replace": {filepath.Join(root, testCase.replaced): replacement},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			overlayPath := filepath.Join(t.TempDir(), "overlay.json")
-			if err := os.WriteFile(overlayPath, overlay, 0o600); err != nil {
-				t.Fatal(err)
-			}
-
-			cmd := exec.CommandContext(t.Context(), "go", "vet", "-vettool="+binaryPath, "-unreadname", "-overlay="+overlayPath, "./...")
-			cmd.Dir = root
-
-			run := runCommand(t, cmd, []string{emptyGoFlags})
+			run := vetWithOverlay(t, root, testCase.replaced, replacement)
 			if !strings.Contains(run.stderr, "constant unread is never read") || strings.Contains(run.stderr, "SetHook") ||
 				strings.Contains(run.stderr, "in a _test.go file") {
 				t.Errorf("want the unread constant reported as production code and SetHook kept, exit code %d; stderr:\n%s", run.code, run.stderr)
 			}
 		})
 	}
+}
+
+// TestUnreadNameVetOverlayExtensionlessAsm covers go vet -overlay backing a
+// .s file with a replacement that has no extension. The vet config lists it
+// under that name, so nothing shows it is assembly that reads const_stride.
+// The float ratio has no assembly symbol, so its report proves the pass ran.
+func TestUnreadNameVetOverlayExtensionlessAsm(t *testing.T) {
+	t.Parallel()
+
+	const asmFile = "stride.s"
+
+	root := writeModule(t, map[string]string{
+		fixtureFile: "package fixture\n\nconst (\n\tLimit  = 1\n\tstride = 2\n\tratio  = 0.5\n)\n",
+		asmFile:     "#include \"textflag.h\"\n",
+	})
+
+	replacement := filepath.Join(t.TempDir(), "stride")
+	if err := os.WriteFile(replacement, []byte("#define STRIDE const_stride\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	run := vetWithOverlay(t, root, asmFile, replacement)
+	if strings.Contains(run.stderr, "constant stride") || !strings.Contains(run.stderr, "constant ratio is never read") {
+		t.Errorf("want ratio reported and stride kept, exit code %d; stderr:\n%s", run.code, run.stderr)
+	}
+}
+
+// vetWithOverlay runs the binary under go vet in root, with an overlay that
+// backs root's replaced file with the replacement path.
+func vetWithOverlay(t *testing.T, root, replaced, replacement string) toolRun {
+	t.Helper()
+
+	overlay, err := json.Marshal(map[string]map[string]string{
+		"Replace": {filepath.Join(root, replaced): replacement},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	overlayPath := filepath.Join(t.TempDir(), "overlay.json")
+	if err := os.WriteFile(overlayPath, overlay, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.CommandContext(t.Context(), "go", "vet", "-vettool="+binaryPath, "-unreadname", "-overlay="+overlayPath, "./...")
+	cmd.Dir = root
+
+	return runCommand(t, cmd, []string{emptyGoFlags})
 }
 
 // wantOnlyFinding fails t unless run exited with findings and finding is its

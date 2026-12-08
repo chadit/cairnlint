@@ -192,15 +192,15 @@ func packageUses(pass *analysis.Pass) map[types.Object][]token.Pos {
 
 // asmReads reads the .s files of every build variant and the headers they
 // include. An unreadable file is an error, because skipping it would report
-// the names it reads. It reports false for an include in neither dir nor the
-// toolchain's headers, since -asmflags can add an -I directory the pass
-// never sees.
+// the names it reads. It reports false for a file of unknown kind, or for an
+// include outside dir and the toolchain's headers, which -asmflags can reach
+// through an -I the pass never sees.
 func asmReads(pass *analysis.Pass, dir string) (map[string]bool, bool, error) {
 	names := make(map[string]bool)
 	listed := slices.Concat(pass.OtherFiles, pass.IgnoredFiles)
 	pending := slices.DeleteFunc(slices.Clone(listed), func(path string) bool { return filepath.Ext(path) != ".s" })
 	seen := make(map[string]bool)
-	complete := true
+	complete := !slices.ContainsFunc(listed, unknownFileKind)
 
 	for len(pending) > 0 {
 		path := pending[len(pending)-1]
@@ -224,6 +224,20 @@ func asmReads(pass *analysis.Pass, dir string) (map[string]bool, bool, error) {
 	}
 
 	return names, complete, nil
+}
+
+// unknownFileKind reports whether vet could have listed path only as an
+// overlay replacement. The go command lists .go files and the ones go/build
+// sorts by extension, and the config names a replacement by its own path, so
+// any other name may hide a .s file.
+func unknownFileKind(path string) bool {
+	switch filepath.Ext(path) {
+	case ".go", ".c", ".cc", ".cpp", ".cxx", ".m", ".h", ".hh", ".hpp", ".hxx",
+		".f", ".F", ".for", ".f90", ".s", ".S", ".sx", ".swig", ".swigcxx", ".syso":
+		return false
+	default:
+		return true
+	}
 }
 
 // resolveAsmIncludes resolves each include the way the assembler does under
