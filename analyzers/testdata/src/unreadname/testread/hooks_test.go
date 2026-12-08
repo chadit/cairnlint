@@ -24,6 +24,10 @@ func SetTestHookAlias(hook func(string)) {
 // Quiet: alias_test.go calls it through its second import name only.
 func ResetServeHook() { testHookServe = nil }
 
+// Quiet: escape_test.go calls it through an escaped import path, which Go's
+// loader unquotes to this package's path.
+func SetEscapedHook() { testHookAlias = nil }
+
 func formatName(name string) string { // want `^func formatName in a _test\.go file is never read by the package's tests; delete it$`
 	return "name: " + name
 }

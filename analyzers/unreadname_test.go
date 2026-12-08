@@ -14,12 +14,12 @@ import (
 	"github.com/chadit/cairnlint/analyzers"
 )
 
-// TestUnreadName verifies the analyzer flags an unread unexported constant
-// whose group unused keeps alive, and an unread name in a _test.go file.
-// Reads from the external test package under any import name, a dot import,
-// a .s file, another build's file, or a sibling's initializer keep names
-// quiet, as do iota groups, go test entry points, stores in a benchmark, and
-// in the plain variant the package's tests.
+// TestUnreadName verifies unreadname flags an unread unexported constant
+// whose group unused keeps alive, and unread _test.go names. Reads from
+// external test packages by any import name, escaped path, or dot import,
+// from .s, .h, or other-build files, sibling initializers, or //go:linkname
+// keep names quiet, as do iota groups, test entry points, benchmark or
+// function literal stores, and plain-variant tests.
 func TestUnreadName(t *testing.T) {
 	t.Parallel()
 
@@ -30,8 +30,8 @@ func TestUnreadName(t *testing.T) {
 
 // TestUnreadNameNolint verifies that a //nolint:unreadname comment above a
 // const group or a function silences a spec table or the source of a
-// generated copy, and nothing outside that declaration. The binary applies the
-// same wrapper.
+// generated copy, and nothing outside that declaration, under the nolint
+// wrapper. TestUnreadNameNolintInBinary covers the binary's wiring.
 func TestUnreadNameNolint(t *testing.T) {
 	t.Parallel()
 

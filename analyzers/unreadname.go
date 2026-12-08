@@ -56,12 +56,13 @@ type declaredName struct {
 // nameReads answers whether a pass reads a package-level name. The unloaded
 // and external maps also keep possible reads in Go files outside the pass.
 type nameReads struct {
-	pass     *analysis.Pass
-	uses     map[types.Object][]token.Pos
-	asm      map[string]bool
-	unloaded map[string]bool
-	external map[string]bool
-	methods  map[string][]ast.Node
+	pass      *analysis.Pass
+	uses      map[types.Object][]token.Pos
+	asm       map[string]bool
+	unloaded  map[string]bool
+	external  map[string]bool
+	methods   map[string][]ast.Node
+	linknamed map[string]bool
 }
 
 // nameGroup holds the names one check decides together: a run of constants
@@ -82,7 +83,12 @@ func runUnreadName(pass *analysis.Pass) (any, error) {
 		return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
 	}
 
-	reads := &nameReads{pass: pass, uses: packageUses(pass), methods: methodsByReceiver(pass.Files)}
+	reads := &nameReads{
+		pass:      pass,
+		uses:      packageUses(pass),
+		methods:   methodsByReceiver(pass.Files),
+		linknamed: linknamedNames(pass.Files),
+	}
 
 	// A sibling test that does not parse fails the scan below, so a package
 	// with nothing to report skips it.
@@ -164,9 +170,15 @@ func plainAssignmentTargets(files ...*ast.File) map[*ast.Ident]bool {
 
 	for _, file := range files {
 		ast.Inspect(file, func(node ast.Node) bool {
-			// A store in a benchmark keeps the measured call alive, so it
-			// stays a read.
-			if funcDecl, isFunc := node.(*ast.FuncDecl); isFunc && hasGoTestPrefix(funcDecl.Name.Name, benchmarkPrefix) {
+			// A store in a Benchmark function or a function literal stays a
+			// read: it keeps the measured call alive, or makes a value escape
+			// for a closure handed to testing.AllocsPerRun. go test never runs
+			// a method, so a method named like a benchmark gets no such pass.
+			if _, isLit := node.(*ast.FuncLit); isLit {
+				return false
+			}
+
+			if funcDecl, isFunc := node.(*ast.FuncDecl); isFunc && funcDecl.Recv == nil && hasGoTestPrefix(funcDecl.Name.Name, benchmarkPrefix) {
 				return false
 			}
 
@@ -202,13 +214,15 @@ func plainAssignmentLHS(node ast.Node) []ast.Expr {
 }
 
 // asmConstReads takes the .s files another GOARCH assembles too, since they
-// can read a constant this build never does. A file the pass cannot read is
-// an error, because skipping it would report the constants it reads.
+// can read a constant this build never does, and the .h headers they can
+// include, since a #define there can name a const_ constant. A file the pass
+// cannot read is an error, because skipping it would report the constants it
+// reads.
 func asmConstReads(pass *analysis.Pass) (map[string]bool, error) {
 	names := make(map[string]bool)
 
 	for _, path := range slices.Concat(pass.OtherFiles, pass.IgnoredFiles) {
-		if !strings.HasSuffix(path, ".s") {
+		if ext := filepath.Ext(path); ext != ".s" && ext != ".h" {
 			continue
 		}
 
@@ -403,6 +417,30 @@ func identifierRead(ident *ast.Ident, parent ast.Node) bool {
 	}
 }
 
+// linknamedNames reads every comment group, not only a declaration's doc,
+// because a //go:linkname directive can sit anywhere in the file.
+func linknamedNames(files []*ast.File) map[string]bool {
+	names := make(map[string]bool)
+
+	for _, file := range files {
+		for _, group := range file.Comments {
+			addLinknamed(names, group)
+		}
+	}
+
+	return names
+}
+
+// addLinknamed records the local name of each directive, which the one-name
+// push form and the two-name pull form both give first.
+func addLinknamed(names map[string]bool, group *ast.CommentGroup) {
+	for _, comment := range group.List {
+		if fields := strings.Fields(comment.Text); len(fields) >= 2 && fields[0] == "//go:linkname" {
+			names[fields[1]] = true
+		}
+	}
+}
+
 func methodsByReceiver(files []*ast.File) map[string][]ast.Node {
 	methods := make(map[string][]ast.Node)
 
@@ -427,7 +465,8 @@ func addMethods(methods map[string][]ast.Node, file *ast.File) {
 }
 
 // constRuns leaves out a run with no unexported constant, since an exported
-// one is never reported.
+// one is never reported, and a run of one, which can never be reported
+// because no other member keeps it.
 func (reads *nameReads) constRuns(decl ast.Decl) []nameGroup {
 	genDecl, isGen := decl.(*ast.GenDecl)
 	if !isGen || genDecl.Tok != token.CONST || reads.repeatsValues(genDecl) {
@@ -438,7 +477,7 @@ func (reads *nameReads) constRuns(decl ast.Decl) []nameGroup {
 
 	for _, specs := range unusedConstGroups(reads.pass.Fset, genDecl.Specs) {
 		consts := reads.valueNames(specs, constKind)
-		if slices.ContainsFunc(consts, func(name declaredName) bool { return !name.ident.IsExported() }) {
+		if len(consts) > 1 && slices.ContainsFunc(consts, func(name declaredName) bool { return !name.ident.IsExported() }) {
 			groups = append(groups, nameGroup{names: consts, check: reads.checkConstRun})
 		}
 	}
@@ -661,10 +700,11 @@ func (reads *nameReads) usesIota(expr ast.Expr) bool {
 }
 
 // isRead reports whether name is referred to outside its own declaration, by
-// the pass or by a Go file it does not type-check, or, for a constant, by a
-// .s file.
+// the pass or by a Go file it does not type-check, or, for a constant, by
+// assembly or a header it includes. A name a //go:linkname directive names
+// counts as read, since another package can reach it through the linker.
 func (reads *nameReads) isRead(name declaredName) bool {
-	if reads.unloaded[name.obj.Name()] || (name.ident.IsExported() && reads.external[name.obj.Name()]) {
+	if reads.unloaded[name.obj.Name()] || reads.linknamed[name.obj.Name()] || (name.ident.IsExported() && reads.external[name.obj.Name()]) {
 		return true
 	}
 

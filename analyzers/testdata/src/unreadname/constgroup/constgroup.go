@@ -126,19 +126,23 @@ func RegionHeader() string {
 }
 
 // Quiet for shardBits and café: shard.s reads $const_shardBits and
-// $const_café through go_asm.h. Reported for shardMask: shard.s names
-// const_shardMask only in a comment.
+// $const_café through go_asm.h. Quiet for shardStride: shard.s reads it
+// through shard.h. Reported for shardMask: shard.s names const_shardMask
+// only in a comment.
 const (
-	shardBits  = 6
-	shardLimit = 64
-	shardMask  = 63 // want `^constant shardMask is never read; staticcheck's unused keeps it because another constant in its group is used, so delete it$`
-	café       = 7
+	shardBits   = 6
+	shardLimit  = 64
+	shardMask   = 63 // want `^constant shardMask is never read; staticcheck's unused keeps it because another constant in its group is used, so delete it$`
+	café        = 7
+	shardStride = 2
 )
 
-// shardShift and shardSeed are written in shard.s.
+// shardShift, shardSeed, and shardStep are written in shard.s.
 func shardShift() uint
 
 func shardSeed() uint
+
+func shardStep() uint
 
 // Shards returns the shard count, its shift, and its seed.
 func Shards() (int, uint, uint) {

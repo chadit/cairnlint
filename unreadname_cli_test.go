@@ -32,24 +32,18 @@ var _ = usedByTest
 	})
 
 	run := runTool(t, root, nil, "-unreadname", "-test=false", ".")
-	if run.code != exitFindings {
-		t.Fatalf("exit code %d, want %d with the unread constant finding; stderr:\n%s", run.code, exitFindings, run.stderr)
-	}
-
-	lines := fileLines(run.stderr)
-	if len(lines) != 1 || !strings.Contains(lines[0], "fixture.go:5:2: constant unread is never read") {
-		t.Errorf("want only the unread constant finding, got:\n%s", run.stderr)
-	}
+	wantOnlyFinding(t, run, "fixture.go:5:2: constant unread is never read")
 }
 
 // TestUnreadNameSkipsSiblingTestsWithNothingToReport covers a plain package
 // with no candidate names, whose sibling test file does not parse. Only a
-// candidate needs the sibling tests' reads.
+// candidate needs the sibling tests' reads, and a lone constant is not one,
+// because a run of one can never be reported.
 func TestUnreadNameSkipsSiblingTestsWithNothingToReport(t *testing.T) {
 	t.Parallel()
 
 	root := writeModule(t, map[string]string{
-		fixtureFile:     "package fixture\n\nfunc Run() {}\n",
+		fixtureFile:     "package fixture\n\nconst limit = 1\n\nfunc Run() {}\n",
 		fixtureTestFile: "package fixture\n\nfunc TestRun( {\n",
 	})
 
@@ -75,12 +69,48 @@ func unusedHelper() {}
 	})
 
 	run := runTool(t, root, nil, "-unreadname", ".")
+	wantOnlyFinding(t, run, "original.go:22:6: func unusedHelper in a _test.go file is never read")
+}
+
+// TestUnreadNameNolintInBinary covers the binary's nolint wiring: a
+// directive above a spec table silences that group, and an unread constant
+// in the next group is still reported.
+func TestUnreadNameNolintInBinary(t *testing.T) {
+	t.Parallel()
+
+	root := writeModule(t, map[string]string{
+		fixtureFile: `package fixture
+
+//nolint:unreadname // RFC 1035 record types.
+const (
+	typeA    = 1
+	typeAAAA = 28
+)
+
+func Lookup() int { return typeA }
+
+const (
+	Limit  = 1
+	unread = 2
+)
+`,
+	})
+
+	run := runTool(t, root, nil, "-unreadname", ".")
+	wantOnlyFinding(t, run, "fixture.go:13:2: constant unread is never read")
+}
+
+// wantOnlyFinding fails t unless run exited with findings and finding is its
+// only output line.
+func wantOnlyFinding(t *testing.T, run toolRun, finding string) {
+	t.Helper()
+
 	if run.code != exitFindings {
-		t.Fatalf("exit code %d, want %d with the unread helper finding; stderr:\n%s", run.code, exitFindings, run.stderr)
+		t.Fatalf("exit code %d, want %d; stderr:\n%s", run.code, exitFindings, run.stderr)
 	}
 
 	lines := fileLines(run.stderr)
-	if len(lines) != 1 || !strings.Contains(lines[0], "original.go:22:6: func unusedHelper in a _test.go file is never read") {
-		t.Errorf("want only the unread helper finding at its adjusted position, got:\n%s", run.stderr)
+	if len(lines) != 1 || !strings.Contains(lines[0], finding) {
+		t.Errorf("want only %q, got:\n%s", finding, run.stderr)
 	}
 }

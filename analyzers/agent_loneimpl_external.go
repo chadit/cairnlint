@@ -6,7 +6,7 @@ import (
 	"go/token"
 	"go/types"
 	"maps"
-	"strings"
+	"strconv"
 
 	"golang.org/x/tools/go/analysis"
 )
@@ -80,7 +80,9 @@ func importNames(file *ast.File, pkg *types.Package) []string {
 	var names []string
 
 	for _, spec := range file.Imports {
-		if strings.Trim(spec.Path.Value, "`\"") != pkg.Path() {
+		// A path that does not unquote cannot name pkg, and the parser has
+		// already reported it.
+		if path, err := strconv.Unquote(spec.Path.Value); err != nil || path != pkg.Path() {
 			continue
 		}
 

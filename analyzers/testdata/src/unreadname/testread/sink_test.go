@@ -24,3 +24,11 @@ func BenchmarkWorkersSub(b *testing.B) {
 		}
 	})
 }
+
+// Reported: go test never runs a method, so BenchmarkCost's store keeps
+// nothing alive, and only that method names costBench.
+var lastResult int // want `^var lastResult in a _test\.go file is never read by the package's tests$`
+
+type costBench struct{} // want `^type costBench in a _test\.go file is never read by the package's tests; delete it$`
+
+func (costBench) BenchmarkCost(*testing.B) { lastResult = 1 }
