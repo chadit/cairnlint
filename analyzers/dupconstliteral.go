@@ -38,10 +38,12 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 	}
 
 	checker := &dupConstChecker{
-		pass:        pass,
-		byValue:     stringConstsByValue(pass, insp),
-		constraints: constraintKeys(pass),
+		pass:         pass,
+		constraints:  constraintKeys(pass),
+		initializers: constInitializers(pass, insp),
+		fixedConsts:  make(map[*types.Const]bool),
 	}
+	checker.byValue = checker.stringConstsByValue()
 
 	nodeFilter := []ast.Node{
 		(*ast.File)(nil),
@@ -82,30 +84,72 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 	return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
 }
 
-// stringConstsByValue maps each string value to the constants this package's
-// non-test files declare with it, local ones included, earliest first,
-// keeping only those that literals alone set (see readsNamedConst). A
-// constant a test file declares is left out: the test build of the package
-// would otherwise let it claim a value the production code owns.
-func stringConstsByValue(pass *analysis.Pass, insp *inspector.Inspector) map[string][]*types.Const {
-	byValue := make(map[string][]*types.Const)
+// dupConstChecker holds the package's string constants for one pass.
+type dupConstChecker struct {
+	pass         *analysis.Pass
+	byValue      map[string][]*types.Const
+	constraints  map[*token.File]string
+	initializers map[*types.Const]ast.Expr
+	fixedConsts  map[*types.Const]bool
+}
 
-	insp.Preorder([]ast.Node{(*ast.ValueSpec)(nil)}, func(node ast.Node) {
-		spec, isSpec := node.(*ast.ValueSpec)
-		if !isSpec || len(spec.Values) != len(spec.Names) || isTestFile(pass, spec) {
+// constInitializers maps each constant the package declares, including local
+// ones and those in test files, to the expression that sets it. A spec
+// without values repeats the last list above it, as Go does, so an implicitly
+// repeated constant reads the same expression its predecessor does.
+func constInitializers(pass *analysis.Pass, insp *inspector.Inspector) map[*types.Const]ast.Expr {
+	initializers := make(map[*types.Const]ast.Expr)
+
+	insp.Preorder([]ast.Node{(*ast.GenDecl)(nil)}, func(node ast.Node) {
+		decl, isDecl := node.(*ast.GenDecl)
+		if !isDecl || decl.Tok != token.CONST {
 			return
 		}
 
-		for index, name := range spec.Names {
-			strConst, isConst := pass.TypesInfo.Defs[name].(*types.Const)
-			if !isConst || strConst.Val().Kind() != constant.String || readsNamedConst(pass.TypesInfo, spec.Values[index]) {
+		var values []ast.Expr
+
+		for _, spec := range decl.Specs {
+			valueSpec, isValueSpec := spec.(*ast.ValueSpec)
+			if !isValueSpec {
 				continue
 			}
 
-			text := constant.StringVal(strConst.Val())
-			byValue[text] = append(byValue[text], strConst)
+			if len(valueSpec.Values) > 0 {
+				values = valueSpec.Values
+			}
+
+			recordInitializers(pass.TypesInfo, valueSpec.Names, values, initializers)
 		}
 	})
+
+	return initializers
+}
+
+func recordInitializers(info *types.Info, names []*ast.Ident, values []ast.Expr, initializers map[*types.Const]ast.Expr) {
+	for index, name := range names {
+		if named, isConst := info.Defs[name].(*types.Const); isConst && index < len(values) {
+			initializers[named] = values[index]
+		}
+	}
+}
+
+// stringConstsByValue maps each string value to the constants this package's
+// non-test files declare with it, local ones included, earliest first,
+// keeping only those whose value no build can change (see fixed). A
+// constant a test file declares is left out: the test build of the package
+// would otherwise let it claim a value the production code owns.
+func (dc *dupConstChecker) stringConstsByValue() map[string][]*types.Const {
+	byValue := make(map[string][]*types.Const)
+
+	for ident, object := range dc.pass.TypesInfo.Defs {
+		strConst, isConst := object.(*types.Const)
+		if !isConst || strConst.Val().Kind() != constant.String || isTestFile(dc.pass, ident) || !dc.fixed(strConst) {
+			continue
+		}
+
+		text := constant.StringVal(strConst.Val())
+		byValue[text] = append(byValue[text], strConst)
+	}
 
 	for _, consts := range byValue {
 		slices.SortFunc(consts, func(left, right *types.Const) int {
@@ -116,24 +160,73 @@ func stringConstsByValue(pass *analysis.Pass, insp *inspector.Inspector) map[str
 	return byValue
 }
 
-// readsNamedConst reports whether expr reads a constant other than iota, true,
-// or false. Such a constant can take its value from the build, as
-// runtime.GOOS does, so a literal equal to it on one platform is a different
-// value on another. Proving a same-package constant fixed would mean following
-// it across files, so derived constants are dropped too.
-func readsNamedConst(info *types.Info, expr ast.Expr) bool {
-	var found bool
+// fixed reports whether named holds the same value in every build that
+// compiles its file. A constant that reads runtime.GOOS or the word size
+// does not, so a literal equal to it on one target differs on another.
+// Results are cached because constants chain through one another.
+func (dc *dupConstChecker) fixed(named *types.Const) bool {
+	if known, seen := dc.fixedConsts[named]; seen {
+		return known
+	}
+
+	initializer, declared := dc.initializers[named]
+	isFixed := declared && dc.fixedExpr(initializer)
+	dc.fixedConsts[named] = isFixed
+
+	return isFixed
+}
+
+func (dc *dupConstChecker) fixedExpr(expr ast.Expr) bool {
+	isFixed := true
 
 	ast.Inspect(expr, func(node ast.Node) bool {
-		if ident, isIdent := node.(*ast.Ident); isIdent {
-			named, isConst := info.Uses[ident].(*types.Const)
-			found = found || (isConst && named.Pkg() != nil)
-		}
+		isFixed = isFixed && dc.fixedNode(node)
 
-		return !found
+		return isFixed
 	})
 
-	return found
+	return isFixed
+}
+
+// fixedNode reports whether node, part of a constant's initializer, reads
+// nothing a build can change. iota, true, and false never vary. A constant
+// of another package can, as runtime.GOOS does. A constant of this package
+// stays fixed when its own initializer is fixed and its file is in every
+// build that compiles the reading file.
+func (dc *dupConstChecker) fixedNode(node ast.Node) bool {
+	expr, isExpr := node.(ast.Expr)
+	if !isExpr {
+		return true
+	}
+
+	if wordSized(dc.pass.TypesInfo.TypeOf(expr)) {
+		return false
+	}
+
+	ident, isIdent := expr.(*ast.Ident)
+	if !isIdent {
+		return true
+	}
+
+	named, isConst := dc.pass.TypesInfo.Uses[ident].(*types.Const)
+	if !isConst || named.Pkg() == nil {
+		return true
+	}
+
+	return named.Pkg() == dc.pass.Pkg && dc.buildsWith(named.Pos(), ident.Pos()) && dc.fixed(named)
+}
+
+// wordSized reports whether typ is uint or uintptr at heart. Their size
+// follows the target, so ^uint(0) and unsafe.Sizeof, which returns uintptr,
+// give a constant a different value on 386 than on amd64.
+func wordSized(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+
+	basic, isBasic := typ.Underlying().(*types.Basic)
+
+	return isBasic && (basic.Kind() == types.Uint || basic.Kind() == types.Uintptr)
 }
 
 // constraintKeys maps each file of the package to a key for the builds that
@@ -156,37 +249,54 @@ func constraintKey(file *ast.File, name string) string {
 		return "file:" + name
 	}
 
-	lines := buildLines(file)
-	if len(lines) == 0 {
+	expr := buildConstraint(file)
+	if expr == "" {
 		return ""
 	}
 
-	return "build:" + strings.Join(lines, "\n")
+	return "build:" + expr
 }
 
-// buildLines returns each build constraint line before the package clause,
-// the only place the go command reads one, normalized so spacing and
-// redundant parentheses do not split two files that build together.
-func buildLines(file *ast.File) []string {
-	var lines []string
+// buildConstraint returns the file's build constraint, normalized so spacing
+// and redundant parentheses do not split two files that build together. The
+// go command reads only the //go:build line when a file has one, and falls
+// back to the // +build lines otherwise.
+func buildConstraint(file *ast.File) string {
+	var (
+		goBuild   string
+		plusBuild []string
+	)
+
+	for _, comment := range headerComments(file) {
+		switch {
+		case constraint.IsGoBuild(comment.Text):
+			goBuild = normalizedBuildLine(comment.Text)
+		case constraint.IsPlusBuild(comment.Text):
+			plusBuild = append(plusBuild, normalizedBuildLine(comment.Text))
+		}
+	}
+
+	if goBuild != "" {
+		return goBuild
+	}
+
+	return strings.Join(plusBuild, "\n")
+}
+
+// headerComments returns the comments before the package clause, the only
+// place the go command reads a build constraint.
+func headerComments(file *ast.File) []*ast.Comment {
+	var comments []*ast.Comment
 
 	for _, group := range file.Comments {
 		if group.Pos() > file.Package {
 			break
 		}
 
-		for _, comment := range group.List {
-			if isBuildLine(comment) {
-				lines = append(lines, normalizedBuildLine(comment.Text))
-			}
-		}
+		comments = append(comments, group.List...)
 	}
 
-	return lines
-}
-
-func isBuildLine(comment *ast.Comment) bool {
-	return constraint.IsGoBuild(comment.Text) || constraint.IsPlusBuild(comment.Text)
+	return comments
 }
 
 func normalizedBuildLine(text string) string {
@@ -281,33 +391,37 @@ func elementValues(lit *ast.CompositeLit) []ast.Expr {
 	return values
 }
 
-// conversionTarget returns T when node is a conversion T(x) to a type that
-// is not an interface, and nil otherwise. An interface target is left out
-// because converting a typed constant there changes the dynamic type.
+// conversionTarget returns T when node converts to a non-interface type T,
+// []byte when node calls the builtin copy, and nil otherwise. A string
+// literal can only be copy's source, beside a []byte destination, and any
+// string type works there. Converting a typed constant to an interface
+// would change the dynamic type.
 func conversionTarget(info *types.Info, node ast.Node) types.Type {
 	call, isCall := node.(*ast.CallExpr)
-	if !isCall || len(call.Args) != 1 {
+	if !isCall {
 		return nil
 	}
 
 	fun := info.Types[call.Fun]
-	if !fun.IsType() || types.IsInterface(fun.Type) {
+	if fun.IsBuiltin() && isIdentNamed(call.Fun, "copy") {
+		return types.NewSlice(types.Typ[types.Byte])
+	}
+
+	if len(call.Args) != 1 || !fun.IsType() || types.IsInterface(fun.Type) {
 		return nil
 	}
 
 	return fun.Type
 }
 
-// dupConstChecker holds the package's string constants for one pass.
-type dupConstChecker struct {
-	pass        *analysis.Pass
-	byValue     map[string][]*types.Const
-	constraints map[*token.File]string
+func isIdentNamed(expr ast.Expr, name string) bool {
+	ident, isIdent := ast.Unparen(expr).(*ast.Ident)
+
+	return isIdent && ident.Name == name
 }
 
 // report flags expr when it is a string literal a constant already holds.
-// conversion is the target type when expr is the sole argument of a
-// conversion, and nil otherwise.
+// conversion is what conversionTarget returned for the node holding expr.
 func (dc *dupConstChecker) report(expr ast.Expr, conversion types.Type) {
 	lit, isLit := ast.Unparen(expr).(*ast.BasicLit)
 	if !isLit || lit.Kind != token.STRING {
@@ -322,10 +436,11 @@ func (dc *dupConstChecker) report(expr ast.Expr, conversion types.Type) {
 	dc.pass.Reportf(lit.Pos(), "string literal %s duplicates constant %s", lit.Value, match.Name())
 }
 
-// duplicateOf returns a constant that holds lit's value, can replace lit, and
-// whose name reaches it at lit, preferring the innermost scope, then the earliest
-// declaration. Requiring the name to resolve skips a shadowed constant and a
-// local one declared after lit or in a block that does not enclose it.
+// duplicateOf returns a constant that holds lit's value and can replace it.
+// A constant assignable to the literal's own type comes first. Failing that,
+// a conversion or copy takes one it converts from, which compiles to the
+// same value, so Label(Ready) stands in for Label("ready") and []byte(Ready)
+// for []byte("ready").
 func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, conversion types.Type) *types.Const {
 	typeAndValue := dc.pass.TypesInfo.Types[lit]
 	if typeAndValue.Value == nil || typeAndValue.Value.Kind() != constant.String {
@@ -333,16 +448,32 @@ func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, conversion types.Type)
 	}
 
 	sameValue := dc.byValue[constant.StringVal(typeAndValue.Value)]
+
+	match := dc.innermostFit(lit, sameValue, func(candidate types.Type) bool {
+		return types.AssignableTo(candidate, typeAndValue.Type)
+	})
+	if match != nil || conversion == nil {
+		return match
+	}
+
+	return dc.innermostFit(lit, sameValue, func(candidate types.Type) bool {
+		return types.ConvertibleTo(candidate, conversion)
+	})
+}
+
+// innermostFit returns the candidate whose type fits, whose file builds with
+// lit's, and whose name reaches it at lit, preferring the innermost scope,
+// then the earliest declaration. Requiring the name to resolve skips a
+// shadowed constant and a local one declared after lit or in a block that
+// does not enclose it.
+func (dc *dupConstChecker) innermostFit(lit *ast.BasicLit, candidates []*types.Const, fits func(types.Type) bool) *types.Const {
 	innermost := dc.pass.Pkg.Scope().Innermost(lit.Pos())
 
-	visible := slices.DeleteFunc(slices.Clone(sameValue), func(candidate *types.Const) bool {
+	visible := slices.DeleteFunc(slices.Clone(candidates), func(candidate *types.Const) bool {
 		_, found := innermost.LookupParent(candidate.Name(), lit.Pos())
 
-		return found != candidate || !dc.replaces(candidate, lit, conversion)
+		return found != candidate || !fits(candidate.Type()) || !dc.buildsWith(candidate.Pos(), lit.Pos())
 	})
-	if len(visible) == 0 {
-		return nil
-	}
 
 	for scope := innermost; scope != nil; scope = scope.Parent() {
 		if match := resolvedIn(scope, visible); match != nil {
@@ -353,30 +484,13 @@ func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, conversion types.Type)
 	return nil
 }
 
-// replaces reports whether candidate can stand in for lit in every build
-// that compiles lit. A constant from a file under other constraints than
-// lit's is missing from some of those builds.
-func (dc *dupConstChecker) replaces(candidate *types.Const, lit *ast.BasicLit, conversion types.Type) bool {
-	if !typeFits(candidate.Type(), dc.pass.TypesInfo.Types[lit].Type, conversion) {
-		return false
-	}
+// buildsWith reports whether the file holding decl is in every build that
+// compiles the file holding use. A file under other constraints than use's
+// is missing from some of those builds.
+func (dc *dupConstChecker) buildsWith(decl, use token.Pos) bool {
+	declKey := dc.constraints[dc.pass.Fset.File(decl)]
 
-	declKey := dc.constraints[dc.pass.Fset.File(candidate.Pos())]
-
-	return declKey == "" || declKey == dc.constraints[dc.pass.Fset.File(lit.Pos())]
-}
-
-// typeFits reports whether a constant of type candidate compiles in place of
-// a literal the checker recorded as litType without changing its meaning. A
-// constant of another named type would not compile there or would change an
-// inferred type. A conversion to a non-constant type such as []byte records
-// plain string, so there the conversion itself decides.
-func typeFits(candidate, litType, conversion types.Type) bool {
-	if conversion != nil && types.Identical(litType, types.Typ[types.String]) {
-		return types.ConvertibleTo(candidate, conversion)
-	}
-
-	return types.AssignableTo(candidate, litType)
+	return declKey == "" || declKey == dc.constraints[dc.pass.Fset.File(use)]
 }
 
 // resolvedIn returns the first of candidates declared in scope. Each one

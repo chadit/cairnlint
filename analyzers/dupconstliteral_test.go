@@ -10,10 +10,10 @@ import (
 )
 
 // TestDupConstLiteral pins, through the fixture's want comments, each value
-// position read, the constant named when several share a value, the
-// same-build-line pair, the []byte conversion, and near misses: wrong-typed,
-// out-of-scope, test-file, other-package, build-constrained and cgo-only
-// constants, constants set from another constant, and an any() conversion.
+// position read, the constant named when several share a value, same-build
+// pairs, derived and implicitly repeated constants, conversions and copy, and
+// near misses: wrong-typed, out-of-scope, test-file, build-constrained, and
+// cgo-only constants, ones reading runtime.GOOS or the word size, and any().
 // Wrapping the analyzer as main.go does keeps the generated fixture silent.
 func TestDupConstLiteral(t *testing.T) {
 	t.Parallel()
