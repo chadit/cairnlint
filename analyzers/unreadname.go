@@ -699,9 +699,10 @@ func (reads *nameReads) testFileNames(decl ast.Decl) []declaredName {
 }
 
 // Methods are left out, since a method can satisfy an interface without
-// being called by name, and so are the functions go runs by name.
+// being called by name, and so are the functions go runs by name and the
+// //go:wasmexport functions the wasm host calls.
 func (reads *nameReads) funcName(funcDecl *ast.FuncDecl) []declaredName {
-	if funcDecl.Recv != nil || calledByGo(funcDecl.Name.Name) {
+	if funcDecl.Recv != nil || calledByGo(funcDecl.Name.Name) || wasmExported(funcDecl) {
 		return nil
 	}
 
@@ -834,10 +835,10 @@ func (reads *nameReads) usesIota(valueSpec *ast.ValueSpec) bool {
 	return false
 }
 
-// isRead reports whether name is referred to outside its own declaration, by
-// the pass or by a Go file it does not type-check, or, for a constant other
-// than a float or complex one, by assembly or a header it includes. A header
-// the analyzer cannot find makes every such constant read. A //go:linkname
+// isRead reports whether anything outside name's own declaration refers to
+// it: the pass, a Go file it does not type-check, or, for a constant
+// asmReadable accepts, assembly or a header it includes. A header the
+// analyzer cannot find makes every such constant read. A //go:linkname
 // target counts as read, since another package can reach it through the
 // linker.
 func (reads *nameReads) isRead(name declaredName) bool {
@@ -927,4 +928,12 @@ func importedRead(selector *ast.SelectorExpr, names []string, uses map[*ast.Iden
 // Testfoo.
 func calledByGo(name string) bool {
 	return name == "init" || hasGoTestPrefix(name, testPrefix, benchmarkPrefix, fuzzPrefix, examplePrefix)
+}
+
+// wasmExported matches by prefix, as cmd/compile's noder does, because the
+// directive carries the export name, which need not match the Go name.
+func wasmExported(funcDecl *ast.FuncDecl) bool {
+	return funcDecl.Doc != nil && slices.ContainsFunc(funcDecl.Doc.List, func(comment *ast.Comment) bool {
+		return strings.HasPrefix(comment.Text, "//go:wasmexport ")
+	})
 }

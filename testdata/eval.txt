@@ -674,6 +674,7 @@ flag unreadname/testread/sink_test.go:23 benchreportallocs
 flag unreadname/testread/sink_test.go:25 preferbloop
 flag unreadname/testread/sink_test.go:49 unreadname
 flag unreadname/testread/testread.go:11 unreadname
+flag unreadname/testread/wasmexport_test.go:1 externaltestpkg
 flag unreadname/testread/writes_test.go:1 externaltestpkg
 flag unreadname/testread/writes_test.go:21 unreadname
 flag unreadname/testread/writes_test.go:23 unreadname
