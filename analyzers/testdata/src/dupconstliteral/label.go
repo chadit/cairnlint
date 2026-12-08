@@ -164,3 +164,20 @@ func sendLiteralReady() {
 
 	send("label-ready") // want `string literal "label-ready" duplicates constant labelReady`
 }
+
+// record is labelRec under another name, so its Name is a Phase outside linux
+// as well. readyRecord and readyRecordAt keep their literals for the reason
+// readyRec does, keyed or by position.
+type record labelRec
+
+func readyRecord() record {
+	return record{Name: "label-ready"}
+}
+
+func readyRecordAt() record {
+	return record{"label-ready"}
+}
+
+func pendingRecord() record {
+	return record{Name: "label-pending"} // want `string literal "label-pending" duplicates constant labelPending`
+}

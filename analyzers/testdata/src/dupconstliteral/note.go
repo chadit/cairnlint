@@ -57,3 +57,14 @@ func keepReady(counts map[Note]int, notes []Note) ([]Note, map[string]Note, note
 
 	return []Note{"note-ready"}, map[string]Note{"ready": "note-ready"}, noteHolder{note: "note-ready", name: "note-ready"} // want `string literal "note-ready" duplicates constant noteReady`
 }
+
+// noteBatch keeps its literal: T's elements are Notes, which noteReady does
+// not fit outside linux. nameBatch reports, since its elements are strings in
+// every build.
+func noteBatch[T ~[]Note]() T {
+	return T{"note-ready"}
+}
+
+func nameBatch[T ~[]string]() T {
+	return T{"note-ready"} // want `string literal "note-ready" duplicates constant noteReady`
+}
