@@ -99,10 +99,11 @@ func runUnreadName(pass *analysis.Pass) (any, error) {
 		pass:      pass,
 		uses:      packageUses(pass),
 		methods:   methodsByReceiver(pass.Files),
-		linknamed: linknamedNames(pass.Files),
+		linknamed: make(map[string]bool),
 	}
 
 	for _, file := range pass.Files {
+		reads.addLinknameLocals(file)
 		reads.addLinknameTargets(file)
 	}
 
@@ -188,9 +189,8 @@ func packageUses(pass *analysis.Pass) map[types.Object][]token.Pos {
 	return uses
 }
 
-// asmReads takes the .s files of every build variant, and headers they
-// include, which can name a constant, a struct layout macro, or a package
-// symbol. An unreadable file is an error, because skipping it would report
+// asmReads reads the .s files of every build variant and the headers they
+// include. An unreadable file is an error, because skipping it would report
 // the names it reads. It reports false for an include in neither dir nor the
 // toolchain's headers, since -asmflags can add an -I directory the pass
 // never sees.
@@ -327,7 +327,7 @@ func addAsmIdents(names map[string]bool, content []byte) []string {
 	for tok := scan.Scan(); tok != scanner.EOF; tok = scan.Scan() {
 		text := scan.TokenText()
 		if tok == scanner.Ident {
-			addAsmIdent(names, text)
+			names[text] = true
 		}
 
 		if include, err := strconv.Unquote(text); err == nil && tok == scanner.String && twoBefore == "#" && oneBefore == "include" {
@@ -338,17 +338,6 @@ func addAsmIdents(names map[string]bool, content []byte) []string {
 	}
 
 	return includes
-}
-
-// addAsmIdent also records a package-qualified symbol such as
-// pkg∕path·limit from its last middle dot, so it matches ·limit, the form a
-// package's own name takes.
-func addAsmIdent(names map[string]bool, ident string) {
-	names[ident] = true
-
-	if index := strings.LastIndex(ident, "·"); index > 0 {
-		names[ident[index:]] = true
-	}
 }
 
 // isAsmIdentRune follows cmd/asm, where a middle dot and a division slash
@@ -487,6 +476,7 @@ func (reads *nameReads) parseGoReads(path string, src any) error {
 
 	if file.Name.Name == pkg.Name() {
 		addIdents(reads.unloaded, file, nil)
+		reads.addLinknameLocals(file)
 
 		return nil
 	}
@@ -533,18 +523,14 @@ func identifierRead(ident *ast.Ident, parent ast.Node) bool {
 	}
 }
 
-// linknamedNames reads every comment group, not only a declaration's doc,
-// because a //go:linkname directive can sit anywhere in the file.
-func linknamedNames(files []*ast.File) map[string]bool {
-	names := make(map[string]bool)
-
-	for _, file := range files {
-		for _, group := range file.Comments {
-			addLinknamed(names, group)
-		}
+// addLinknameLocals reads every comment group, not only a declaration's doc,
+// because a //go:linkname directive can sit anywhere in the file. The
+// compiler looks its local name up in the package scope, so a directive in
+// another build variant's file keeps a name a shared file declares.
+func (reads *nameReads) addLinknameLocals(file *ast.File) {
+	for _, group := range file.Comments {
+		addLinknamed(reads.linknamed, group)
 	}
-
-	return names
 }
 
 // addLinknamed records the local name of each directive, which the one-name
@@ -861,9 +847,9 @@ func (reads *nameReads) usesIota(valueSpec *ast.ValueSpec) bool {
 
 // isRead reports whether anything outside name's own declaration refers to
 // it: the pass, a Go file it does not type-check, or assembly or a header it
-// includes, by any symbol asmSymbols gives. A header the analyzer cannot find
-// makes every name with such a symbol read. A //go:linkname target counts as
-// read, since another package can reach it through the linker.
+// includes, by any symbol asmSymbols gives. A missing header makes every name
+// with such a symbol read. A //go:linkname local name or target counts as
+// read, since the linker can reach it.
 func (reads *nameReads) isRead(name declaredName) bool {
 	if reads.unloaded[name.obj.Name()] || reads.linknamed[name.obj.Name()] || (name.ident.IsExported() && reads.external[name.obj.Name()]) {
 		return true
@@ -881,7 +867,8 @@ func (reads *nameReads) isRead(name declaredName) bool {
 // asmSymbols mirrors cmd/compile's go_asm.h output: a const_ macro for a
 // constant that is not a float or complex, and a size macro plus one offset
 // macro per non-blank field for a struct type. A var or func is reached by
-// its ·name symbol. Other names have no form assembly can read.
+// ·name or by its package-qualified symbol. Other names have no form assembly
+// can read.
 func asmSymbols(obj types.Object) []string {
 	switch obj := obj.(type) {
 	case *types.Const:
@@ -893,7 +880,12 @@ func asmSymbols(obj types.Object) []string {
 	case *types.TypeName:
 		return structLayoutMacros(obj)
 	case *types.Var, *types.Func:
-		return []string{"·" + obj.Name()}
+		// go test builds the _test.go files that declare every var and func
+		// this pass checks, and it hands the assembler the import path as the
+		// package prefix, even for a main package.
+		path := strings.NewReplacer("/", "∕", ".", "·").Replace(obj.Pkg().Path())
+
+		return []string{"·" + obj.Name(), path + "·" + obj.Name()}
 	default:
 		return nil
 	}

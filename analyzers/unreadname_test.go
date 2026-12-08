@@ -21,10 +21,8 @@ import (
 // TestUnreadName runs unreadname over fixtures whose Quiet and want comments
 // mark each case: an unread constant in a group unused keeps, unread _test.go
 // names, and the reads that keep a name quiet, from external tests, assembly
-// through constants, struct layout macros, and package symbols, a header
-// assembly includes that the analyzer cannot find, other build variants,
-// alias receivers, and //go:linkname directives, dotted import paths
-// included.
+// symbols, a missing assembly header, other build variants, alias receivers,
+// and //go:linkname directives, dotted import paths included.
 func TestUnreadName(t *testing.T) {
 	t.Parallel()
 

@@ -10,6 +10,7 @@ TEXT ·frameBytes(SB), NOSPLIT, $0-8
 	ADDQ	$regs_sp, AX
 	ADDQ	·sample(SB), AX
 	ADDQ	unreadname∕asmread·limit(SB), AX
+	MOVQ	os·Args(SB), BX
 	MOVQ	AX, ret+0(FP)
 #endif
 	RET

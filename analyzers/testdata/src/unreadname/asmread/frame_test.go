@@ -20,6 +20,10 @@ var sample uint64 = 8
 // Quiet for limit: frame_amd64.s reads it by its package-qualified symbol.
 var limit uint64 = 100
 
+// Reported for Args, because frame_amd64.s reads only os·Args, which the
+// assembler resolves in package os instead of this one.
+var Args []string // want `^var Args in a _test.go file is never read by the package's tests$`
+
 // Reported for unusedFrame, because no Go file or assembly reads it or its
 // layout macros.
 type unusedFrame struct{ pc uintptr } // want `^type unusedFrame in a _test.go file is never read by the package's tests; delete it$`
