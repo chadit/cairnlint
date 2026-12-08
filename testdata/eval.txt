@@ -204,6 +204,7 @@ flag dupconstliteral/derived.go:20 dupconstliteral
 flag dupconstliteral/derived.go:24 dupconstliteral
 flag dupconstliteral/derived.go:28 dupconstliteral
 flag dupconstliteral/emit.go:16 dupconstliteral
+flag dupconstliteral/emit.go:30 dupconstliteral
 flag dupconstliteral/example.go:113 dupconstliteral
 flag dupconstliteral/example.go:184 dupconstliteral
 flag dupconstliteral/example.go:203 dupconstliteral
@@ -227,6 +228,8 @@ flag dupconstliteral/featureblock.go:9 agentstubbody
 flag dupconstliteral/featuredoc.go:10 agentstubbody
 flag dupconstliteral/featuretag.go:11 agentstubbody
 flag dupconstliteral/featuretag.go:12 dupconstliteral
+flag dupconstliteral/label.go:113 dupconstliteral
+flag dupconstliteral/label.go:117 dupconstliteral
 flag dupconstliteral/label.go:21 dupconstliteral
 flag dupconstliteral/label.go:37 dupconstliteral
 flag dupconstliteral/label.go:50 dupconstliteral
@@ -726,6 +729,7 @@ quiet dupconstliteral/phase.go:21 dupconstliteral
 quiet dupconstliteral/phase.go:30 dupconstliteral
 quiet dupconstliteral/status.go:12 dupconstliteral
 quiet dupconstliteral/emit.go:9 dupconstliteral
+quiet dupconstliteral/emit.go:24 dupconstliteral
 quiet dupconstliteral/lineuse.go:6 dupconstliteral
 quiet dupconstliteral/label.go:9 dupconstliteral
 quiet dupconstliteral/label.go:14 dupconstliteral
@@ -738,6 +742,8 @@ quiet dupconstliteral/label.go:64 dupconstliteral
 quiet dupconstliteral/label.go:77 dupconstliteral
 quiet dupconstliteral/label.go:83 dupconstliteral
 quiet dupconstliteral/label.go:88 dupconstliteral
+quiet dupconstliteral/label.go:105 dupconstliteral
+quiet dupconstliteral/label.go:109 dupconstliteral
 quiet dupconstliteral/featuredoc.go:11 dupconstliteral
 quiet dupconstliteral/featureblock.go:10 dupconstliteral
 quiet nodefaulthttpclient/example.go:28 nodefaulthttpclient

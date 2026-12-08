@@ -77,7 +77,7 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 		conversion := conversionTarget(pass.TypesInfo, node)
 		untypedOnly := inferredInterfaceArgs(pass.TypesInfo, node)
 		narrower := checker.narrowerCallee(node) || checker.narrowerLiteral(node)
-		sources := typeSources(node)
+		sources := typeSources(pass.TypesInfo, node)
 
 		for _, expr := range valueOperands(node) {
 			checker.report(expr, sources[expr], conversion, untypedOnly[expr] || narrower)
@@ -512,13 +512,14 @@ func valueOperands(node ast.Node) []ast.Expr {
 	return nil
 }
 
-// typeSources maps each operand of node that takes its type from another
-// expression to that expression: the target an assignment stores it into, the
-// other side of == or !=, a switch tag, or the map an index reads. Only a
-// single call or comma-ok read fills several targets, so a value list
-// otherwise pairs one to one.
-func typeSources(node ast.Node) map[ast.Expr]ast.Expr {
+// typeSources maps each operand of node to the expression it takes its type
+// from: an assignment's target, the other side of == or !=, a switch tag, the
+// map an index or delete uses, or the slice a non-spread append grows. A value
+// list pairs one to one unless a call or comma-ok read fills several targets.
+func typeSources(info *types.Info, node ast.Node) map[ast.Expr]ast.Expr {
 	switch typed := node.(type) {
+	case *ast.CallExpr:
+		return collectionSources(info, typed)
 	case *ast.AssignStmt:
 		targets := make(map[ast.Expr]ast.Expr, len(typed.Rhs))
 		for index, value := range typed.Rhs {
@@ -540,6 +541,24 @@ func typeSources(node ast.Node) map[ast.Expr]ast.Expr {
 	}
 
 	return nil
+}
+
+// collectionSources maps the key a builtin delete removes to its map, and
+// each element a non-spread append adds to its slice, since the map's key
+// type and the slice's element type decide what fits there. A spread append
+// is left to conversionTarget.
+func collectionSources(info *types.Info, call *ast.CallExpr) map[ast.Expr]ast.Expr {
+	elementwise := isIdentNamed(call.Fun, "delete") || (isIdentNamed(call.Fun, "append") && !call.Ellipsis.IsValid())
+	if !elementwise || len(call.Args) < 2 || !info.Types[call.Fun].IsBuiltin() {
+		return nil
+	}
+
+	sources := make(map[ast.Expr]ast.Expr, len(call.Args)-1)
+	for _, arg := range call.Args[1:] {
+		sources[arg] = call.Args[0]
+	}
+
+	return sources
 }
 
 // caseValues returns the values every case clause of switchStmt lists.
@@ -647,8 +666,9 @@ func inferredInterfaceArgs(info *types.Info, node ast.Node) map[ast.Expr]bool {
 
 // narrowerCallee reports whether node calls a function, method, or func value
 // this package declares in a file some build of the call leaves out. That
-// build declares the callee again, maybe with other parameter types, so only
-// an untyped constant is sure to fit its arguments in both.
+// build can declare the callee with other parameter types, so only an untyped
+// constant is sure to fit both. A func variable declared without a type is
+// read through its initializer.
 func (dc *dupConstChecker) narrowerCallee(node ast.Node) bool {
 	call, isCall := node.(*ast.CallExpr)
 	if !isCall {
@@ -656,9 +676,8 @@ func (dc *dupConstChecker) narrowerCallee(node ast.Node) bool {
 	}
 
 	ident, _ := calleeIdent(call.Fun)
-	callee := dc.pass.TypesInfo.Uses[ident]
 
-	return callee != nil && callee.Pkg() == dc.pass.Pkg && !dc.buildsWith(callee.Pos(), call.Pos())
+	return !dc.nameSharedWith(ident, call.Pos(), make(map[*types.Var]bool))
 }
 
 // narrowerLiteral reports whether node is a composite literal whose type this
@@ -762,16 +781,18 @@ func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, source ast.Expr, conve
 
 	sameValue := dc.byValue[constant.StringVal(typeAndValue.Value)]
 
-	// A literal whose type another build declares differently, or takes from
-	// a target or comparison that reads a name another build declares, accepts
-	// a typed constant in one build and refuses it in another, while an untyped
-	// one fits both.
-	untypedOnly = untypedOnly || !dc.typeBuildsWith(typeAndValue.Type, lit.Pos()) ||
-		(source != nil && !dc.sharedWith(source, lit.Pos()))
-	if untypedOnly {
-		sameValue = slices.DeleteFunc(slices.Clone(sameValue), func(candidate *types.Const) bool {
-			return !isUntyped(candidate.Type())
-		})
+	// Only a typed candidate can be dropped, and sharedWith can walk a long
+	// initializer, such as an inferred map's, so the checks wait for one.
+	if slices.ContainsFunc(sameValue, isTypedConst) {
+		// A literal whose type another build declares differently, or takes
+		// from a target or comparison that reads a name another build declares,
+		// accepts a typed constant in one build and refuses it in another, while
+		// an untyped one fits both.
+		untypedOnly = untypedOnly || !dc.typeBuildsWith(typeAndValue.Type, lit.Pos()) ||
+			(source != nil && !dc.sharedWith(source, lit.Pos()))
+		if untypedOnly {
+			sameValue = slices.DeleteFunc(slices.Clone(sameValue), isTypedConst)
+		}
 	}
 
 	// Innermost scans the package's file scopes from the start, so a literal no
@@ -801,6 +822,10 @@ func isUntyped(typ types.Type) bool {
 	basic, isBasic := typ.(*types.Basic)
 
 	return isBasic && basic.Info()&types.IsUntyped != 0
+}
+
+func isTypedConst(named *types.Const) bool {
+	return !isUntyped(named.Type())
 }
 
 // sharedWith reports whether every name expr reads that this package declares

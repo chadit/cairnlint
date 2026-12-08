@@ -15,3 +15,17 @@ const emitPending = "emit-pending"
 func emitWaiting() {
 	emitLabel("emit-pending") // want `string literal "emit-pending" duplicates constant emitPending`
 }
+
+// sendDone keeps its literal for the reason emitDone does: send takes its
+// type from emitLabel.
+func sendDone() {
+	send := emitLabel
+
+	send("emitted")
+}
+
+func sendWaiting() {
+	send := emitLabel
+
+	send("emit-pending") // want `string literal "emit-pending" duplicates constant emitPending`
+}

@@ -98,3 +98,21 @@ func pickedPending() bool {
 
 	return picked == "label-pending" // want `string literal "label-pending" duplicates constant labelPending`
 }
+
+// dropReady and addReady keep their literals: outside linux, labelCounts
+// takes Phase keys and labelList holds Phases.
+func dropReady() {
+	delete(labelCounts, "label-ready")
+}
+
+func addReady() {
+	labelList = append(labelList, "label-ready")
+}
+
+func dropPending() {
+	delete(labelCounts, "label-pending") // want `string literal "label-pending" duplicates constant labelPending`
+}
+
+func addPending() {
+	labelList = append(labelList, "label-pending") // want `string literal "label-pending" duplicates constant labelPending`
+}
