@@ -1,12 +1,15 @@
 package analyzers_test
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"golang.org/x/tools/go/analysis"
@@ -17,17 +20,19 @@ import (
 
 // TestUnreadName runs unreadname over fixtures whose Quiet and want comments
 // mark each case: an unread constant in a group unused keeps, unread _test.go
-// names, and the reads that keep a name quiet, from external tests, assembly,
-// a header assembly includes that the analyzer cannot find, other build
-// variants, alias receivers, and //go:linkname directives, dotted import
-// paths included.
+// names, and the reads that keep a name quiet, from external tests, assembly
+// through constants, struct layout macros, and package symbols, a header
+// assembly includes that the analyzer cannot find, other build variants,
+// alias receivers, and //go:linkname directives, dotted import paths
+// included.
 func TestUnreadName(t *testing.T) {
 	t.Parallel()
 
 	testdata := analysistest.TestData()
 	analysistest.Run(t, testdata, findAnalyzer("unreadname"),
 		"unreadname/constgroup", "unreadname/testread", "unreadname/dotimport",
-		"unreadname/linkdot.v2", "unreadname/vendorhost/vendor/vendored", "unreadname/asmhidden")
+		"unreadname/linkdot.v2", "unreadname/vendorhost/vendor/vendored", "unreadname/asmhidden",
+		"unreadname/asmread")
 }
 
 // TestUnreadNameNolint verifies that a //nolint:unreadname comment above a
@@ -138,7 +143,8 @@ func TestUnreadNameUnparsableExternalTest(t *testing.T) {
 
 // TestUnreadNameSymlinkedSiblingTests verifies that the sibling test scan
 // follows a _test.go symlink to a file, as go build does, and skips one to a
-// directory instead of failing the pass on it.
+// directory instead of failing the pass on it. It skips on a system that
+// cannot create symlinks.
 func TestUnreadNameSymlinkedSiblingTests(t *testing.T) {
 	t.Parallel()
 
@@ -162,12 +168,28 @@ func TestUnreadNameSymlinkedSiblingTests(t *testing.T) {
 	}
 
 	for name, target := range links {
-		if err := os.Symlink(target, filepath.Join(pkgDir, name)); err != nil {
+		switch err := os.Symlink(target, filepath.Join(pkgDir, name)); {
+		case err == nil:
+		case symlinkUnsupported(err):
+			t.Skipf("cannot create symlinks: %v", err)
+		default:
 			t.Fatal(err)
 		}
 	}
 
 	analysistest.Run(t, gopath, findAnalyzer("unreadname"), "linked")
+}
+
+// errPrivilegeNotHeld is Windows' ERROR_PRIVILEGE_NOT_HELD, which the
+// syscall package names only in its Windows build.
+const errPrivilegeNotHeld = syscall.Errno(1314)
+
+// symlinkUnsupported matches the cases Go's internal/testenv skips on. Plan
+// 9's os.Symlink fails with syscall.EPLAN9, which matches
+// errors.ErrUnsupported, as does Windows' EWINDOWS. A Windows account without
+// the symlink privilege gets ERROR_PRIVILEGE_NOT_HELD.
+func symlinkUnsupported(err error) bool {
+	return errors.Is(err, errors.ErrUnsupported) || (runtime.GOOS == "windows" && errors.Is(err, errPrivilegeNotHeld))
 }
 
 // writeFiles writes each file at its full path, making any parent directory

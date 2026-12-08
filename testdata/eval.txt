@@ -619,6 +619,10 @@ flag unattributedtodo/example.go:27 agentstubbody
 flag unattributedtodo/example.go:4 unattributedtodo
 flag unattributedtodo/example.go:6 unattributedtodo
 flag unreadname/asmhidden/asmhidden.go:13 unreadname
+flag unreadname/asmhidden/hidden_test.go:1 externaltestpkg
+flag unreadname/asmhidden/hidden_test.go:12 unreadname
+flag unreadname/asmread/frame_test.go:1 externaltestpkg
+flag unreadname/asmread/frame_test.go:25 unreadname
 flag unreadname/constgroup/constgroup.go:135 unreadname
 flag unreadname/constgroup/constgroup.go:175 unreadname
 flag unreadname/constgroup/constgroup.go:21 unreadname

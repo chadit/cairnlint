@@ -145,7 +145,7 @@ func (reads *nameReads) candidates(dir string) []nameGroup {
 // readOtherFiles collects the reads in files the pass does not type-check:
 // assembly, other build variants, and sibling tests.
 func (reads *nameReads) readOtherFiles(dir string) error {
-	asm, complete, err := asmConstReads(reads.pass, dir)
+	asm, complete, err := asmReads(reads.pass, dir)
 	if err != nil {
 		return err
 	}
@@ -188,12 +188,13 @@ func packageUses(pass *analysis.Pass) map[types.Object][]token.Pos {
 	return uses
 }
 
-// asmConstReads takes the .s files of every build variant, and headers they
-// include, whose #defines can name a constant. An unreadable file is an
-// error, because skipping it would report the constants it reads. It reports
-// false for an include in neither dir nor the toolchain's headers, since
-// -asmflags can add an -I directory the pass never sees.
-func asmConstReads(pass *analysis.Pass, dir string) (map[string]bool, bool, error) {
+// asmReads takes the .s files of every build variant, and headers they
+// include, which can name a constant, a struct layout macro, or a package
+// symbol. An unreadable file is an error, because skipping it would report
+// the names it reads. It reports false for an include in neither dir nor the
+// toolchain's headers, since -asmflags can add an -I directory the pass
+// never sees.
+func asmReads(pass *analysis.Pass, dir string) (map[string]bool, bool, error) {
 	names := make(map[string]bool)
 	listed := slices.Concat(pass.OtherFiles, pass.IgnoredFiles)
 	pending := slices.DeleteFunc(slices.Clone(listed), func(path string) bool { return filepath.Ext(path) != ".s" })
@@ -216,7 +217,7 @@ func asmConstReads(pass *analysis.Pass, dir string) (map[string]bool, bool, erro
 			return nil, false, err
 		}
 
-		found, hidden := resolveAsmIncludes(dir, listed, addAsmConstReads(names, content))
+		found, hidden := resolveAsmIncludes(dir, listed, addAsmIdents(names, content))
 		pending = append(pending, found...)
 		complete = complete && !hidden
 	}
@@ -305,10 +306,12 @@ func passReadFile(pass *analysis.Pass) func(string) ([]byte, error) {
 	return os.ReadFile
 }
 
-// addAsmConstReads scans identifier tokens the way the assembler does, so a
-// const_ name in a comment reads nothing and a non-ASCII name stays whole. It
-// returns the names the file's #include lines give.
-func addAsmConstReads(names map[string]bool, content []byte) []string {
+// addAsmIdents scans identifier tokens the way the assembler does, so a name
+// in a comment reads nothing and a non-ASCII name stays whole. It records
+// every identifier, because a const_ macro, a struct layout macro, and a
+// package symbol all reach assembly as one. It returns the names the file's
+// #include lines give.
+func addAsmIdents(names map[string]bool, content []byte) []string {
 	var (
 		scan                 scanner.Scanner
 		includes             []string
@@ -323,8 +326,8 @@ func addAsmConstReads(names map[string]bool, content []byte) []string {
 
 	for tok := scan.Scan(); tok != scanner.EOF; tok = scan.Scan() {
 		text := scan.TokenText()
-		if name, found := strings.CutPrefix(text, asmConstPrefix); found && tok == scanner.Ident {
-			names[name] = true
+		if tok == scanner.Ident {
+			addAsmIdent(names, text)
 		}
 
 		if include, err := strconv.Unquote(text); err == nil && tok == scanner.String && twoBefore == "#" && oneBefore == "include" {
@@ -335,6 +338,17 @@ func addAsmConstReads(names map[string]bool, content []byte) []string {
 	}
 
 	return includes
+}
+
+// addAsmIdent also records a package-qualified symbol such as
+// pkg∕path·limit from its last middle dot, so it matches ·limit, the form a
+// package's own name takes.
+func addAsmIdent(names map[string]bool, ident string) {
+	names[ident] = true
+
+	if index := strings.LastIndex(ident, "·"); index > 0 {
+		names[ident[index:]] = true
+	}
 }
 
 // isAsmIdentRune follows cmd/asm, where a middle dot and a division slash
@@ -846,17 +860,16 @@ func (reads *nameReads) usesIota(valueSpec *ast.ValueSpec) bool {
 }
 
 // isRead reports whether anything outside name's own declaration refers to
-// it: the pass, a Go file it does not type-check, or, for a constant
-// asmReadable accepts, assembly or a header it includes. A header the
-// analyzer cannot find makes every such constant read. A //go:linkname
-// target counts as read, since another package can reach it through the
-// linker.
+// it: the pass, a Go file it does not type-check, or assembly or a header it
+// includes, by any symbol asmSymbols gives. A header the analyzer cannot find
+// makes every name with such a symbol read. A //go:linkname target counts as
+// read, since another package can reach it through the linker.
 func (reads *nameReads) isRead(name declaredName) bool {
 	if reads.unloaded[name.obj.Name()] || reads.linknamed[name.obj.Name()] || (name.ident.IsExported() && reads.external[name.obj.Name()]) {
 		return true
 	}
 
-	if asmReadable(name.obj) && (reads.asmHidden || reads.asm[name.obj.Name()]) {
+	if symbols := asmSymbols(name.obj); len(symbols) > 0 && (reads.asmHidden || slices.ContainsFunc(symbols, func(symbol string) bool { return reads.asm[symbol] })) {
 		return true
 	}
 
@@ -865,17 +878,44 @@ func (reads *nameReads) isRead(name declaredName) bool {
 	})
 }
 
-// asmReadable leaves out float and complex constants, because the compiler
-// writes no const_ #define for them into go_asm.h.
-func asmReadable(obj types.Object) bool {
-	constObj, isConst := obj.(*types.Const)
-	if !isConst {
-		return false
+// asmSymbols mirrors cmd/compile's go_asm.h output: a const_ macro for a
+// constant that is not a float or complex, and a size macro plus one offset
+// macro per non-blank field for a struct type. A var or func is reached by
+// its ·name symbol. Other names have no form assembly can read.
+func asmSymbols(obj types.Object) []string {
+	switch obj := obj.(type) {
+	case *types.Const:
+		if kind := obj.Val().Kind(); kind == constant.Float || kind == constant.Complex {
+			return nil
+		}
+
+		return []string{asmConstPrefix + obj.Name()}
+	case *types.TypeName:
+		return structLayoutMacros(obj)
+	case *types.Var, *types.Func:
+		return []string{"·" + obj.Name()}
+	default:
+		return nil
+	}
+}
+
+// structLayoutMacros gives nil for a type that is not a struct, because
+// go_asm.h writes layout macros only for structs.
+func structLayoutMacros(typeName *types.TypeName) []string {
+	fields, isStruct := typeName.Type().Underlying().(*types.Struct)
+	if !isStruct {
+		return nil
 	}
 
-	kind := constObj.Val().Kind()
+	macros := []string{typeName.Name() + "__size"}
 
-	return kind != constant.Float && kind != constant.Complex
+	for field := range fields.Fields() {
+		if field.Name() != "_" {
+			macros = append(macros, typeName.Name()+"_"+field.Name())
+		}
+	}
+
+	return macros
 }
 
 func (name declaredName) inOwnDecl(pos token.Pos) bool {
