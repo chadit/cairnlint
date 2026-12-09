@@ -2509,3 +2509,209 @@ func TestPassesPostCloseOfParam(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Flagged: each pass makes a new held, so the worker an earlier pass started
+// closes the old channel and a later pass waits on the new one with done
+// unread.
+func TestReportedNextPassRemakesHeld(t *testing.T) {
+	start := make(chan struct{}, resultSlots)
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	for range resultSlots + 1 {
+		held := make(chan struct{})
+		select {
+		default:
+			<-held // want `receive`
+		case <-start:
+			go func() {
+				close(held)
+				done <- serve()
+			}()
+			continue
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: each pass gives held a new channel, so the worker an earlier pass
+// started closes the channel it was passed and a later pass waits on the new
+// one with done unread.
+func TestReportedNextPassReassignsHeld(t *testing.T) {
+	var held chan struct{}
+	start := make(chan struct{}, resultSlots)
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	for range resultSlots + 1 {
+		held = make(chan struct{})
+		select {
+		default:
+			<-held // want `receive`
+		case <-start:
+			go func(out chan<- struct{}) {
+				close(out)
+				done <- serve()
+			}(held)
+			continue
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the post statement gives held a new channel before the next pass,
+// so the worker closes the old one and that pass waits with done unread.
+func TestReportedPostRemakesHeld(t *testing.T) {
+	held := make(chan struct{})
+	start := make(chan struct{}, resultSlots)
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	for pass := 0; pass <= resultSlots; pass, held = pass+1, make(chan struct{}) {
+		select {
+		default:
+			<-held // want `receive`
+		case <-start:
+			go func(out chan<- struct{}) {
+				close(out)
+				done <- serve()
+			}(held)
+			continue
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: each pass's held names the same channel, so the worker an
+// earlier pass started closes the one a later pass waits on.
+func TestPassesEachPassCopiesHeld(t *testing.T) {
+	shared := make(chan struct{})
+	start := make(chan struct{}, resultSlots)
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	for range resultSlots + 1 {
+		held := shared
+		select {
+		default:
+			<-held
+		case <-start:
+			go func() {
+				close(held)
+				done <- serve()
+			}()
+			continue
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the continue starts a loop with no condition over, so only the
+// case that reads done goes on to held.
+func TestPassesEndlessLoopContinueBeforeReturn(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	retry := testing.Short()
+	go func() {
+		done <- fetch(srv)
+	}()
+outer:
+	for {
+		select {
+		case <-done:
+			break outer
+		default:
+			if retry {
+				continue
+			}
+			return
+		}
+	}
+	<-held
+}
+
+// Not flagged: the default case ends in a continue of a loop with no
+// condition, so it never goes on to held.
+func TestPassesEndlessLoopContinueEndsCase(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+outer:
+	for {
+		select {
+		case <-done:
+			break outer
+		default:
+			continue
+		}
+	}
+	<-held
+}
+
+// Flagged: the loop's condition can end it after the continue, so the default
+// case goes on to held with done unread.
+func TestReportedConditionLoopContinueBeforeReturn(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	retry := testing.Short()
+	go func() {
+		done <- fetch(srv)
+	}()
+outer:
+	for pass := 0; pass < resultSlots; pass++ {
+		select {
+		case <-done:
+			break outer
+		default:
+			if retry {
+				continue
+			}
+			return
+		}
+	}
+	<-held // want `receive`
+}
+
+// Flagged: the local panic returns like any other call, so the default case
+// goes on to held with done unread.
+func TestReportedShadowedPanicInDefault(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	panic := func(string) {}
+	go func() {
+		done <- fetch(srv)
+	}()
+	select {
+	case <-done:
+	default:
+		panic("pending")
+	}
+	<-held // want `receive`
+}
+
+// Not flagged: the built-in panic ends the default case, so only the case that
+// reads done goes on to held.
+func TestPassesBuiltinPanicInDefault(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	select {
+	case <-done:
+	default:
+		panic("pending")
+	}
+	<-held
+}

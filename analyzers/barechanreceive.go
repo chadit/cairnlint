@@ -10,6 +10,7 @@ import (
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/inspect"
 	"golang.org/x/tools/go/ast/inspector"
+	"golang.org/x/tools/go/types/typeutil"
 )
 
 // bareChanReceiveAnalyzer returns an analyzer that flags a bare channel
@@ -139,11 +140,13 @@ type bareReceiveFacts struct {
 	deferred      map[*ast.CallExpr]bool
 	labeledBodies map[types.Object]*ast.BlockStmt
 	reassigned    map[types.Object][]reassignment
+	made          map[types.Object][]reassignment
 	posts         map[*ast.BlockStmt]ast.Stmt
 	conds         map[*ast.BlockStmt]ast.Expr
 	passStarts    map[*ast.BlockStmt]token.Pos
 	mayNotRun     map[*ast.BlockStmt]bool
 	noLaterPass   map[*ast.BlockStmt]bool
+	endless       map[*ast.BlockStmt]bool
 	info          *types.Info
 	goroutines    []startedGoroutine
 	selects       []*ast.SelectStmt
@@ -168,11 +171,13 @@ func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 		deferred:      map[*ast.CallExpr]bool{},
 		labeledBodies: map[types.Object]*ast.BlockStmt{},
 		reassigned:    map[types.Object][]reassignment{},
+		made:          map[types.Object][]reassignment{},
 		posts:         map[*ast.BlockStmt]ast.Stmt{},
 		conds:         map[*ast.BlockStmt]ast.Expr{},
 		passStarts:    map[*ast.BlockStmt]token.Pos{},
 		mayNotRun:     map[*ast.BlockStmt]bool{},
 		noLaterPass:   map[*ast.BlockStmt]bool{},
+		endless:       map[*ast.BlockStmt]bool{},
 		info:          info,
 	}
 
@@ -217,19 +222,13 @@ func (bf *bareReceiveFacts) record(node ast.Node) {
 		bf.recordBranch(typed)
 	case *ast.AssignStmt:
 		bf.recordReassignment(typed, bf.effectAt(typed))
+		bf.recordMakes(typed)
+	case *ast.ValueSpec:
+		bf.recordMakes(typed)
 	case *ast.ForStmt:
 		bf.recordFor(typed)
 	case *ast.RangeStmt:
-		bf.loopBodies = append(bf.loopBodies, typed.Body)
-		bf.noLaterPass[typed.Body] = rangesOnceAtMost(typed, bf.info)
-		bf.recordReassignment(typed, typed.Body.Pos())
-
-		// Go receives from a ranged channel before each pass, while any other
-		// range expression runs once, so only a channel starts each pass at for.
-		if obj := rangedChan(typed, bf.info); obj != nil {
-			bf.receives = append(bf.receives, chanOp{obj: obj, ranged: typed.Body, pos: typed.Pos(), at: typed.X.Pos()})
-			bf.passStarts[typed.Body] = typed.For
-		}
+		bf.recordRange(typed)
 	case *ast.SendStmt:
 		if obj := sentChan(typed, bf.info); obj != nil {
 			bf.bodyFires = append(bf.bodyFires, bf.sendFire(obj, typed))
@@ -263,12 +262,16 @@ func (bf *bareReceiveFacts) recordBranch(branch *ast.BranchStmt) {
 	}
 }
 
-// recordFor notes the loop's body, its condition, where a later pass starts,
-// and whether the loop can end before its first pass, and moves each receive
-// in its post statement to after the body.
+// recordFor notes the loop's body, its condition or that it has none, where a
+// later pass starts, and whether the loop can end before its first pass, and
+// moves each receive in its post statement to after the body.
 func (bf *bareReceiveFacts) recordFor(stmt *ast.ForStmt) {
 	bf.loopBodies = append(bf.loopBodies, stmt.Body)
 	bf.mayNotRun[stmt.Body] = !firstCheckHolds(stmt, bf.info)
+
+	// With no condition to fail, a continue only starts the loop over, so the
+	// loop ends through a break or by leaving the function.
+	bf.endless[stmt.Body] = stmt.Cond == nil
 
 	if stmt.Cond != nil {
 		bf.conds[stmt.Body] = stmt.Cond
@@ -285,6 +288,21 @@ func (bf *bareReceiveFacts) recordFor(stmt *ast.ForStmt) {
 	if stmt.Post != nil {
 		bf.posts[stmt.Body] = stmt.Post
 		bf.moveReceives(stmt.Post, stmt.Body.End(), 0)
+	}
+}
+
+// recordRange notes the loop's body, whether it can run a second pass, and
+// the assignment a range with = makes before each pass.
+func (bf *bareReceiveFacts) recordRange(stmt *ast.RangeStmt) {
+	bf.loopBodies = append(bf.loopBodies, stmt.Body)
+	bf.noLaterPass[stmt.Body] = rangesOnceAtMost(stmt, bf.info)
+	bf.recordReassignment(stmt, stmt.Body.Pos())
+
+	// Go receives from a ranged channel before each pass, while any other
+	// range expression runs once, so only a channel starts each pass at for.
+	if obj := rangedChan(stmt, bf.info); obj != nil {
+		bf.receives = append(bf.receives, chanOp{obj: obj, ranged: stmt.Body, pos: stmt.Pos(), at: stmt.X.Pos()})
+		bf.passStarts[stmt.Body] = stmt.For
 	}
 }
 
@@ -324,6 +342,52 @@ func (bf *bareReceiveFacts) recordReassignment(node ast.Node, at token.Pos) {
 			bf.reassigned[obj] = append(bf.reassigned[obj], reassignment{start: node.Pos(), at: at})
 		}
 	}
+}
+
+// recordMakes notes where an assignment or var declaration gives a variable a
+// new channel from make, which a fire on the earlier channel does not reach.
+func (bf *bareReceiveFacts) recordMakes(node ast.Node) {
+	targets, values := assignedValues(node)
+	if len(targets) != len(values) {
+		return
+	}
+
+	change := reassignment{start: node.Pos(), at: bf.effectAt(node)}
+
+	for index, target := range targets {
+		obj, _ := identObject(ast.Unparen(target), bf.info)
+		call, isCall := ast.Unparen(values[index]).(*ast.CallExpr)
+
+		if obj != nil && isCall && isBuiltinCall(call, bf.info, "make") {
+			bf.made[obj] = append(bf.made[obj], change)
+		}
+	}
+}
+
+// assignedValues returns the targets and values of an assignment or a var
+// declaration, or nil for any other node.
+func assignedValues(node ast.Node) ([]ast.Expr, []ast.Expr) {
+	switch typed := node.(type) {
+	case *ast.AssignStmt:
+		return typed.Lhs, typed.Rhs
+	case *ast.ValueSpec:
+		names := make([]ast.Expr, len(typed.Names))
+		for index, name := range typed.Names {
+			names[index] = name
+		}
+
+		return names, typed.Values
+	}
+
+	return nil, nil
+}
+
+// isBuiltinCall reports whether call calls the predeclared function name, so a
+// local that shadows the name does not match.
+func isBuiltinCall(call *ast.CallExpr, info *types.Info, name string) bool {
+	builtin, isBuiltin := typeutil.Callee(info, call).(*types.Builtin)
+
+	return isBuiltin && builtin.Name() == name
 }
 
 // recordSelect notes the select and each case's own send or receive. Receives
@@ -583,10 +647,10 @@ func (bf *bareReceiveFacts) unreadLaterPass(result pendingResult, loop *ast.Bloc
 	goStmt := result.launch
 	skipped := bf.casesSkipping(goStmt.Pos())
 
-	// A fire anywhere on the pass, by goStmt itself or by another goroutine or
-	// the body, leaves the channel made for the next pass unless an assignment
-	// after it starts the channel over. The post statement runs after any such
-	// assignment, so its fires always count, while its reads miss a bound
+	// A fire on the pass, by any goroutine or the body, leaves the channel
+	// made for the next pass unless an assignment after it, or a make on the
+	// next pass, starts the channel over. The post statement runs after any
+	// assignment in the pass, so its fires count, while its reads miss a bound
 	// result whose channel the pass replaced.
 	passLeavesUnread := func(point nextPassPoint) bool {
 		passEnd := &chanOp{pos: point.pos, at: point.pos}
@@ -596,9 +660,14 @@ func (bf *bareReceiveFacts) unreadLaterPass(result pendingResult, loop *ast.Bloc
 			readObj = nil
 		}
 
-		post := bf.postEvents(point.body, readObj, wait.until.obj)
+		fireObj := wait.until.obj
+		if bf.remadeOnNextPass(loop, point, *wait.until) {
+			fireObj = nil
+		}
 
-		return slices.ContainsFunc(bf.fireSets(wait.until.obj, loop.Lbrace, point.pos, goStmt.Pos()), func(fires []token.Pos) bool {
+		post := bf.postEvents(point.body, readObj, fireObj)
+
+		return slices.ContainsFunc(bf.fireSets(fireObj, loop.Lbrace, point.pos, goStmt.Pos()), func(fires []token.Pos) bool {
 			events := slices.Concat(fires, skipped, post)
 
 			return !bf.receivedBetween(result, goStmt.End(), pathGoal{events: events, until: passEnd})
@@ -607,6 +676,25 @@ func (bf *bareReceiveFacts) unreadLaterPass(result pendingResult, loop *ast.Bloc
 
 	return slices.ContainsFunc(bf.nextPassPoints(goStmt, loop), func(point nextPassPoint) bool {
 		return passLeavesUnread(point) && !bf.readOnNextPass(result, loop, point, wait)
+	})
+}
+
+// remadeOnNextPass reports whether the pass after point makes wait's channel
+// again with make before the wait, in the post statement Go runs first or on
+// every select path through loop's body, so a fire on the earlier pass reaches
+// only the old channel.
+func (bf *bareReceiveFacts) remadeOnNextPass(loop *ast.BlockStmt, point nextPassPoint, wait chanOp) bool {
+	post := bf.posts[point.body]
+
+	return slices.ContainsFunc(bf.made[wait.obj], func(change reassignment) bool {
+		if post != nil && spans(post, change.start) {
+			return true
+		}
+
+		made := chanOp{pos: change.start, at: change.at}
+
+		return spans(loop, change.start) && made.runsBefore(wait) &&
+			bf.anyOnEveryPath(pathGoal{events: []token.Pos{change.start}, until: &wait})
 	})
 }
 
@@ -1008,10 +1096,10 @@ func (bf *bareReceiveFacts) caseHolds(stmt *ast.SelectStmt, index int, goal path
 }
 
 // leavesBefore reports whether comm, a case of stmt, never reaches until: it
-// ends the function, or ends in a continue or labeled break of a statement
-// whose body holds until. A break anywhere in comm that ends the select, or a
-// break or continue of an enclosing statement not holding until, goes on
-// toward until.
+// ends the function, ends in a continue of a loop with no condition, or ends
+// in a continue or labeled break of a statement whose body holds until. A
+// break anywhere in comm that ends the select, or a break or continue of an
+// enclosing statement not holding until, goes on toward until.
 func (bf *bareReceiveFacts) leavesBefore(stmt *ast.SelectStmt, comm *ast.CommClause, until token.Pos) bool {
 	if len(comm.Body) == 0 || bf.jumpsToward(stmt, comm, until, comm.End()) {
 		return false
@@ -1020,7 +1108,7 @@ func (bf *bareReceiveFacts) leavesBefore(stmt *ast.SelectStmt, comm *ast.CommCla
 	if branch, isBranch := comm.Body[len(comm.Body)-1].(*ast.BranchStmt); isBranch {
 		body := bf.branchedBody(branch)
 
-		return body != nil && spans(body, until)
+		return bf.restartsEndless(branch) || (body != nil && spans(body, until))
 	}
 
 	return bf.stmtEndsFunction(comm.Body[len(comm.Body)-1])
@@ -1050,6 +1138,10 @@ func (bf *bareReceiveFacts) jumpsToward(stmt *ast.SelectStmt, comm *ast.CommClau
 			return false
 		}
 
+		if bf.restartsEndless(branch) {
+			return false
+		}
+
 		target := bf.breakTarget(branch)
 		if branch.Tok == token.CONTINUE {
 			target = bf.branchedBody(branch)
@@ -1070,20 +1162,27 @@ func (bf *bareReceiveFacts) breakTarget(branch *ast.BranchStmt) *ast.BlockStmt {
 	return innermostSpanning(bf.breakables, branch.Pos())
 }
 
-// stmtEndsFunction reports whether stmt is a return, a panic, or a testing
-// call that stops the test goroutine, so nothing after it in the function
-// runs.
+// stmtEndsFunction reports whether stmt is a return, a call to the built-in
+// panic, or a testing call that stops the test goroutine, so nothing after it
+// in the function runs. A local function named panic returns like any other
+// call.
 func (bf *bareReceiveFacts) stmtEndsFunction(stmt ast.Stmt) bool {
 	switch typed := stmt.(type) {
-	case *ast.BranchStmt:
-		return false
+	case *ast.ReturnStmt:
+		return true
 	case *ast.ExprStmt:
-		if call, isCall := typed.X.(*ast.CallExpr); isCall && isTestingMethodCall(call, bf.info, haltingFailMethods) {
-			return true
-		}
+		call, isCall := typed.X.(*ast.CallExpr)
+
+		return isCall && (isBuiltinCall(call, bf.info, "panic") || isTestingMethodCall(call, bf.info, haltingFailMethods))
 	}
 
-	return lastStmtTerminates(&ast.BlockStmt{List: []ast.Stmt{stmt}})
+	return false
+}
+
+// restartsEndless reports whether branch is a continue of a for loop with no
+// condition, which starts that loop over and so never goes on past it.
+func (bf *bareReceiveFacts) restartsEndless(branch *ast.BranchStmt) bool {
+	return branch.Tok == token.CONTINUE && bf.endless[bf.branchedBody(branch)]
 }
 
 // branchedBody returns the body of the statement whose current pass branch
