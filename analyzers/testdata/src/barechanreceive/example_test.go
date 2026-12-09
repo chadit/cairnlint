@@ -1840,6 +1840,21 @@ func TestReportedReadOfReplacedResult(t *testing.T) {
 	<-held // want `receive`
 }
 
+// Flagged: the go statement passed the original done, so the wait on done
+// reads the replacement channel, which nothing fires, while the worker's
+// result sits unread on the original.
+func TestReportedWaitOnReplacedResultChannel(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		out <- fetch(srv)
+	}(done)
+	done = make(chan error)
+	<-done // want `receive`
+	<-held // want `receive`
+}
+
 // Not flagged: the test reads the worker's result from the original done
 // before giving done a new channel.
 func TestPassesResultReadBeforeReplacement(t *testing.T) {
@@ -3212,6 +3227,25 @@ func TestPassesSendAfterSelectEveryCaseReassignment(t *testing.T) {
 		out <- serve()
 	}(done)
 	<-held
+}
+
+// Flagged: Go runs the deferred assignment only as the goroutine returns, so
+// the default case reaches the send below the select with out still holding
+// done.
+func TestReportedSendAfterSelectDeferredReassignment(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		select {
+		case <-stop:
+			out = nil
+		default:
+			defer func() { out = nil }()
+		}
+		out <- serve()
+	}(done)
+	<-held // want `receive`
 }
 
 // Not flagged: result holds the same channel as done, so the receive reads

@@ -241,6 +241,27 @@ func localCopies(body *ast.BlockStmt, info *types.Info) map[types.Object]types.O
 		}
 	}
 
+	// copyOf returns the pair when target declares a new variable and value
+	// names a channel variable declared in body. A parameter or a variable from
+	// outside body can hold a channel body never sees made, so it stays apart.
+	copyOf := func(target, value ast.Expr) (channelCopy, bool) {
+		targetIdent, isTargetIdent := ast.Unparen(target).(*ast.Ident)
+		valueIdent, isValueIdent := ast.Unparen(value).(*ast.Ident)
+
+		if !isTargetIdent || !isValueIdent || info.Defs[targetIdent] == nil {
+			return channelCopy{}, false
+		}
+
+		source, isVar := info.Uses[valueIdent].(*types.Var)
+		if !isVar || !spans(body, source.Pos()) {
+			return channelCopy{}, false
+		}
+
+		_, isChan := source.Type().Underlying().(*types.Chan)
+
+		return channelCopy{alias: info.Defs[targetIdent], source: source}, isChan
+	}
+
 	var pairs []channelCopy
 
 	ast.Inspect(body, func(node ast.Node) bool {
@@ -258,7 +279,7 @@ func localCopies(body *ast.BlockStmt, info *types.Info) map[types.Object]types.O
 		}
 
 		for index, target := range targets {
-			if pair, isCopy := channelCopyOf(target, values[index], body, info); isCopy {
+			if pair, isCopy := copyOf(target, values[index]); isCopy {
 				pairs = append(pairs, pair)
 			}
 		}
@@ -277,27 +298,6 @@ func localCopies(body *ast.BlockStmt, info *types.Info) map[types.Object]types.O
 	}
 
 	return copies
-}
-
-// channelCopyOf returns the pair when target declares a new variable and
-// value names a channel variable declared in body. A parameter or a variable
-// from outside body can hold a channel body never sees made, so it stays apart.
-func channelCopyOf(target, value ast.Expr, body *ast.BlockStmt, info *types.Info) (channelCopy, bool) {
-	targetIdent, isTargetIdent := ast.Unparen(target).(*ast.Ident)
-	valueIdent, isValueIdent := ast.Unparen(value).(*ast.Ident)
-
-	if !isTargetIdent || !isValueIdent || info.Defs[targetIdent] == nil {
-		return channelCopy{}, false
-	}
-
-	source, isVar := info.Uses[valueIdent].(*types.Var)
-	if !isVar || !spans(body, source.Pos()) {
-		return channelCopy{}, false
-	}
-
-	_, isChan := source.Type().Underlying().(*types.Chan)
-
-	return channelCopy{alias: info.Defs[targetIdent], source: source}, isChan
 }
 
 // record adds node to bf when it declares, assigns, sends on, closes,
@@ -608,7 +608,11 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 			return channel, channel
 		}
 
-		return bf.passedReach(channel, bf.original(arg), pos, writes[channel], selects, writeRunsFirst)
+		ahead := slices.DeleteFunc(slices.Clone(writes[channel]), func(writtenAt token.Pos) bool {
+			return !writeRunsFirst(writtenAt, pos)
+		})
+
+		return bf.passedReach(channel, bf.original(arg), paramSend{selects: selects, ahead: ahead, pos: pos})
 	}
 
 	markFired := func(channel types.Object, pos, bound token.Pos) {
@@ -638,43 +642,46 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	bf.goroutines = append(bf.goroutines, started)
 }
 
-// passedReach returns the channels a send or close at pos on param reaches:
-// first the one it reaches on every path once a write in written may run
-// ahead of it, then one it can still reach, which stays arg while a sibling
-// select case skips every such write.
-func (bf *bareReceiveFacts) passedReach(
-	param, arg types.Object, pos token.Pos, written []token.Pos, selects []*ast.SelectStmt,
-	runsFirst func(writtenAt, firesAt token.Pos) bool,
-) (types.Object, types.Object) {
-	sure, possible := arg, arg
-
-	for _, writtenAt := range written {
-		if !runsFirst(writtenAt, pos) {
-			continue
-		}
-
-		sure = param
-
-		if !bf.caseSkips(selects, written, writtenAt, pos) {
-			possible = param
-		}
-	}
-
-	return sure, possible
+// paramSend is a send or close at pos on a goroutine parameter, with the
+// writes to that parameter that run ahead of it and the selects in the
+// goroutine's body.
+type paramSend struct {
+	selects []*ast.SelectStmt
+	ahead   []token.Pos
+	pos     token.Pos
 }
 
-// caseSkips reports whether a select in selects holds the write at writtenAt
-// in one case while another case of that select goes on toward pos without
-// running any of writes, since Go runs only the case the select picks.
-func (bf *bareReceiveFacts) caseSkips(selects []*ast.SelectStmt, writes []token.Pos, writtenAt, pos token.Pos) bool {
-	return slices.ContainsFunc(selects, func(sel *ast.SelectStmt) bool {
+// passedReach returns the channels send reaches on param: first the one it
+// reaches on every path, which is param once a write runs ahead of it, then
+// one it can still reach, which stays arg while a sibling select case skips
+// every such write.
+func (bf *bareReceiveFacts) passedReach(param, arg types.Object, send paramSend) (types.Object, types.Object) {
+	if len(send.ahead) == 0 {
+		return arg, arg
+	}
+
+	if slices.ContainsFunc(send.ahead, func(writtenAt token.Pos) bool {
+		return !bf.caseSkips(send, writtenAt)
+	}) {
+		return param, param
+	}
+
+	return param, arg
+}
+
+// caseSkips reports whether a select in send.selects holds the write at
+// writtenAt in one case while another case of that select goes on toward
+// send.pos without running any of send.ahead, since Go runs only the case the
+// select picks.
+func (bf *bareReceiveFacts) caseSkips(send paramSend, writtenAt token.Pos) bool {
+	return slices.ContainsFunc(send.selects, func(sel *ast.SelectStmt) bool {
 		picked := pickedCase(sel, writtenAt)
-		if picked < 0 || pickedCase(sel, pos) == picked {
+		if picked < 0 || pickedCase(sel, send.pos) == picked {
 			return false
 		}
 
 		for index := range sel.Body.List {
-			if index != picked && bf.caseGoesOn(sel, index, writes, selects, pos) {
+			if index != picked && bf.caseGoesOn(sel, index, send) {
 				return true
 			}
 		}
@@ -684,28 +691,23 @@ func (bf *bareReceiveFacts) caseSkips(selects []*ast.SelectStmt, writes []token.
 }
 
 // caseGoesOn reports whether the case at index in sel can finish without
-// ending the function and without running any of writes. A write in a select
-// nested in that case counts only when no other case of that select goes on,
-// since Go runs only the case a select picks. Checking only nested selects
-// keeps the recursion moving inward.
-func (bf *bareReceiveFacts) caseGoesOn(
-	sel *ast.SelectStmt, index int, writes []token.Pos, selects []*ast.SelectStmt, pos token.Pos,
-) bool {
+// ending the function and without running any of send.ahead. A write in a
+// select nested in that case counts only when no other case of that select
+// goes on, since Go runs only the case a select picks. Checking only nested
+// selects keeps the recursion moving inward.
+func (bf *bareReceiveFacts) caseGoesOn(sel *ast.SelectStmt, index int, send paramSend) bool {
 	comm, isComm := sel.Body.List[index].(*ast.CommClause)
 	if !isComm || (len(comm.Body) > 0 && bf.stmtEndsFunction(comm.Body[len(comm.Body)-1])) {
 		return false
 	}
 
-	var nested []*ast.SelectStmt
+	nested := send
+	nested.selects = slices.DeleteFunc(slices.Clone(send.selects), func(inner *ast.SelectStmt) bool {
+		return !spans(comm, inner.Pos())
+	})
 
-	for _, inner := range selects {
-		if spans(comm, inner.Pos()) {
-			nested = append(nested, inner)
-		}
-	}
-
-	return !slices.ContainsFunc(writes, func(at token.Pos) bool {
-		return pickedCase(sel, at) == index && !bf.caseSkips(nested, writes, at, pos)
+	return !slices.ContainsFunc(send.ahead, func(at token.Pos) bool {
+		return pickedCase(sel, at) == index && !bf.caseSkips(nested, at)
 	})
 }
 
@@ -778,16 +780,22 @@ func (bf *bareReceiveFacts) fireSets(obj types.Object, span fireSpan) [][]token.
 	return sets
 }
 
-// firstUnread returns the first channel started sends on, other than the one
-// wait.until reads, that sits unread when wait.until runs, either later in the
-// pass that started the goroutine or on a later pass of a loop holding both.
+// firstUnread returns the first channel started sends on that sits unread
+// when wait.until runs, either later in the pass that started the goroutine or
+// on a later pass of a loop holding both. A wait on the result's own variable
+// reads the result, unless that variable was given a new channel after the go
+// statement passed the old one.
 func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, wait pathGoal) types.Object {
 	for _, obj := range started.sends {
-		if obj == wait.until.obj || !bf.locals[obj] {
+		if !bf.locals[obj] {
 			continue
 		}
 
 		result := pendingResult{launch: started.stmt, obj: obj, bound: started.bound[obj]}
+		if obj == wait.until.obj && !bf.replacedBefore(result, wait.until.at) {
+			continue
+		}
+
 		if bf.unreadSamePass(result, wait) || bf.unreadNextPass(result, wait) {
 			return obj
 		}
