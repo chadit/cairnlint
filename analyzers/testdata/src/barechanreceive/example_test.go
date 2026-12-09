@@ -2178,6 +2178,31 @@ func TestReportedPostReplacesBoundResult(t *testing.T) {
 	}
 }
 
+// Flagged: c takes the channel the go statement passed before the worker
+// clears out, so the worker still sends this pass's result on the original
+// done. The post statement then replaces done, and the second pass waits on
+// held with that result unread.
+func TestReportedPostReplacesBoundSavedResult(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	closedDone := make(chan error)
+	close(closedDone)
+	for pass := 0; ; done = closedDone {
+		if pass > 0 {
+			<-done
+			<-held // want `receive`
+			break
+		}
+		go func(out chan<- error) {
+			c := out
+			out = nil
+			c <- fetch(srv)
+		}(done)
+		pass++
+	}
+}
+
 // Not flagged: ranging over done receives before every pass, so the second
 // pass waits on held only after reading the first pass's worker result. The
 // buffered value starts the first pass.
@@ -3985,6 +4010,23 @@ func TestReportedParameterCopySend(t *testing.T) {
 	}
 }
 
+// Flagged: c took done from out before the worker clears out, so the result
+// still reaches done and sits unread while the test waits on held.
+func TestReportedParameterCopySendAfterParameterCleared(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		c := out
+		out = nil
+		c <- fetch(srv)
+	}(done)
+	<-held // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Flagged: the worker clears c only after sending through it, so the result
 // still reaches done and sits unread while the test waits on held.
 func TestReportedParameterCopyClearedAfterSend(t *testing.T) {
@@ -4028,6 +4070,25 @@ func TestReportedParameterReplacedThroughPointerCopy(t *testing.T) {
 		p := &ready
 		q := p
 		*q = make(chan struct{})
+		close(ready)
+		done <- serve()
+	}(started)
+	<-started // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: r copies q, which copies p, so replacing the parameter through r
+// points ready at a new channel and the close never reaches started.
+func TestReportedParameterReplacedThroughPointerCopyOfCopy(t *testing.T) {
+	started := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(ready chan<- struct{}) {
+		p := &ready
+		q := p
+		r := q
+		*r = make(chan struct{})
 		close(ready)
 		done <- serve()
 	}(started)

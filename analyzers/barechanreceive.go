@@ -268,6 +268,24 @@ func (found localAliases) heldSource(alias types.Object, ahead []token.Pos) type
 	return alias
 }
 
+// savedSource returns the variable whose value a save in found took at its
+// declaration, following a copy the save took, when aheadOf finds no write to
+// either running before that declaration. Nothing writes a save, so it keeps
+// that value. Otherwise savedSource returns nil.
+func (found localAliases) savedSource(alias types.Object, aheadOf func(types.Object, token.Pos) []token.Pos) types.Object {
+	source, isSave := found.saves[alias]
+	if !isSave || len(aheadOf(source, alias.Pos())) > 0 {
+		return nil
+	}
+
+	held := found.heldSource(source, nil)
+	if len(aheadOf(held, alias.Pos())) > 0 {
+		return nil
+	}
+
+	return held
+}
+
 // aliasScan gathers what localCopies needs in one walk of body. A write it
 // cannot place, inside a function literal or through an address it cannot
 // follow, marks its variable untracked. limits holds where each placeable
@@ -446,7 +464,9 @@ func (scan *aliasScan) loopStart(obj types.Object, effect token.Pos) token.Pos {
 
 // recordAlias notes target as a copy when it declares a variable whose value
 // names a channel variable in scope, as a pointer when the value is that
-// variable's address, or as a pointer copy when the value names such a pointer.
+// variable's address, or as a pointer copy when the value names any pointer
+// variable. aliases learns which pointer copies reach a channel, so a copy of
+// a copy can wait for its source to be placed.
 func (scan *aliasScan) recordAlias(target, value ast.Expr) {
 	targetIdent, isTargetIdent := ast.Unparen(target).(*ast.Ident)
 	if !isTargetIdent || scan.info.Defs[targetIdent] == nil {
@@ -464,9 +484,28 @@ func (scan *aliasScan) recordAlias(target, value ast.Expr) {
 		scan.declaredAddrs[addr] = scan.pointees[alias] != nil
 	}
 
-	if ident, isIdent := ast.Unparen(value).(*ast.Ident); isIdent && scan.pointees[scan.info.Uses[ident]] != nil {
-		scan.pointerPairs = append(scan.pointerPairs, channelCopy{alias: alias, source: scan.info.Uses[ident]})
+	if source := pointerVar(value, scan.info); source != nil {
+		scan.pointerPairs = append(scan.pointerPairs, channelCopy{alias: alias, source: source})
 	}
+}
+
+// pointerVar returns the pointer variable expr names, or nil.
+func pointerVar(expr ast.Expr, info *types.Info) types.Object {
+	ident, isIdent := ast.Unparen(expr).(*ast.Ident)
+	if !isIdent {
+		return nil
+	}
+
+	source, isVar := info.Uses[ident].(*types.Var)
+	if !isVar {
+		return nil
+	}
+
+	if _, isPointer := source.Type().Underlying().(*types.Pointer); !isPointer {
+		return nil
+	}
+
+	return source
 }
 
 // placePointerWrites counts the writes through pointer as writes to pointee
@@ -554,7 +593,8 @@ func (scan *aliasScan) aliases() localAliases {
 // placePointerCopies maps each copy of a tracked pointer to that pointer's
 // target, since Go copies the address. A copy of a pointer that changes, or
 // one this scan cannot follow, stays unmapped. Go declares a pointer before
-// its copies, so a copy of a copy finds its source already placed.
+// its copies and pointerPairs keeps declaration order, so a copy of a copy
+// finds its source already placed.
 func (scan *aliasScan) placePointerCopies(pointers map[types.Object]channelCopy) {
 	for _, pair := range scan.pointerPairs {
 		source, isPointer := pointers[pair.source]
@@ -923,6 +963,14 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 		return bf.passedReach(channel, bf.original(arg, stmt.Pos()), paramSend{selects: selects, exits: selectExits, ahead: ahead, pos: pos})
 	}
 
+	// A save that took a parameter holds the channel the go statement passed,
+	// however the parameter changes later. reached would check those later
+	// writes, so the save resolves past the parameter here. A nil from either
+	// lookup falls through as nil.
+	savedArg := func(alias types.Object) types.Object {
+		return bf.original(passed[own.savedSource(alias, writesAhead)], stmt.Pos())
+	}
+
 	// A copy the literal declares holds its source at pos unless a write to the
 	// copy runs first, so reached can follow a parameter the copy took. A copy
 	// from outside waits for firesBetween, which knows the wait.
@@ -931,7 +979,7 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 			return channel
 		}
 
-		return bf.original(own.heldSource(channel, writesAhead(channel, pos)), token.NoPos)
+		return cmp.Or(savedArg(channel), bf.original(own.heldSource(channel, writesAhead(channel, pos)), token.NoPos))
 	}
 
 	markFired := func(channel types.Object, pos, bound token.Pos) {
@@ -946,11 +994,13 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 			return
 		}
 
-		if sent := ownCopy(sentChan(node, bf.info), node.Pos()); sent != nil {
+		if named := sentChan(node, bf.info); named != nil {
+			sent := ownCopy(named, node.Pos())
 			fires, reachedResult := reached(sent, node.Pos())
 			result := bf.original(reachedResult, token.NoPos)
 			started.sends = append(started.sends, result)
-			started.bound[result] = started.bound[result] || reachedResult != sent
+			// A save's channel came through a parameter even though reached sees none.
+			started.bound[result] = started.bound[result] || reachedResult != sent || savedArg(named) != nil
 			markFired(fires, node.Pos(), bound)
 		}
 
