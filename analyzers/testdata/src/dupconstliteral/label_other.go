@@ -46,3 +46,8 @@ type labelRow [1]Phase
 func pickCounted() (int, Phase) {
 	return 0, label
 }
+
+// boxedLabel returns a pickBox and a Phase outside linux.
+func boxedLabel() (pickBox, Phase) {
+	return pickBox{}, label
+}

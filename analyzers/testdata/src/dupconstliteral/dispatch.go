@@ -197,3 +197,39 @@ func pickedNameReadyNow() bool {
 func pickedLabelReady() bool {
 	return pick(pickCounted()) == "label-ready"
 }
+
+// pickedBothReadyNow reports: both's second result fills value, and Go infers
+// its B from name alone, while dispatchWorkers fills only the first result,
+// which the int parameter takes.
+func pickedBothReadyNow(name string) bool {
+	return pick(both(dispatchWorkers, name, identity, identity)) == "dispatch-ready" // want `string literal "dispatch-ready" duplicates constant dispatchReady`
+}
+
+// pickedBothLabelReady keeps its literal: both's second result fills value,
+// and Go infers its B from label, a Phase outside linux, which labelReady
+// cannot match.
+func pickedBothLabelReady() bool {
+	return pick(both(dispatchWorkers, label, identity, identity)) == "label-ready"
+}
+
+// pickBox has a generic method that a method expression can pass a receiver
+// and a value to, one from each result of a multi-value call.
+type pickBox struct{}
+
+// pick returns value, so what fills value decides its result type.
+func (pickBox) pick[T any](value T) T {
+	return value
+}
+
+// boxedReadyNow reports: the method expression takes both's first result as
+// its receiver, so dispatchBox, declared per build, never fills value, and T
+// comes from name alone.
+func boxedReadyNow(name string) bool {
+	return pickBox.pick(both(dispatchBox, name, identity, identity)) == "dispatch-ready" // want `string literal "dispatch-ready" duplicates constant dispatchReady`
+}
+
+// boxedLabelReady keeps its literal: value takes boxedLabel's second result,
+// a Phase outside linux, which labelReady cannot match.
+func boxedLabelReady() bool {
+	return pickBox.pick(boxedLabel()) == "label-ready"
+}

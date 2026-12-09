@@ -45,3 +45,8 @@ type labelRow [1]string
 func pickCounted() (int, string) {
 	return 0, label
 }
+
+// boxedLabel returns a pickBox and a plain string in linux builds.
+func boxedLabel() (pickBox, string) {
+	return pickBox{}, label
+}
