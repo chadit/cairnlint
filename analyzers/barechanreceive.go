@@ -1131,7 +1131,7 @@ func (bf *bareReceiveFacts) leavesBefore(stmt *ast.SelectStmt, comm *ast.CommCla
 	if branch, isBranch := comm.Body[len(comm.Body)-1].(*ast.BranchStmt); isBranch {
 		body := bf.branchedBody(branch)
 
-		return bf.restartsEndless(branch) || (body != nil && spans(body, until))
+		return bf.restartsEndless(stmt, branch) || (body != nil && spans(body, until))
 	}
 
 	return bf.stmtEndsFunction(comm.Body[len(comm.Body)-1])
@@ -1161,7 +1161,7 @@ func (bf *bareReceiveFacts) jumpsToward(stmt *ast.SelectStmt, comm *ast.CommClau
 			return false
 		}
 
-		if bf.restartsEndless(branch) {
+		if bf.restartsEndless(stmt, branch) {
 			return false
 		}
 
@@ -1202,10 +1202,26 @@ func (bf *bareReceiveFacts) stmtEndsFunction(stmt ast.Stmt) bool {
 	return false
 }
 
-// restartsEndless reports whether branch is a continue of a for loop with no
-// condition, which starts that loop over and so never goes on past it.
-func (bf *bareReceiveFacts) restartsEndless(branch *ast.BranchStmt) bool {
-	return branch.Tok == token.CONTINUE && bf.endless[bf.branchedBody(branch)]
+// restartsEndless reports whether branch, in a case of stmt, is a continue of
+// a for loop with no condition whose next pass cannot leave the loop before
+// reaching stmt again. A break of the loop that a pass can reach without
+// running stmt, such as one in an if above it, lets the continue go on past it.
+func (bf *bareReceiveFacts) restartsEndless(stmt *ast.SelectStmt, branch *ast.BranchStmt) bool {
+	loop := bf.branchedBody(branch)
+	if branch.Tok != token.CONTINUE || !bf.endless[loop] {
+		return false
+	}
+
+	return !slices.ContainsFunc(bf.breaks, func(exit *ast.BranchStmt) bool {
+		return spans(loop, exit.Pos()) && bf.leavesLoop(exit, loop) && !reachedThrough(stmt, loop, exit.Pos())
+	})
+}
+
+// reachedThrough reports whether a pass of loop reaches pos only through stmt:
+// pos sits in stmt, whose cases are checked on their own, or after stmt when
+// stmt is a statement of loop's own list and so runs on every pass.
+func reachedThrough(stmt *ast.SelectStmt, loop *ast.BlockStmt, pos token.Pos) bool {
+	return spans(stmt, pos) || (pos >= stmt.End() && slices.Contains(loop.List, ast.Stmt(stmt)))
 }
 
 // branchedBody returns the body of the statement whose current pass branch

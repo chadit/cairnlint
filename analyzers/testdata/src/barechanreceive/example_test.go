@@ -2656,6 +2656,52 @@ outer:
 	<-held
 }
 
+// Flagged: the continue starts the next pass, which can break above the
+// select, so the default case goes on to held with done unread.
+func TestReportedEndlessLoopBreakBeforeSelect(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	var stop bool
+	go func() {
+		done <- fetch(srv)
+	}()
+outer:
+	for {
+		if stop {
+			break
+		}
+		select {
+		case <-done:
+			break outer
+		default:
+			stop = true
+			continue
+		}
+	}
+	<-held // want `receive`
+}
+
+// Not flagged: the break below the select runs only after a pass has run the
+// select, so the default case's continue never reaches it with done unread.
+func TestPassesEndlessLoopBreakAfterSelect(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	for {
+		select {
+		case <-done:
+		default:
+			continue
+		}
+		break
+	}
+	<-held
+}
+
 // Flagged: the loop's condition can end it after the continue, so the default
 // case goes on to held with done unread.
 func TestReportedConditionLoopContinueBeforeReturn(t *testing.T) {
