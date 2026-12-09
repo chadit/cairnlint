@@ -38,3 +38,6 @@ var platformValue any
 
 // labelRef points at a Phase outside linux.
 type labelRef *Phase
+
+// labelRow holds one Phase outside linux.
+type labelRow [1]Phase

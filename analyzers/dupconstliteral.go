@@ -931,8 +931,7 @@ func inferenceInputs(info *types.Info, call *ast.CallExpr) map[ast.Expr][]ast.Ex
 	origin := generic.Origin().Signature()
 	spread := call.Ellipsis.IsValid()
 	args := signatureArgs(info, call)
-	groups := typeParamGroups(info, origin, args, spread)
-	groupArgs := argsByGroup(origin, groups, args, spread)
+	groups, groupArgs := callGroups(info, call, origin)
 
 	for group, members := range groupArgs {
 		groupArgs[group] = append([]ast.Expr{call.Fun}, members...)
@@ -950,6 +949,17 @@ func inferenceInputs(info *types.Info, call *ast.CallExpr) map[ast.Expr][]ast.Ex
 	}
 
 	return inputs
+}
+
+// callGroups returns the type parameter groups call binds to origin, its
+// callee's generic signature (see typeParamGroups), and the arguments
+// argsByGroup ties to each.
+func callGroups(info *types.Info, call *ast.CallExpr, origin *types.Signature) (map[inferredParam]int, map[int][]ast.Expr) {
+	spread := call.Ellipsis.IsValid()
+	args := signatureArgs(info, call)
+	groups := typeParamGroups(info, origin, args, spread)
+
+	return groups, argsByGroup(origin, groups, args, spread)
 }
 
 // argsByGroup maps each group of type parameters to the arguments whose
@@ -1946,13 +1956,17 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 
 			// The callee alone can decide the result type, so string(label)
 			// and fmt.Sprint(label) are strings whatever label is in a given
-			// build. The arguments are left unread then.
-			if !calleeDecidesType(dc.pass.TypesInfo, typed) {
+			// build. The arguments are left unread then, all but those a
+			// generic result infers its type from.
+			deciders, decided := resultDeciders(dc.pass.TypesInfo, typed)
+			if !decided {
 				return shared
 			}
 
 			shared = shared && dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(typed), use) &&
-				dc.namesSharedWith(typed.Fun, use, traced)
+				!slices.ContainsFunc(deciders, func(decider ast.Expr) bool {
+					return !dc.namesSharedWith(decider, use, traced)
+				})
 
 			return false
 		case *ast.IndexExpr, *ast.SliceExpr, *ast.StarExpr, *ast.UnaryExpr:
@@ -1961,8 +1975,7 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 				return shared
 			}
 
-			shared = shared && dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(operand), use) &&
-				dc.namesSharedWith(operand, use, traced)
+			shared = shared && dc.operandSharedWith(operand, use, traced)
 
 			return false
 		}
@@ -2000,6 +2013,17 @@ func decidingOperand(info *types.Info, node ast.Node) ast.Expr {
 	return nil
 }
 
+// operandSharedWith reports whether operand, which decidingOperand found,
+// has a layout and names that build with use. An index or slice reads
+// through a pointer to an array, so with row *labelRow, row[0] takes its type
+// from labelRow, and what operand points to must build with use as well.
+func (dc *dupConstChecker) operandSharedWith(operand ast.Expr, use token.Pos, traced map[*types.Var]bool) bool {
+	operandType := dc.pass.TypesInfo.TypeOf(operand)
+
+	return dc.layoutBuildsWith(operandType, use) && dc.layoutBuildsWith(pointee(operandType), use) &&
+		dc.namesSharedWith(operand, use, traced)
+}
+
 // writtenType returns the type a composite literal or type assertion writes
 // out, or nil when the literal leaves it implied or the assertion is a type
 // switch guard.
@@ -2014,12 +2038,47 @@ func writtenType(node ast.Node) ast.Expr {
 	return nil
 }
 
+// resultDeciders returns the parts of call whose types decide its result type,
+// or false when a builtin like min takes it from every argument. The callee
+// alone decides it when calleeDecidesType holds. A generic result adds the
+// arguments go/types unifies to infer each group its results name, so
+// first(name, dispatchWorkers) on first[A, B any](A, B) A reads name alone.
+func resultDeciders(info *types.Info, call *ast.CallExpr) ([]ast.Expr, bool) {
+	if calleeDecidesType(info, call) {
+		return []ast.Expr{call.Fun}, true
+	}
+
+	ident, _ := calleeIdent(call.Fun)
+
+	generic, isFunc := info.Uses[ident].(*types.Func)
+	if !isFunc {
+		return nil, false
+	}
+
+	origin := generic.Origin().Signature()
+	groups, groupArgs := callGroups(info, call, origin)
+
+	var resultGroups []int
+	for _, result := range varTypes(origin.Results().Variables()) {
+		resultGroups = append(resultGroups, groupsNamed(result, groups)...)
+	}
+
+	slices.Sort(resultGroups)
+
+	deciders := []ast.Expr{call.Fun}
+	for _, group := range slices.Compact(resultGroups) {
+		deciders = append(deciders, groupArgs[group]...)
+	}
+
+	return deciders, true
+}
+
 // calleeDecidesType reports whether call's result type comes from its callee
 // alone: a conversion's from the named type, a function's from its signature,
 // a generic one's too when its results name no type parameter the call
 // infers, as text[T any](v T) string's and zero[string](v)'s do. A builtin
-// like min, or a generic result like slices.Max's, takes its type from the
-// arguments.
+// like min takes its type from the arguments, and a generic result like
+// slices.Max's from those resultDeciders finds.
 func calleeDecidesType(info *types.Info, call *ast.CallExpr) bool {
 	fun := info.Types[call.Fun]
 	if fun.IsType() {
