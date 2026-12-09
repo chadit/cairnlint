@@ -940,10 +940,9 @@ func (dc *dupConstChecker) typedCandidateLiteral(expr ast.Expr) bool {
 
 // varyingParamGroups includes every type argument of a parameter type whose
 // definition can change across builds. Go unifies an argument with that
-// definition, so buildItems[T] ties T to a []Mode only where it is []T. Below
-// the top of a parameter type, Go still sees through an alias but matches a
-// defined type by name, so only a nested alias counts. An argument unused in
-// this build can decide a literal's type elsewhere.
+// definition, so buildItems[T] ties T to a []Mode only where it is []T. An
+// argument unused in this build can decide a literal's type elsewhere.
+// Interface methods an argument's type declares per build count too.
 func (dc *dupConstChecker) varyingParamGroups(call genericCall, groups inferenceGroups) map[int]bool {
 	var typeArgs []types.Type
 
@@ -952,7 +951,9 @@ func (dc *dupConstChecker) varyingParamGroups(call genericCall, groups inference
 			continue
 		}
 
-		typeArgs = append(typeArgs, dc.varyingTypeArgs(call.param(index), call.expr.Pos())...)
+		param := call.param(index)
+		typeArgs = append(typeArgs, dc.varyingTypeArgs(param, call.expr.Pos())...)
+		typeArgs = append(typeArgs, dc.buildMethodSignatures(param, arg, call.expr.Pos())...)
 	}
 
 	varying := make(map[int]bool)
@@ -967,12 +968,17 @@ func (dc *dupConstChecker) varyingParamGroups(call genericCall, groups inference
 }
 
 // varyingTypeArgs walks every part of param, since []itemList[T] hides a
-// build-specific alias below its top. Each type is expanded once, as in
-// typeParamsIn.
+// build-specific alias below its top. A defined param adds its underlying
+// type, which Go matches against an unnamed argument. Each type is expanded
+// once, as in typeParamsIn.
 func (dc *dupConstChecker) varyingTypeArgs(param types.Type, use token.Pos) []types.Type {
 	typeArgs := dc.buildTypeArgs(param, use, true)
 	visited := map[types.Type]bool{param: true}
 	pending := componentTypes(types.Unalias(param))
+
+	if named, isNamed := types.Unalias(param).(*types.Named); isNamed {
+		pending = append(pending, componentTypes(named.Underlying())...)
+	}
 
 	for len(pending) > 0 {
 		next := pending[len(pending)-1]
@@ -988,6 +994,37 @@ func (dc *dupConstChecker) varyingTypeArgs(param types.Type, use token.Pos) []ty
 	}
 
 	return typeArgs
+}
+
+// buildMethodSignatures returns the signature of each method of an interface
+// param that arg's type declares in a file missing from some build of use. Go
+// unifies those methods with the interface's, so in another build a different
+// method can fix the type parameters the signature names.
+func (dc *dupConstChecker) buildMethodSignatures(param types.Type, arg paramArg, use token.Pos) []types.Type {
+	iface, isIface := param.Underlying().(*types.Interface)
+	if _, isTypeParam := types.Unalias(param).(*types.TypeParam); isTypeParam || !isIface {
+		return nil
+	}
+
+	argType := dc.pass.TypesInfo.TypeOf(arg.expr)
+	if results, isTuple := argType.(*types.Tuple); isTuple {
+		argType = results.At(arg.result).Type()
+	}
+
+	if types.IsInterface(argType) {
+		return nil
+	}
+
+	var signatures []types.Type
+
+	for method := range iface.Methods() {
+		found, _, _ := types.LookupFieldOrMethod(argType, false, method.Pkg(), method.Name())
+		if declared, isFunc := found.(*types.Func); isFunc && !dc.buildsWith(declared.Pos(), use) {
+			signatures = append(signatures, method.Type())
+		}
+	}
+
+	return signatures
 }
 
 // buildTypeArgs returns the type arguments of typ when its definition can

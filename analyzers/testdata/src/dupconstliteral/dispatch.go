@@ -354,3 +354,48 @@ func takeItemListsReady() {
 func takeItemListsWithoutLists() {
 	takeItemLists("label-ready", nil) // want `string literal "label-ready" duplicates constant labelReady`
 }
+
+// itemLists is defined in every build, but its underlying type names
+// itemList, which each build aliases differently.
+type itemLists[T any] []itemList[T]
+
+// takeDefinedItemLists names itemList only through the underlying type of
+// itemLists, which Go reads when it matches an unnamed argument.
+func takeDefinedItemLists[T any](value T, lists itemLists[T]) {}
+
+// takeDefinedItemListsReady keeps its literal: in linux builds T takes a
+// string from the literal, yet outside linux [][]Mode{} fixes T to Mode,
+// which labelReady cannot fill.
+func takeDefinedItemListsReady() {
+	takeDefinedItemLists("label-ready", [][]Mode{})
+}
+
+// An untyped nil gives inference nothing, so T is a string in both builds.
+func takeDefinedItemListsWithoutLists() {
+	takeDefinedItemLists("label-ready", nil) // want `string literal "label-ready" duplicates constant labelReady`
+}
+
+// takeValue infers T from value and from the Value method of source's type.
+func takeValue[T any](value T, source interface{ Value() T }) {}
+
+// labelSource is defined in every build, but each build declares its Value
+// method.
+type labelSource struct{}
+
+// takeValueReady keeps its literal: in linux builds labelSource.Value fixes T
+// to a string, yet outside linux it fixes T to Phase, which labelReady cannot
+// fill.
+func takeValueReady() {
+	takeValue("label-ready", labelSource{})
+}
+
+// stringSource declares Value for every build.
+type stringSource struct{}
+
+func (stringSource) Value() string { return "" }
+
+// takeStringValueReady reports: stringSource.Value returns a string in every
+// build, so T is a string in both.
+func takeStringValueReady() {
+	takeValue("label-ready", stringSource{}) // want `string literal "label-ready" duplicates constant labelReady`
+}
