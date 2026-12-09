@@ -12,6 +12,8 @@ import (
 func TestBareChanReceive(t *testing.T) {
 	t.Parallel()
 
+	const name = "barechanreceive"
+
 	testdata := analysistest.TestData()
-	analysistest.Run(t, testdata, findAnalyzer("barechanreceive"), "barechanreceive")
+	analysistest.Run(t, testdata, findAnalyzer(name), name)
 }

@@ -1767,3 +1767,60 @@ func TestPassesResultReadBeforeReplacement(t *testing.T) {
 	<-done
 	<-held
 }
+
+// Flagged: Go runs the post statement after the body, so the first pass waits
+// on held before the post reads done, and a fetch that fails before the server
+// closes held leaves its result unread.
+func TestReportedPostReceiveRunsAfterBody(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan bool, resultSlots)
+	go func() {
+		done <- fetch(srv) == nil
+	}()
+	for more := true; more; more = <-done {
+		<-held // want `receive`
+	}
+}
+
+// Flagged: the first pass passes the original done to the worker and then
+// gives done a closed channel before the continue, so the second pass reads
+// the replacement and waits on held with the worker's result unread.
+func TestReportedReplacedResultAcrossContinue(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	for pass := range resultSlots + 1 {
+		if pass > 0 {
+			<-done
+			<-held // want `receive`
+			break
+		}
+		go func(out chan<- error) {
+			out <- fetch(srv)
+		}(done)
+		done = make(chan error)
+		close(done)
+		continue
+	}
+}
+
+// Not flagged: the first pass gives done a new channel before passing it to
+// the worker, so the second pass reads the channel the worker sends on.
+func TestPassesResultReplacedBeforeLaunch(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	var done chan error
+	for pass := range resultSlots + 1 {
+		if pass > 0 {
+			<-done
+			<-held
+			break
+		}
+		done = make(chan error, resultSlots)
+		go func(out chan<- error) {
+			out <- fetch(srv)
+		}(done)
+		continue
+	}
+}

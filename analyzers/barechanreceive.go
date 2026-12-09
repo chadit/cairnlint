@@ -62,10 +62,10 @@ func runBareChanReceive(pass *analysis.Pass) (any, error) {
 }
 
 // chanOp is a receive from a channel named by an identifier, written at pos.
-// at is where it runs: the select's start for a receive in a case operand, or
-// after the communication for one on the left of a case assignment. seq keeps
-// source order among receives sharing one at. bare marks a receive outside a
-// select case.
+// at is where it runs: the select's start for a receive in a case operand,
+// after the communication for one on the left of a case assignment, or after
+// the body for one in a for loop's post statement. seq keeps source order
+// among receives sharing one at. bare marks a receive outside a select case.
 type chanOp struct {
 	obj  types.Object
 	pos  token.Pos
@@ -93,8 +93,9 @@ type chanFire struct {
 	from token.Pos
 }
 
-// runPoint is where a receive in a select case runs when that differs from
-// where it is written, as the seq-th such receive in source order.
+// runPoint is where a receive in a select case or a for loop's post statement
+// runs when that differs from where it is written, as the seq-th such receive
+// in source order.
 type runPoint struct {
 	at  token.Pos
 	seq int
@@ -199,7 +200,7 @@ func (bf *bareReceiveFacts) record(node ast.Node) {
 	case *ast.AssignStmt:
 		bf.recordReassignment(typed, typed.End())
 	case *ast.ForStmt:
-		bf.loopBodies = append(bf.loopBodies, typed.Body)
+		bf.recordFor(typed)
 	case *ast.RangeStmt:
 		bf.loopBodies = append(bf.loopBodies, typed.Body)
 		bf.recordReassignment(typed, typed.Body.Pos())
@@ -223,6 +224,18 @@ func (bf *bareReceiveFacts) record(node ast.Node) {
 		if obj := closedChan(typed, bf.info); obj != nil {
 			bf.bodyFires = append(bf.bodyFires, chanFire{obj: obj, pos: typed.Pos(), from: typed.End()})
 		}
+	}
+}
+
+// recordFor notes the loop's body and moves each receive in its post
+// statement to after the body.
+func (bf *bareReceiveFacts) recordFor(stmt *ast.ForStmt) {
+	bf.loopBodies = append(bf.loopBodies, stmt.Body)
+
+	// Go runs the post statement after each pass, so a receive written there
+	// runs after the body it precedes in the source.
+	if stmt.Post != nil {
+		bf.moveReceives(stmt.Post, stmt.Body.End(), 0)
 	}
 }
 
@@ -259,16 +272,9 @@ func (bf *bareReceiveFacts) recordSelect(stmt *ast.SelectStmt) {
 
 	var seq int
 
-	moveReceives := func(exprs []ast.Expr, at token.Pos) {
+	moveAll := func(exprs []ast.Expr, at token.Pos) {
 		for _, expr := range exprs {
-			ast.Inspect(expr, func(node ast.Node) bool {
-				if recv, isRecv := node.(*ast.UnaryExpr); isRecv && recv.Op == token.ARROW {
-					seq++
-					bf.runsAt[recv] = runPoint{at: at, seq: seq}
-				}
-
-				return true
-			})
+			seq = bf.moveReceives(expr, at, seq)
 		}
 	}
 
@@ -286,17 +292,32 @@ func (bf *bareReceiveFacts) recordSelect(stmt *ast.SelectStmt) {
 			bf.caseSends[send] = comm
 		}
 
-		moveReceives(caseOperands(comm.Comm), stmt.Pos())
+		moveAll(caseOperands(comm.Comm), stmt.Pos())
 
 		if assign, isAssign := comm.Comm.(*ast.AssignStmt); isAssign {
-			moveReceives(assign.Lhs, assign.End())
+			moveAll(assign.Lhs, assign.End())
 		}
 	}
 }
 
+// moveReceives notes each receive inside node as running at at, numbered on
+// from seq in source order, and returns the last number it used.
+func (bf *bareReceiveFacts) moveReceives(node ast.Node, at token.Pos, seq int) int {
+	ast.Inspect(node, func(child ast.Node) bool {
+		if recv, isRecv := child.(*ast.UnaryExpr); isRecv && recv.Op == token.ARROW {
+			seq++
+			bf.runsAt[recv] = runPoint{at: at, seq: seq}
+		}
+
+		return true
+	})
+
+	return seq
+}
+
 // recordReceive adds a receive expression that names its channel by
-// identifier, at the point recordSelect moved it to when it sits in a select
-// case.
+// identifier, at the point moveReceives gave it when it sits in a select case
+// or a for loop's post statement.
 func (bf *bareReceiveFacts) recordReceive(expr *ast.UnaryExpr) {
 	obj := receivedChan(expr, bf.info)
 	if obj == nil {
@@ -479,8 +500,8 @@ func (bf *bareReceiveFacts) unreadNextPass(result pendingResult, wait pathGoal) 
 // unreadLaterPass reports whether a goroutine started on one pass of loop
 // can leave its result unread at wait.until on a later pass: some path ends
 // that pass without reading the result or making the awaited channel, and
-// some path from the top of the loop reaches wait.until without reading the
-// result or running one of wait.events.
+// the next pass can reach wait.until without the reads and events that
+// readOnNextPass counts.
 func (bf *bareReceiveFacts) unreadLaterPass(result pendingResult, loop *ast.BlockStmt, wait pathGoal) bool {
 	goStmt := result.launch
 	skipped := bf.casesSkipping(goStmt.Pos())
@@ -496,8 +517,36 @@ func (bf *bareReceiveFacts) unreadLaterPass(result pendingResult, loop *ast.Bloc
 		})
 	}
 
-	return slices.ContainsFunc(bf.nextPassPoints(goStmt, loop), passLeavesUnread) &&
-		!bf.receivedBetween(result, loop.Lbrace, wait)
+	return slices.ContainsFunc(bf.nextPassPoints(goStmt, loop), func(point token.Pos) bool {
+		return passLeavesUnread(point) && !bf.readOnNextPass(result, loop, point, wait)
+	})
+}
+
+// readOnNextPass reports whether every path from the top of loop to
+// wait.until receives result.obj or runs one of wait.events, after a pass that
+// ended at point. A pass that gave a bound result's channel a new value left
+// the goroutine on the old one, so only wait.events count then.
+func (bf *bareReceiveFacts) readOnNextPass(result pendingResult, loop *ast.BlockStmt, point token.Pos, wait pathGoal) bool {
+	if bf.replacedBefore(result, point) {
+		return bf.anyOnEveryPath(wait)
+	}
+
+	return bf.receivedBetween(result, loop.Lbrace, wait)
+}
+
+// replacedBefore reports whether some path from result.launch to point
+// assigns result.obj after the go statement passed it to the goroutine.
+func (bf *bareReceiveFacts) replacedBefore(result pendingResult, point token.Pos) bool {
+	if !result.bound {
+		return false
+	}
+
+	passEnd := &chanOp{pos: point, at: point}
+
+	return slices.ContainsFunc(bf.reassigned[result.obj], func(change reassignment) bool {
+		return change.at > result.launch.End() && change.at < point &&
+			!bf.anyOnEveryPath(pathGoal{events: bf.casesSkipping(change.start), until: passEnd})
+	})
 }
 
 // casesSkipping returns the colon of each select case other than the one
