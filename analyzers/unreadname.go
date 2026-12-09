@@ -133,7 +133,8 @@ func (reads *nameReads) candidates(dir string) []nameGroup {
 	for _, file := range reads.pass.Files {
 		groupsOf := reads.constRuns
 		if isRealTestFile(reads.pass, file, dir) {
-			groupsOf = func(decl ast.Decl) []nameGroup { return reads.testDeclGroup(file, decl) }
+			exported := wasmExports(file)
+			groupsOf = func(decl ast.Decl) []nameGroup { return reads.testDeclGroup(exported, decl) }
 		}
 
 		for _, decl := range file.Decls {
@@ -161,18 +162,20 @@ func (reads *nameReads) readOtherFiles(dir string) error {
 }
 
 // isRealTestFile reads the unadjusted name, because a //line directive can
-// point a generated file at a source with another name. Under go vet a file
-// outside dir, or one Go never loads because its name starts with _ or ., is
-// an -overlay replacement, whose name says nothing about the file it replaces.
+// point a generated file at a source with another name.
 func isRealTestFile(pass *analysis.Pass, file *ast.File, dir string) bool {
 	path := pass.Fset.File(file.FileStart).Name()
+
+	return !overlayReplacement(path, dir) && strings.HasSuffix(path, "_test.go")
+}
+
+// overlayReplacement reports whether go vet listed path as an -overlay
+// replacement, whose name says nothing about the file it replaces: a file
+// outside dir, or one Go never loads because its name starts with _ or .
+func overlayReplacement(path, dir string) bool {
 	base := filepath.Base(path)
 
-	if vetToolMode() && (filepath.Dir(path) != dir || strings.HasPrefix(base, "_") || strings.HasPrefix(base, ".")) {
-		return false
-	}
-
-	return strings.HasSuffix(path, "_test.go")
+	return vetToolMode() && (filepath.Dir(path) != dir || strings.HasPrefix(base, "_") || strings.HasPrefix(base, "."))
 }
 
 // Only package-level objects become keys, so the package scope's size bounds
@@ -192,15 +195,15 @@ func packageUses(pass *analysis.Pass) map[types.Object][]token.Pos {
 
 // asmReads reads the .s files of every build variant and the headers they
 // include. An unreadable file is an error, because skipping it would report
-// the names it reads. It reports false for a file of unknown kind, or for an
-// include outside dir and the toolchain's headers, which -asmflags can reach
-// through an -I the pass never sees.
+// the names it reads. It reports false for a file that may hide a .s file,
+// or for an include outside dir and the toolchain's headers, which -asmflags
+// can reach through an -I the pass never sees.
 func asmReads(pass *analysis.Pass, dir string) (map[string]bool, bool, error) {
 	names := make(map[string]bool)
 	listed := slices.Concat(pass.OtherFiles, pass.IgnoredFiles)
 	pending := slices.DeleteFunc(slices.Clone(listed), func(path string) bool { return filepath.Ext(path) != ".s" })
 	seen := make(map[string]bool)
-	complete := !slices.ContainsFunc(listed, unknownFileKind)
+	complete := !slices.ContainsFunc(listed, func(path string) bool { return mayHideAsm(path, dir) })
 
 	for len(pending) > 0 {
 		path := pending[len(pending)-1]
@@ -226,15 +229,18 @@ func asmReads(pass *analysis.Pass, dir string) (map[string]bool, bool, error) {
 	return names, complete, nil
 }
 
-// unknownFileKind reports whether vet could have listed path only as an
-// overlay replacement. The go command lists .go files and the ones go/build
-// sorts by extension, and the config names a replacement by its own path, so
-// any other name may hide a .s file.
-func unknownFileKind(path string) bool {
+// mayHideAsm reports whether path may be a .s file vet lists under another
+// name. The vet config names an -overlay replacement by its own path, and go
+// build assembles that path. The go command lists .go files and the ones
+// go/build sorts by extension, so a path of any other kind is a replacement.
+// A path of a known non-Go kind is one only when overlayReplacement says so.
+func mayHideAsm(path, dir string) bool {
 	switch filepath.Ext(path) {
-	case ".go", ".c", ".cc", ".cpp", ".cxx", ".m", ".h", ".hh", ".hpp", ".hxx",
-		".f", ".F", ".for", ".f90", ".s", ".S", ".sx", ".swig", ".swigcxx", ".syso":
+	case ".go", ".s":
 		return false
+	case ".c", ".cc", ".cpp", ".cxx", ".m", ".h", ".hh", ".hpp", ".hxx",
+		".f", ".F", ".for", ".f90", ".S", ".sx", ".swig", ".swigcxx", ".syso":
+		return overlayReplacement(path, dir)
 	default:
 		return true
 	}
@@ -714,8 +720,8 @@ func (reads *nameReads) keptByUnused(name declaredName) bool {
 	return name.ident.IsExported() || reads.isRead(name)
 }
 
-func (reads *nameReads) testDeclGroup(file *ast.File, decl ast.Decl) []nameGroup {
-	names := reads.testFileNames(file, decl)
+func (reads *nameReads) testDeclGroup(wasmExported map[*ast.FuncDecl]bool, decl ast.Decl) []nameGroup {
+	names := reads.testFileNames(wasmExported, decl)
 	if len(names) == 0 {
 		return nil
 	}
@@ -748,10 +754,10 @@ func (reads *nameReads) reportTestName(name declaredName) {
 	reads.pass.Reportf(name.ident.Pos(), "%s %s in a _test.go file is never read by the package's tests%s", name.kind, name.ident.Name, advice)
 }
 
-func (reads *nameReads) testFileNames(file *ast.File, decl ast.Decl) []declaredName {
+func (reads *nameReads) testFileNames(wasmExported map[*ast.FuncDecl]bool, decl ast.Decl) []declaredName {
 	switch typed := decl.(type) {
 	case *ast.FuncDecl:
-		return reads.funcName(file, typed)
+		return reads.funcName(wasmExported, typed)
 	case *ast.GenDecl:
 		return reads.genDeclNames(typed)
 	default:
@@ -762,8 +768,8 @@ func (reads *nameReads) testFileNames(file *ast.File, decl ast.Decl) []declaredN
 // Methods are left out, since a method can satisfy an interface without
 // being called by name, and so are the functions go runs by name and the
 // //go:wasmexport functions the wasm host calls.
-func (reads *nameReads) funcName(file *ast.File, funcDecl *ast.FuncDecl) []declaredName {
-	if funcDecl.Recv != nil || calledByGo(funcDecl.Name.Name) || wasmExported(file, funcDecl) {
+func (reads *nameReads) funcName(wasmExported map[*ast.FuncDecl]bool, funcDecl *ast.FuncDecl) []declaredName {
+	if funcDecl.Recv != nil || calledByGo(funcDecl.Name.Name) || wasmExported[funcDecl] {
 		return nil
 	}
 
@@ -1042,25 +1048,42 @@ func calledByGo(name string) bool {
 	return name == "init" || hasGoTestPrefix(name, testPrefix, benchmarkPrefix, fuzzPrefix, examplePrefix)
 }
 
-// wasmExported looks past the doc comment because cmd/compile clears
-// directives only when a declaration ends, so one anywhere after the previous
-// declaration applies to the func, blank line or not. It matches by prefix, as the noder
-// does, because the directive carries the export name, which need not match
-// the Go name.
-func wasmExported(file *ast.File, funcDecl *ast.FuncDecl) bool {
+// wasmExports gives the functions a //go:wasmexport directive applies to,
+// in one walk over the file. cmd/compile clears directives only when a
+// declaration ends, so one anywhere after the previous declaration applies
+// to the func, blank line or not.
+func wasmExports(file *ast.File) map[*ast.FuncDecl]bool {
+	directives := wasmExportGroups(file)
+	exported := make(map[*ast.FuncDecl]bool)
 	after := file.Name.End()
 
 	for _, decl := range file.Decls {
-		if decl == funcDecl {
-			break
+		next, _ := slices.BinarySearch(directives, after+1)
+		if funcDecl, isFunc := decl.(*ast.FuncDecl); isFunc && next < len(directives) && directives[next] < funcDecl.Pos() {
+			exported[funcDecl] = true
 		}
 
 		after = decl.End()
 	}
 
-	return slices.ContainsFunc(file.Comments, func(group *ast.CommentGroup) bool {
-		return slices.ContainsFunc(group.List, func(comment *ast.Comment) bool {
-			return comment.Pos() > after && comment.Pos() < funcDecl.Pos() && strings.HasPrefix(comment.Text, "//go:wasmexport ")
-		})
-	})
+	return exported
+}
+
+// wasmExportGroups gives, in source order, the start of each comment group
+// holding a directive. A group holds no token, so it sits wholly inside one
+// declaration or wholly between two, and its start places every directive in
+// it. It matches by prefix, as the noder does, because the directive carries
+// the export name, which need not match the Go name.
+func wasmExportGroups(file *ast.File) []token.Pos {
+	var starts []token.Pos
+
+	for _, group := range file.Comments {
+		if slices.ContainsFunc(group.List, func(comment *ast.Comment) bool {
+			return strings.HasPrefix(comment.Text, "//go:wasmexport ")
+		}) {
+			starts = append(starts, group.Pos())
+		}
+	}
+
+	return starts
 }

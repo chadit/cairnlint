@@ -249,11 +249,12 @@ func TestHook(t *testing.T) { hook.SetHook() }
 	}
 }
 
-// TestUnreadNameVetOverlayExtensionlessAsm covers go vet -overlay backing a
-// .s file with a replacement that has no extension. The vet config lists it
-// under that name, so nothing shows it is assembly that reads const_stride.
-// The float ratio has no assembly symbol, so its report proves the pass ran.
-func TestUnreadNameVetOverlayExtensionlessAsm(t *testing.T) {
+// TestUnreadNameVetOverlayRenamedAsm covers go vet -overlay backing a .s file
+// with a replacement that has no extension or a .h one. The vet config lists
+// it under that name and go build assembles it, so nothing shows it is
+// assembly that reads const_stride. The float ratio has no assembly symbol,
+// so its report proves the pass ran.
+func TestUnreadNameVetOverlayRenamedAsm(t *testing.T) {
 	t.Parallel()
 
 	const asmFile = "stride.s"
@@ -263,14 +264,20 @@ func TestUnreadNameVetOverlayExtensionlessAsm(t *testing.T) {
 		asmFile:     "#include \"textflag.h\"\n",
 	})
 
-	replacement := filepath.Join(t.TempDir(), "stride")
-	if err := os.WriteFile(replacement, []byte("#define STRIDE const_stride\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	for _, replacementName := range []string{"stride", "stride.h"} {
+		t.Run(replacementName, func(t *testing.T) {
+			t.Parallel()
 
-	run := vetWithOverlay(t, root, asmFile, replacement)
-	if strings.Contains(run.stderr, "constant stride") || !strings.Contains(run.stderr, "constant ratio is never read") {
-		t.Errorf("want ratio reported and stride kept, exit code %d; stderr:\n%s", run.code, run.stderr)
+			replacement := filepath.Join(t.TempDir(), replacementName)
+			if err := os.WriteFile(replacement, []byte("#define STRIDE const_stride\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			run := vetWithOverlay(t, root, asmFile, replacement)
+			if strings.Contains(run.stderr, "constant stride") || !strings.Contains(run.stderr, "constant ratio is never read") {
+				t.Errorf("want ratio reported and stride kept, exit code %d; stderr:\n%s", run.code, run.stderr)
+			}
+		})
 	}
 }
 

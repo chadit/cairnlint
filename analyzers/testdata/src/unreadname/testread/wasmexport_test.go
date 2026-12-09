@@ -17,3 +17,13 @@ func testExport(a int32, b int64) int64 {
 func spacedExport() int32 {
 	return 1
 }
+
+// Flagged: the directive ends with the const declaration it sits on, so it
+// leaves strayHelper unexported.
+//
+//go:wasmexport strayExport
+const strayLimit = 1
+
+func strayHelper() int32 { // want `^func strayHelper in a _test\.go file is never read by the package's tests; delete it$`
+	return strayLimit
+}
