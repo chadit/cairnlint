@@ -17,3 +17,9 @@ func payloadValue() payloadRow {
 
 	return row
 }
+
+// payloadPointer keeps its literal for the reason payloadValue does: row
+// points at a payload, whose Value is a Phase outside linux.
+func payloadPointer(row *payload) {
+	row.Value = "label-ready"
+}

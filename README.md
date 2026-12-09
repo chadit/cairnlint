@@ -625,8 +625,9 @@ Only untyped constants qualify when the type of the literal or its destination
 can change between builds. This includes parameter types, composite-literal
 elements and fields, promoted fields a key selects included, and map index
 keys. For assignments and `==` or `!=` comparisons, the analyzer also checks
-names used by the target or the other operand, and the embedded fields a
-selector there passes through. It checks an explicit conversion only by the type
+names used by the target or the other operand. For a selector there, it checks
+the receiver's type, even through a pointer, and the embedded fields the
+selector passes through. It checks an explicit conversion only by the type
 it converts to, a `make` or `new` call only by its type argument, and a call to
 a non-generic function only by its callee and result type. It follows declared
 types, including the source type of a defined type. It treats imported aliases
@@ -641,7 +642,10 @@ replacement. The same restriction applies when the callee's type or a name
 the callee uses can change between builds, including when a call returns the
 function being called. For function literals, only the signature is checked.
 If another argument uses a build-dependent name, only untyped constants
-qualify for an inferred type parameter or a `min` or `max` operand.
+qualify for an inferred type parameter or a `min` or `max` operand. For an
+inferred type parameter, that argument counts only when it infers the same type
+parameter, or one that a constraint such as `S ~[]E` ties to it. A `min` or
+`max` operand still counts every other operand.
 
 An `==` or `!=` comparison with an untyped constant accepts a constant of any
 string type. If no constant fits the literal's own type, an explicit conversion

@@ -53,3 +53,12 @@ func countMadeNow() int {
 
 	return len(counts)
 }
+
+// emitPair infers A and B apart, since no constraint ties them together.
+func emitPair[A, B any](first A, second B) {}
+
+// emitPairNow reports: dispatchWorkers differs by build, yet it only fills B,
+// and Go infers A from the literal alone.
+func emitPairNow() {
+	emitPair("dispatch-ready", dispatchWorkers) // want `string literal "dispatch-ready" duplicates constant dispatchReady`
+}
