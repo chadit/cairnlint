@@ -181,3 +181,15 @@ func readyRecordAt() record {
 func pendingRecord() record {
 	return record{Name: "label-pending"} // want `string literal "label-pending" duplicates constant labelPending`
 }
+
+// names is labelNames under another name, so its elements are Phases outside
+// linux as well. readyNames keeps its literal for the reason readyRec does.
+type names labelNames
+
+func readyNames() names {
+	return names{"label-ready"}
+}
+
+func pendingNames() names {
+	return names{"label-pending"} // want `string literal "label-pending" duplicates constant labelPending`
+}

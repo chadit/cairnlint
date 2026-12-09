@@ -19,7 +19,10 @@ func pickLabel() Phase {
 	return label
 }
 
-// labelTally and labelSink take Phases outside linux.
+// labelTally and labelSink take Phases outside linux, and labelNames holds
+// them.
 type labelTally map[Phase]int
 
 type labelSink func(Phase)
+
+type labelNames []Phase

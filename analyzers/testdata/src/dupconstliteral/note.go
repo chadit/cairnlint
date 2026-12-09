@@ -68,3 +68,39 @@ func noteBatch[T ~[]Note]() T {
 func nameBatch[T ~[]string]() T {
 	return T{"note-ready"} // want `string literal "note-ready" duplicates constant noteReady`
 }
+
+// noteCount keeps its literal: M's keys are Notes, which noteReady does not
+// fit outside linux. nameCount reports, since its keys are strings in every
+// build.
+func noteCount[M ~map[Note]int](counts M) {
+	counts["note-ready"]++
+}
+
+func nameCount[M ~map[string]int](counts M) {
+	counts["note-ready"]++ // want `string literal "note-ready" duplicates constant noteReady`
+}
+
+// notesOrInts and notesOrBytes share only ~[]Note, so sharedNoteBatch's T
+// holds Notes and keeps its literal for the reason noteBatch does. The
+// string-element pair leaves T holding strings, so sharedNameBatch reports.
+type notesOrInts interface{ ~[]Note | ~[]int }
+
+type notesOrBytes interface{ ~[]Note | ~[]byte }
+
+func sharedNoteBatch[T interface {
+	notesOrInts
+	notesOrBytes
+}]() T {
+	return T{"note-ready"}
+}
+
+type namesOrInts interface{ ~[]string | ~[]int }
+
+type namesOrBytes interface{ ~[]string | ~[]byte }
+
+func sharedNameBatch[T interface {
+	namesOrInts
+	namesOrBytes
+}]() T {
+	return T{"note-ready"} // want `string literal "note-ready" duplicates constant noteReady`
+}
