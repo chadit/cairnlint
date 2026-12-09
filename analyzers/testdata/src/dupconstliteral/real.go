@@ -17,6 +17,13 @@ const (
 	realLetter    = string(rune(float32(66)))
 )
 
+// A complex64 has float32 parts and a complex128 float64 parts, so
+// complexMark and wideComplexMark move by one letter between builds too.
+const (
+	complexMark     = string(rune(real(dep.Complex(16777223)) - 16777152))
+	wideComplexMark = string(rune(real(dep.WideComplex(16777225)) - 16777152))
+)
+
 // isRealMark, isWideMark, and isLocalRealMark keep their literals: outside
 // linux, the constants hold "A", "D", and "E".
 func isRealMark(mark string) bool {
@@ -33,4 +40,14 @@ func isLocalRealMark(mark string) bool {
 
 func isRealLetter(mark string) bool {
 	return mark == "B" // want `string literal "B" duplicates constant realLetter`
+}
+
+// isComplexMark and isWideComplexMark keep their literals: outside linux,
+// the constants hold "G" and "H".
+func isComplexMark(mark string) bool {
+	return mark == "H"
+}
+
+func isWideComplexMark(mark string) bool {
+	return mark == "I"
 }
