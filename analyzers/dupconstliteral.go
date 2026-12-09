@@ -242,10 +242,9 @@ func (dc *dupConstChecker) stringConstsByValue() map[string][]*types.Const {
 
 // fixed reports whether named holds one value and type in every build that
 // compiles its file. A declared type or initializer that reads runtime.GOOS,
-// the word size, an array's length, or a type another build can declare
-// differently, such as an alias another package declares, breaks that, so a
-// matching literal may differ or fail to compile elsewhere. Results are
-// cached because constants chain.
+// the word size, an array's length, or a type another build declares, an
+// imported alias included, breaks that, so a matching literal may differ or
+// fail to compile elsewhere. Results are cached because constants chain.
 func (dc *dupConstChecker) fixed(named *types.Const) bool {
 	if known, seen := dc.fixedConsts[named]; seen {
 		return known
@@ -285,7 +284,7 @@ func (dc *dupConstChecker) fixedNode(node ast.Node) bool {
 		return true
 	}
 
-	if wordSized(dc.pass.TypesInfo.TypeOf(expr)) || arrayLength(dc.pass.TypesInfo, expr) {
+	if wordSized(dc.pass.TypesInfo.TypeOf(expr)) || arrayLength(dc.pass.TypesInfo, expr) || dc.importedComplement(expr) {
 		return false
 	}
 
@@ -304,6 +303,30 @@ func (dc *dupConstChecker) fixedNode(node ast.Node) bool {
 	}
 
 	return named.Pkg() == dc.pass.Pkg && dc.buildsWith(named.Pos(), ident.Pos()) && dc.fixed(named)
+}
+
+// importedComplement reports whether expr is ^x on a type that another
+// package defines, directly or through this package's aliases and
+// definitions. ^ sets every bit the type has, and the pass sees one build's
+// width, so ^dep.Mask(0) is 0xFF for a uint8 Mask and 0xFFFF for a uint16.
+func (dc *dupConstChecker) importedComplement(expr ast.Expr) bool {
+	unary, isUnary := expr.(*ast.UnaryExpr)
+	if !isUnary || unary.Op != token.XOR {
+		return false
+	}
+
+	for typ := dc.pass.TypesInfo.TypeOf(unary.X); typ != nil; typ = dc.definedFrom(typ) {
+		named, hasName := typ.(interface{ Obj() *types.TypeName })
+		if !hasName {
+			return false
+		}
+
+		if pkg := named.Obj().Pkg(); pkg != nil && pkg != dc.pass.Pkg {
+			return true
+		}
+	}
+
+	return false
 }
 
 // typeBuildsWith follows aliases and local type definitions. Each local name
@@ -860,12 +883,30 @@ func (dc *dupConstChecker) narrowerLiteral(node ast.Node) bool {
 
 	litType := compositeType(dc.pass.TypesInfo, lit)
 
-	// One struct declares all its fields in one place, so the first field's
-	// file stands for every field's, keyed or by position.
+	// One struct declares all its own fields in one place, so the first
+	// field's file stands for every field set by position. A key can select a
+	// promoted field, which the embedded type declares, so keys are checked too.
 	fields, isStruct := commonUnder(litType).(*types.Struct)
 	fieldsElsewhere := isStruct && fields.NumFields() > 0 && !dc.buildsWith(fields.Field(0).Pos(), lit.Pos())
 
-	return fieldsElsewhere || !dc.typeBuildsWith(litType, lit.Pos())
+	return fieldsElsewhere || dc.keyedFieldElsewhere(lit) || !dc.typeBuildsWith(litType, lit.Pos())
+}
+
+// keyedFieldElsewhere reports whether a key of lit selects a struct field
+// declared in a file some build of lit leaves out, as wrapper{Name: ...}
+// does when Name is promoted from an embedded type another file declares.
+func (dc *dupConstChecker) keyedFieldElsewhere(lit *ast.CompositeLit) bool {
+	return slices.ContainsFunc(lit.Elts, func(elt ast.Expr) bool {
+		keyValue, isKeyed := elt.(*ast.KeyValueExpr)
+		if !isKeyed {
+			return false
+		}
+
+		key, _ := keyValue.Key.(*ast.Ident)
+		field, isField := dc.pass.TypesInfo.ObjectOf(key).(*types.Var)
+
+		return isField && field.IsField() && !dc.buildsWith(field.Pos(), lit.Pos())
+	})
 }
 
 // compositeType returns the type lit builds. An elided &T{} records *T, so a
