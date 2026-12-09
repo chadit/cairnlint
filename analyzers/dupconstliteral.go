@@ -382,10 +382,19 @@ func (dc *dupConstChecker) typeBuildsWith(typ types.Type, use token.Pos) bool {
 }
 
 // layoutBuildsWith asks more than typeBuildsWith: an imported defined type
-// keeps its identity in every build, but not its underlying type, so
-// dep.Names can be []string in one build and []Word in another. Every name in
-// the chain must come from a file in each build of use.
+// keeps its identity across builds but not its underlying type, so dep.Names
+// can be []string in one and []Word in another. Every name in the chain must
+// come from a file in each build of use. A type parameter takes its
+// constraint's layout, as T in [T dep.Names] does.
 func (dc *dupConstChecker) layoutBuildsWith(typ types.Type, use token.Pos) bool {
+	if typeParam, isTypeParam := types.Unalias(typ).(*types.TypeParam); isTypeParam {
+		bound := typeParam.Constraint()
+		set := typeSetOf(bound, map[types.Type]typeSet{})
+		elsewhere := func(term typeTerm) bool { return !dc.layoutBuildsWith(term.typ, use) }
+
+		return dc.layoutBuildsWith(bound, use) && !slices.ContainsFunc(set.terms, elsewhere)
+	}
+
 	return dc.everyTypeName(typ, func(name *types.TypeName) bool {
 		return dc.nameBuildsWith(name, use) && dc.buildsWith(name.Pos(), use)
 	})
@@ -1458,13 +1467,13 @@ func isTypedConst(named *types.Const) bool {
 	return !isUntyped(named.Type())
 }
 
-// sharedWith reports whether expr's own type, and every name expr reads, come
+// sharedWith reports whether expr's type layout, and every name expr reads, come
 // from files in each build that compiles use's file, another package's judged
 // by file name, the one build constraint export data keeps. A name declared in
 // a swapped-out file can differ elsewhere. A value index picks an element
 // without deciding its type, so its names are skipped.
 func (dc *dupConstChecker) sharedWith(expr ast.Expr, use token.Pos) bool {
-	return dc.typeBuildsWith(dc.pass.TypesInfo.TypeOf(expr), use) && dc.namesSharedWith(expr, use, make(map[*types.Var]bool))
+	return dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(expr), use) && dc.namesSharedWith(expr, use, make(map[*types.Var]bool))
 }
 
 func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced map[*types.Var]bool) bool {
@@ -1500,7 +1509,7 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 				return shared
 			}
 
-			shared = shared && dc.typeBuildsWith(dc.pass.TypesInfo.TypeOf(typed), use) &&
+			shared = shared && dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(typed), use) &&
 				dc.namesSharedWith(typed.Fun, use, traced)
 
 			return false
@@ -1538,18 +1547,18 @@ func calleeDecidesType(info *types.Info, call *ast.CallExpr) bool {
 	return !info.Types[call.Fun].IsBuiltin() && !generic
 }
 
-// nameSharedWith reports whether ident's declaration, and the type it declares
-// ident with, build with use's file. Another package's declaration is judged
-// by its file name, the one build constraint export data keeps. A variable
-// declared without a type takes its type from its initializer, whose names
-// must build with use too. traced visits each variable once.
+// nameSharedWith reports whether ident's declaration, and its type's layout,
+// build with use's file. Another package's declaration is judged by its file
+// name, the one build constraint export data keeps. An index, append, or range
+// takes its element type from that layout. A variable declared without a type
+// takes its type from its initializer, whose names must build with use too.
 func (dc *dupConstChecker) nameSharedWith(ident *ast.Ident, use token.Pos, traced map[*types.Var]bool) bool {
 	object := dc.pass.TypesInfo.ObjectOf(ident)
 	if object == nil || object.Pkg() == nil {
 		return true
 	}
 
-	if !dc.buildsWith(object.Pos(), use) || !dc.typeBuildsWith(object.Type(), use) {
+	if !dc.buildsWith(object.Pos(), use) || !dc.layoutBuildsWith(object.Type(), use) {
 		return false
 	}
 
