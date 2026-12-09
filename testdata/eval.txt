@@ -221,7 +221,12 @@ flag dupconstliteral/dispatch.go:248 dupconstliteral
 flag dupconstliteral/dispatch.go:260 paramlimit
 flag dupconstliteral/dispatch.go:265 paramlimit
 flag dupconstliteral/dispatch.go:272 dupconstliteral
+flag dupconstliteral/dispatch.go:298 agentstubbody
 flag dupconstliteral/dispatch.go:30 agentstubbody
+flag dupconstliteral/dispatch.go:304 dupconstliteral
+flag dupconstliteral/dispatch.go:308 dupconstliteral
+flag dupconstliteral/dispatch.go:310 dupconstliteral
+flag dupconstliteral/dispatch.go:323 dupconstliteral
 flag dupconstliteral/dispatch.go:44 dupconstliteral
 flag dupconstliteral/dispatch.go:52 dupconstliteral
 flag dupconstliteral/dispatch.go:58 agentstubbody
@@ -819,6 +824,9 @@ quiet dupconstliteral/dispatch.go:180 dupconstliteral
 quiet dupconstliteral/dispatch.go:196 dupconstliteral
 quiet dupconstliteral/dispatch.go:232 dupconstliteral
 quiet dupconstliteral/dispatch.go:254 dupconstliteral
+quiet dupconstliteral/dispatch.go:283 dupconstliteral
+quiet dupconstliteral/dispatch.go:315 dupconstliteral
+quiet dupconstliteral/dispatch.go:319 dupconstliteral
 quiet dupconstliteral/slotdigit.go:9 dupconstliteral
 quiet dupconstliteral/shadow.go:15 dupconstliteral
 quiet dupconstliteral/conversion.go:54 dupconstliteral

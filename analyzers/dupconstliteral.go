@@ -79,15 +79,17 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 		}
 
 		conversion := conversionTarget(pass.TypesInfo, node)
-		untypedOnly := inferredInterfaceArgs(pass.TypesInfo, node)
 		narrower := checker.narrowerValues(node)
 		sources := typeSources(pass.TypesInfo, node, stack)
-		deciders := typeDeciders(pass.TypesInfo, node)
+		deciders, untypedOnly := checker.typeDeciders(node)
 		slots := slotTypes(pass.TypesInfo, node)
 
 		for _, expr := range valueOperands(node) {
 			narrowerSlot := !checker.typeBuildsWith(slots[expr], expr.Pos())
-			checker.report(expr, sources[expr], deciders[expr], conversion, untypedOnly[expr] || narrower[expr] || narrowerSlot)
+			checker.report(expr, replacementContext{
+				source: sources[expr], deciders: deciders[expr], conversion: conversion,
+				untypedOnly: untypedOnly[expr] || narrower[expr] || narrowerSlot,
+			})
 		}
 
 		return true
@@ -127,6 +129,14 @@ type dupConstChecker struct {
 func constInitializers(pass *analysis.Pass, insp *inspector.Inspector) map[*types.Const]ast.Expr {
 	initializers := make(map[*types.Const]ast.Expr)
 
+	record := func(names []*ast.Ident, values []ast.Expr) {
+		for index, name := range names {
+			if named, isConst := pass.TypesInfo.Defs[name].(*types.Const); isConst && index < len(values) {
+				initializers[named] = values[index]
+			}
+		}
+	}
+
 	insp.Preorder([]ast.Node{(*ast.GenDecl)(nil)}, func(node ast.Node) {
 		decl, isDecl := node.(*ast.GenDecl)
 		if !isDecl || decl.Tok != token.CONST {
@@ -145,7 +155,7 @@ func constInitializers(pass *analysis.Pass, insp *inspector.Inspector) map[*type
 				values = valueSpec.Values
 			}
 
-			recordInitializers(pass.TypesInfo, valueSpec.Names, values, initializers)
+			record(valueSpec.Names, values)
 		}
 	})
 
@@ -173,14 +183,6 @@ func typeDefinitions(info *types.Info, insp *inspector.Inspector) map[*types.Typ
 	return definitions
 }
 
-func recordInitializers(info *types.Info, names []*ast.Ident, values []ast.Expr, initializers map[*types.Const]ast.Expr) {
-	for index, name := range names {
-		if named, isConst := info.Defs[name].(*types.Const); isConst && index < len(values) {
-			initializers[named] = values[index]
-		}
-	}
-}
-
 // inferredSource is the expression a variable declared without a type takes
 // its type from. result picks which of value's results the variable takes when
 // value fills several targets, and ranged marks a range clause's expression,
@@ -199,39 +201,35 @@ func inferredVarSources(info *types.Info, insp *inspector.Inspector) map[*types.
 	sources := make(map[*types.Var]inferredSource)
 	nodeFilter := []ast.Node{(*ast.AssignStmt)(nil), (*ast.ValueSpec)(nil), (*ast.RangeStmt)(nil)}
 
+	// One call or range expression can supply multiple variables.
+	record := func(targets, values []ast.Expr, ranged bool) {
+		for index, target := range targets {
+			ident, _ := target.(*ast.Ident)
+			if variable, isVar := info.Defs[ident].(*types.Var); isVar {
+				valueIndex := min(index, len(values)-1)
+				sources[variable] = inferredSource{value: values[valueIndex], result: index - valueIndex, ranged: ranged}
+			}
+		}
+	}
+
 	insp.Preorder(nodeFilter, func(node ast.Node) {
 		switch typed := node.(type) {
 		case *ast.AssignStmt:
 			if typed.Tok == token.DEFINE {
-				recordInferred(info, typed.Lhs, typed.Rhs, false, sources)
+				record(typed.Lhs, typed.Rhs, false)
 			}
 		case *ast.ValueSpec:
 			if typed.Type == nil {
-				recordInferred(info, typed.Names, typed.Values, false, sources)
+				record(identsAsExprs(typed.Names), typed.Values, false)
 			}
 		case *ast.RangeStmt:
 			if typed.Tok == token.DEFINE {
-				recordInferred(info, []ast.Expr{typed.Key, typed.Value}, []ast.Expr{typed.X}, true, sources)
+				record([]ast.Expr{typed.Key, typed.Value}, []ast.Expr{typed.X}, true)
 			}
 		}
 	})
 
 	return sources
-}
-
-// recordInferred maps each variable targets declare to the value it takes its
-// type from. A single call, comma-ok read, or range expression fills every
-// target, so the index stops at the last value, and a target's distance past
-// it picks its result. A target := redeclares is left out, since it keeps the
-// type of its first declaration.
-func recordInferred[Target ast.Expr](info *types.Info, targets []Target, values []ast.Expr, ranged bool, sources map[*types.Var]inferredSource) {
-	for index, target := range targets {
-		ident, _ := ast.Expr(target).(*ast.Ident)
-		if variable, isVar := info.Defs[ident].(*types.Var); isVar {
-			valueIndex := min(index, len(values)-1)
-			sources[variable] = inferredSource{value: values[valueIndex], result: index - valueIndex, ranged: ranged}
-		}
-	}
 }
 
 // stringConstsByValue maps each string value to the constants this package's
@@ -240,7 +238,7 @@ func recordInferred[Target ast.Expr](info *types.Info, targets []Target, values 
 // constant a test file declares is left out: the test build of the package
 // would otherwise let it claim a value the production code owns.
 func (dc *dupConstChecker) stringConstsByValue() map[string][]*types.Const {
-	byValue := make(map[string][]*types.Const)
+	byValue := make(map[string][]*types.Const, len(dc.initializers))
 
 	for ident, object := range dc.pass.TypesInfo.Defs {
 		strConst, isConst := object.(*types.Const)
@@ -896,17 +894,17 @@ func collectionSources(info *types.Info, call *ast.CallExpr) map[ast.Expr]ast.Ex
 // decide its own: the callee, which sets the parameter types, and every
 // operand of min or max, which share one type. An argument filling a type
 // parameter the call infers takes the callee and what inference reads (see
-// inferenceInputs). duplicateOf checks them once a typed constant could match.
-func typeDeciders(info *types.Info, node ast.Node) map[ast.Expr][]ast.Expr {
+// inferenceInputs). The second map marks arguments requiring an untyped constant.
+func (dc *dupConstChecker) typeDeciders(node ast.Node) (map[ast.Expr][]ast.Expr, map[ast.Expr]bool) {
 	call, isCall := node.(*ast.CallExpr)
 	if !isCall {
-		return nil
+		return nil, nil
 	}
 
 	callee := []ast.Expr{call.Fun}
 	everyOperand := append([]ast.Expr{call.Fun}, call.Args...)
-	jointlyTyped := isBuiltinMinMax(info, call)
-	inferenceArgs := inferenceInputs(info, call)
+	jointlyTyped := isBuiltinMinMax(dc.pass.TypesInfo, call)
+	inferenceArgs, untypedOnly := dc.inferenceInputs(call)
 	deciders := make(map[ast.Expr][]ast.Expr, len(call.Args))
 
 	for _, arg := range call.Args {
@@ -922,7 +920,41 @@ func typeDeciders(info *types.Info, node ast.Node) map[ast.Expr][]ast.Expr {
 		}
 	}
 
-	return deciders
+	return deciders, untypedOnly
+}
+
+// varyingCallbackGroups includes every type argument of a callback whose
+// definition can change across builds. Even an argument unused in this
+// build can decide the type of a literal elsewhere.
+func (dc *dupConstChecker) varyingCallbackGroups(call genericCall, groups inferenceGroups) map[int]bool {
+	var typeArgs []types.Type
+
+	for index, arg := range call.args {
+		if ident, ok := ast.Unparen(arg.expr).(*ast.Ident); ok && dc.pass.TypesInfo.Uses[ident] == types.Universe.Lookup("nil") {
+			continue
+		}
+
+		param := call.param(index)
+
+		applied, hasArgs := param.(interface{ TypeArgs() *types.TypeList })
+		if !hasArgs || applied.TypeArgs().Len() == 0 {
+			continue
+		}
+
+		if _, callback := param.Underlying().(*types.Signature); callback && !dc.layoutBuildsWith(param, call.expr.Pos()) {
+			typeArgs = slices.AppendSeq(typeArgs, applied.TypeArgs().Types())
+		}
+	}
+
+	varying := make(map[int]bool)
+
+	for _, arg := range typeArgs {
+		for _, group := range groupsNamed(arg, groups) {
+			varying[group] = true
+		}
+	}
+
+	return varying
 }
 
 // inferenceInputs maps each argument of call that fills an inferred type
@@ -931,61 +963,78 @@ func typeDeciders(info *types.Info, node ast.Node) map[ast.Expr][]ast.Expr {
 // call stays linear. Go infers each group from its own arguments, so
 // emitPair("dispatch-ready", dispatchWorkers) on emitPair[A, B any] takes A
 // from the literal alone.
-func inferenceInputs(info *types.Info, call *ast.CallExpr) map[ast.Expr][]ast.Expr {
+func (dc *dupConstChecker) inferenceInputs(call *ast.CallExpr) (map[ast.Expr][]ast.Expr, map[ast.Expr]bool) {
+	info := dc.pass.TypesInfo
 	ident, _ := calleeIdent(call.Fun)
 	generic, isFunc := info.Uses[ident].(*types.Func)
 	inferred := inferredTypeArgs(info, call)
 
 	if !isFunc || len(inferred) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	origin := generic.Origin().Signature()
-	spread := call.Ellipsis.IsValid()
-	args := signatureArgs(info, call)
-	groups, groupArgs := callGroups(info, call, origin)
+	binding := genericCall{expr: call, signature: origin, args: signatureArgs(info, call)}
+	groups, groupArgs, varying := dc.callGroups(binding)
 
 	groupInputs := make(map[int][]ast.Expr, len(groupArgs))
 	for group, members := range groupArgs {
-		walk := newDeciderWalk(info)
+		walk := dc.newDeciderWalk()
 		walk.add(call.Fun)
 		walk.args(members)
 		groupInputs[group] = walk.deciders
+		varying[group] = varying[group] || walk.varying
 	}
 
 	inputs := make(map[ast.Expr][]ast.Expr, len(inferred))
+	untypedOnly := make(map[ast.Expr]bool, len(inferred))
 
-	for index, arg := range args {
-		if _, fillsInferred := inferred[arg.expr]; !fillsInferred {
+	for index, arg := range binding.args {
+		typeArg, fillsInferred := inferred[arg.expr]
+		if !fillsInferred {
 			continue
 		}
 
-		typeParam, _ := paramType(origin, index, spread).(*types.TypeParam)
-		inputs[arg.expr] = groupInputs[groups[inferredParam{param: typeParam, owner: calleeOwner}]]
+		typeParam, _ := binding.param(index).(*types.TypeParam)
+		group := groups[inferredParam{param: typeParam, owner: calleeOwner}]
+		inputs[arg.expr] = groupInputs[group]
+		// Go rejects a typed constant when another operand infers an interface
+		// (Go issue 60933). A different callback definition can also change
+		// the inferred type, even when every operand stays the same.
+		untypedOnly[arg.expr] = types.IsInterface(typeArg) || varying[group]
 	}
 
-	return inputs
+	return inputs, untypedOnly
 }
 
-// callGroups returns the type parameter groups call binds to origin, its
-// callee's generic signature (see typeParamGroups), and the values
-// argsByGroup ties to each.
-func callGroups(info *types.Info, call *ast.CallExpr, origin *types.Signature) (map[inferredParam]int, map[int][]paramArg) {
-	spread := call.Ellipsis.IsValid()
-	args := signatureArgs(info, call)
-	groups := typeParamGroups(info, origin, args, spread)
+// genericCall pairs the uninstantiated signature with the arguments that
+// fill its parameters, accounting for method expressions and tuple results.
+type genericCall struct {
+	expr      *ast.CallExpr
+	signature *types.Signature
+	args      []paramArg
+}
 
-	return groups, argsByGroup(origin, groups, args, spread)
+func (call genericCall) param(index int) types.Type {
+	return paramType(call.signature, index, call.expr.Ellipsis.IsValid())
+}
+
+// callGroups returns the type parameter groups, their arguments, and the
+// groups whose callback definitions can vary between builds.
+func (dc *dupConstChecker) callGroups(call genericCall) (inferenceGroups, map[int][]paramArg, map[int]bool) {
+	groups := call.typeParamGroups(dc.pass.TypesInfo)
+
+	return groups, call.argsByGroup(groups), dc.varyingCallbackGroups(call, groups)
 }
 
 // argsByGroup maps each group of type parameters to the values filling a
 // parameter whose type names one of the callee's members, the values go/types
 // unifies when it infers that group.
-func argsByGroup(signature *types.Signature, groups map[inferredParam]int, args []paramArg, spread bool) map[int][]paramArg {
+func (call genericCall) argsByGroup(groups inferenceGroups) map[int][]paramArg {
 	byGroup := make(map[int][]paramArg)
 
-	for index, arg := range args {
-		for _, group := range groupsNamed(paramType(signature, index, spread), groups) {
+	for index, arg := range call.args {
+		for _, group := range groupsNamed(call.param(index), groups) {
 			byGroup[group] = append(byGroup[group], arg)
 		}
 	}
@@ -998,14 +1047,15 @@ func argsByGroup(signature *types.Signature, groups map[inferredParam]int, args 
 // multi-value call can fill the same group of the call around it, so reading
 // them again at each level would multiply the walk by the result count.
 type deciderWalk struct {
-	info     *types.Info
+	checker  *dupConstChecker
 	read     map[paramArg]bool
 	added    map[ast.Expr]bool
 	deciders []ast.Expr
+	varying  bool
 }
 
-func newDeciderWalk(info *types.Info) *deciderWalk {
-	return &deciderWalk{info: info, read: make(map[paramArg]bool), added: make(map[ast.Expr]bool)}
+func (dc *dupConstChecker) newDeciderWalk() *deciderWalk {
+	return &deciderWalk{checker: dc, read: make(map[paramArg]bool), added: make(map[ast.Expr]bool)}
 }
 
 func (walk *deciderWalk) add(exprs ...ast.Expr) {
@@ -1038,7 +1088,7 @@ func (walk *deciderWalk) args(args []paramArg) {
 
 // groupsNamed returns each group that typ names a member of, once. Typ is a
 // callee parameter type, so the type parameters it names are the callee's.
-func groupsNamed(typ types.Type, groups map[inferredParam]int) []int {
+func groupsNamed(typ types.Type, groups inferenceGroups) []int {
 	var named []int
 
 	for _, typeParam := range typeParamsIn(typ) {
@@ -1060,6 +1110,8 @@ type inferredParam struct {
 	owner int
 }
 
+type inferenceGroups map[inferredParam]int
+
 // calleeOwner marks an inferredParam the callee itself declares.
 const calleeOwner = -1
 
@@ -1079,15 +1131,15 @@ func ownedBy(owner int, typeParams []*types.TypeParam) []inferredParam {
 // other, as in [S ~[]E, E any], or when unification matches them. A type
 // parameter bound elsewhere, such as a generic method's receiver one, joins
 // nothing.
-func typeParamGroups(info *types.Info, signature *types.Signature, args []paramArg, spread bool) map[inferredParam]int {
-	bound := ownedBy(calleeOwner, slices.Collect(signature.TypeParams().TypeParams()))
+func (call genericCall) typeParamGroups(info *types.Info) inferenceGroups {
+	bound := ownedBy(calleeOwner, slices.Collect(call.signature.TypeParams().TypeParams()))
 
-	for index, arg := range args {
+	for index, arg := range call.args {
 		_, inferred := genericArgParams(info, arg.expr)
 		bound = append(bound, ownedBy(index, inferred)...)
 	}
 
-	groups := make(map[inferredParam]int, len(bound))
+	groups := make(inferenceGroups, len(bound))
 	for position, member := range bound {
 		groups[member] = position
 	}
@@ -1098,10 +1150,10 @@ func typeParamGroups(info *types.Info, signature *types.Signature, args []paramA
 		}
 	}
 
-	for index, arg := range args {
+	for index, arg := range call.args {
 		argSignature, inferred := genericArgParams(info, arg.expr)
 		if len(inferred) > 0 {
-			unifyGroups(groups, paramShape(paramType(signature, index, spread)), argSignature, index)
+			groups.unifyGroups(paramShape(call.param(index)), argSignature, index)
 		}
 	}
 
@@ -1110,7 +1162,9 @@ func typeParamGroups(info *types.Info, signature *types.Signature, args []paramA
 
 // genericArgParams returns the generic signature of the function arg names
 // and the type parameters the call leaves to infer for it, or nil when arg
-// names no generic function or instantiates it in full.
+// names no generic function or instantiates it in full. A method expression
+// such as Box.Convert takes its receiver as the first parameter, which the
+// method's declared signature leaves out.
 func genericArgParams(info *types.Info, arg ast.Expr) (*types.Signature, []*types.TypeParam) {
 	ident, explicit := calleeIdent(arg)
 
@@ -1120,8 +1174,11 @@ func genericArgParams(info *types.Info, arg ast.Expr) (*types.Signature, []*type
 	}
 
 	signature := generic.Origin().Signature()
-	typeParams := slices.Collect(signature.TypeParams().TypeParams())
+	if selection := methodExpr(info, arg); selection != nil {
+		signature, _ = selection.Type().(*types.Signature)
+	}
 
+	typeParams := slices.Collect(signature.TypeParams().TypeParams())
 	if explicit >= len(typeParams) {
 		return nil, nil
 	}
@@ -1129,12 +1186,30 @@ func genericArgParams(info *types.Info, arg ast.Expr) (*types.Signature, []*type
 	return signature, typeParams[explicit:]
 }
 
+// methodExpr returns the selection fun makes when it is a method expression,
+// type arguments aside, or nil.
+func methodExpr(info *types.Info, fun ast.Expr) *types.Selection {
+	stripped, _ := withoutTypeArgs(fun)
+
+	selector, isSelector := stripped.(*ast.SelectorExpr)
+	if !isSelector {
+		return nil
+	}
+
+	selection := info.Selections[selector]
+	if selection == nil || selection.Kind() != types.MethodExpr {
+		return nil
+	}
+
+	return selection
+}
+
 // unifyGroups joins the type parameter groups that unifying left, a callee
 // parameter type, with right, argument rightOwner's generic signature, would
 // match. Matching shapes pair up part by part, so func(A) B against convert's
 // func(T) U ties A to T and B to U only. A type parameter or a shape mismatch
 // joins every type parameter on both sides.
-func unifyGroups(groups map[inferredParam]int, left, right types.Type, rightOwner int) {
+func (groups inferenceGroups) unifyGroups(left, right types.Type, rightOwner int) {
 	left, right = types.Unalias(left), types.Unalias(right)
 	leftParts, rightParts := componentTypes(left), componentTypes(right)
 
@@ -1145,7 +1220,7 @@ func unifyGroups(groups map[inferredParam]int, left, right types.Type, rightOwne
 	}
 
 	for index := range leftParts {
-		unifyGroups(groups, leftParts[index], rightParts[index], rightOwner)
+		groups.unifyGroups(leftParts[index], rightParts[index], rightOwner)
 	}
 }
 
@@ -1161,11 +1236,10 @@ func paramShape(param types.Type) types.Type {
 	return param
 }
 
-// sameShape reports whether left and right are built the same way, so their
-// component types line up. A type parameter, interface, or union matches by
-// its type set rather than its structure, so it never has a shape to share.
-// Below the top level Go unifies exactly, so two defined types match only as
-// instances of one origin, and a defined type never matches a literal.
+// sameShape reports whether unification can pair the component types.
+// A type parameter, interface, or union matches by its type set. Below the
+// top level Go unifies exactly, so a defined type matches only another
+// instance of its origin.
 func sameShape(left, right types.Type) bool {
 	if setMatched(left) || setMatched(right) {
 		return false
@@ -1387,26 +1461,6 @@ func takesAnyString(call *ast.CallExpr) bool {
 	})
 }
 
-// inferredInterfaceArgs returns the arguments of call that fill a parameter
-// whose type parameter the call infers as an interface. Since Go 1.21 a typed
-// constant no longer matches an inferred interface (Go issue 60933), so
-// pair(x, Ready) fails where pair(x, "ready") compiles, and only an untyped
-// constant can stand in for such an argument.
-func inferredInterfaceArgs(info *types.Info, node ast.Node) map[ast.Expr]bool {
-	call, isCall := node.(*ast.CallExpr)
-	if !isCall {
-		return nil
-	}
-
-	untypedOnly := make(map[ast.Expr]bool)
-
-	for arg, typeArg := range inferredTypeArgs(info, call) {
-		untypedOnly[arg] = types.IsInterface(typeArg)
-	}
-
-	return untypedOnly
-}
-
 // inferredTypeArgs maps each argument of call that fills a parameter typed by
 // a type parameter the call infers to the type argument inferred for it.
 func inferredTypeArgs(info *types.Info, call *ast.CallExpr) map[ast.Expr]types.Type {
@@ -1419,7 +1473,7 @@ func inferredTypeArgs(info *types.Info, call *ast.CallExpr) map[ast.Expr]types.T
 	}
 
 	signature := generic.Origin().Signature()
-	typeArgs := make(map[ast.Expr]types.Type)
+	typeArgs := make(map[ast.Expr]types.Type, len(call.Args))
 
 	for index, arg := range signatureArgs(info, call) {
 		typeParam, isTypeParam := paramType(signature, index, call.Ellipsis.IsValid()).(*types.TypeParam)
@@ -1757,15 +1811,21 @@ func elementSlots(info *types.Info, lit *ast.CompositeLit) map[ast.Expr]types.Ty
 	slots := make(map[ast.Expr]types.Type, len(values))
 
 	for index, value := range values {
-		slots[value] = elementSlot(info, container, lit.Elts[index], index)
+		element := literalElement{expr: lit.Elts[index], index: index}
+		slots[value] = element.slot(info, container)
 	}
 
 	return slots
 }
 
-// elementSlot returns the type that element elt, at position index, fills in
-// a composite literal whose underlying type is container.
-func elementSlot(info *types.Info, container types.Type, elt ast.Expr, index int) types.Type {
+// literalElement keeps the position for a positional struct field and the
+// key for a keyed one.
+type literalElement struct {
+	expr  ast.Expr
+	index int
+}
+
+func (element literalElement) slot(info *types.Info, container types.Type) types.Type {
 	switch typed := container.(type) {
 	case *types.Slice:
 		return typed.Elem()
@@ -1774,16 +1834,16 @@ func elementSlot(info *types.Info, container types.Type, elt ast.Expr, index int
 	case *types.Map:
 		return typed.Elem()
 	case *types.Struct:
-		return fieldSlot(info, typed, elt, index)
+		return element.fieldSlot(info, typed)
 	}
 
 	return nil
 }
 
-// fieldSlot returns the type of the struct field elt sets, by its key when
+// fieldSlot returns the type of the struct field the element sets, by its key when
 // keyed and by its position otherwise.
-func fieldSlot(info *types.Info, fields *types.Struct, elt ast.Expr, index int) types.Type {
-	if keyValue, isKeyed := elt.(*ast.KeyValueExpr); isKeyed {
+func (element literalElement) fieldSlot(info *types.Info, fields *types.Struct) types.Type {
+	if keyValue, isKeyed := element.expr.(*ast.KeyValueExpr); isKeyed {
 		key, _ := keyValue.Key.(*ast.Ident)
 		field, isField := info.ObjectOf(key).(*types.Var)
 
@@ -1794,11 +1854,11 @@ func fieldSlot(info *types.Info, fields *types.Struct, elt ast.Expr, index int) 
 		return field.Type()
 	}
 
-	if index >= fields.NumFields() {
+	if element.index >= fields.NumFields() {
 		return nil
 	}
 
-	return fields.Field(index).Type()
+	return fields.Field(element.index).Type()
 }
 
 // mapKeySlot maps the key of a map index to the map's key type.
@@ -1877,10 +1937,7 @@ func signatureArgs(info *types.Info, call *ast.CallExpr) []paramArg {
 		}
 	}
 
-	fun, _ := withoutTypeArgs(call.Fun)
-	selector, isSelector := fun.(*ast.SelectorExpr)
-
-	if isSelector && info.Selections[selector] != nil && info.Selections[selector].Kind() == types.MethodExpr {
+	if methodExpr(info, call.Fun) != nil {
 		return filled[1:]
 	}
 
@@ -1914,18 +1971,22 @@ func isIdentNamed(expr ast.Expr, name string) bool {
 	return isIdent && ident.Name == name
 }
 
-// report flags expr when it is a string literal a constant already holds.
-// source is what typeSources mapped expr to, deciders is what typeDeciders
-// mapped expr to, conversion is what conversionTarget returned for the node
-// holding expr, and untypedOnly limits the match to untyped constants (see
-// inferredInterfaceArgs, slotTypes, and duplicateOf).
-func (dc *dupConstChecker) report(expr, source ast.Expr, deciders []ast.Expr, conversion types.Type, untypedOnly bool) {
+// replacementContext records how the surrounding expression determines which
+// constants can replace a literal.
+type replacementContext struct {
+	source      ast.Expr
+	conversion  types.Type
+	deciders    []ast.Expr
+	untypedOnly bool
+}
+
+func (dc *dupConstChecker) report(expr ast.Expr, context replacementContext) {
 	lit, isLit := ast.Unparen(expr).(*ast.BasicLit)
 	if !isLit || lit.Kind != token.STRING {
 		return
 	}
 
-	match := dc.duplicateOf(lit, source, deciders, conversion, untypedOnly)
+	match := dc.duplicateOf(lit, context)
 	if match == nil {
 		return
 	}
@@ -1939,7 +2000,7 @@ func (dc *dupConstChecker) report(expr, source ast.Expr, deciders []ast.Expr, co
 // conversion or copy takes one it converts from, which compiles to the same
 // value, so Label(Ready) replaces Label("ready") and []byte(Ready) replaces
 // []byte("ready").
-func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, source ast.Expr, deciders []ast.Expr, conversion types.Type, untypedOnly bool) *types.Const {
+func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, context replacementContext) *types.Const {
 	typeAndValue := dc.pass.TypesInfo.Types[lit]
 	if typeAndValue.Value == nil || typeAndValue.Value.Kind() != constant.String {
 		return nil
@@ -1958,8 +2019,8 @@ func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, source ast.Expr, decid
 			return expr != nil && !dc.sharedWith(expr, lit.Pos())
 		}
 
-		untypedOnly = untypedOnly || !dc.typeBuildsWith(typeAndValue.Type, lit.Pos()) ||
-			notShared(source) || slices.ContainsFunc(deciders, notShared)
+		untypedOnly := context.untypedOnly || !dc.typeBuildsWith(typeAndValue.Type, lit.Pos()) ||
+			notShared(context.source) || slices.ContainsFunc(context.deciders, notShared)
 		if untypedOnly {
 			sameValue = slices.DeleteFunc(slices.Clone(sameValue), isTypedConst)
 		}
@@ -1974,17 +2035,17 @@ func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, source ast.Expr, decid
 	// Only == and != leave a source untyped. Compared with an untyped constant,
 	// the literal stays untyped too, and that constant takes whatever string
 	// type the replacement has, so mode == Debug compiles for a Debug Mode.
-	comparedUntyped := source != nil && isUntyped(dc.pass.TypesInfo.TypeOf(source))
+	comparedUntyped := context.source != nil && isUntyped(dc.pass.TypesInfo.TypeOf(context.source))
 
 	match := dc.innermostFit(lit, sameValue, func(candidate types.Type) bool {
 		return comparedUntyped || types.AssignableTo(candidate, typeAndValue.Type)
 	})
-	if match != nil || conversion == nil {
+	if match != nil || context.conversion == nil {
 		return match
 	}
 
 	return dc.innermostFit(lit, sameValue, func(candidate types.Type) bool {
-		return types.ConvertibleTo(candidate, conversion)
+		return types.ConvertibleTo(candidate, context.conversion)
 	})
 }
 
@@ -2053,7 +2114,7 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 			// A call the walk reaches here has no single result to follow,
 			// since deciderWalk.args follows each result of f(g()) on its own, so
 			// every result counts.
-			callShared, decided := dc.callSharedWith(typed, everyResult, use, traced)
+			callShared, decided := dc.callSharedWith(inferredSource{value: typed, result: everyResult}, use, traced)
 			if !decided {
 				return shared
 			}
@@ -2083,14 +2144,19 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 // most calls, so string(label) is a string whatever label is, and a generic
 // result adds only the arguments it infers from. The second result is false
 // when a builtin like min takes the type from every argument.
-func (dc *dupConstChecker) callSharedWith(call *ast.CallExpr, result int, use token.Pos, traced map[*types.Var]bool) (bool, bool) {
-	deciders, decided := resultDeciders(dc.pass.TypesInfo, call, result)
-	if !decided {
+func (dc *dupConstChecker) callSharedWith(source inferredSource, use token.Pos, traced map[*types.Var]bool) (bool, bool) {
+	call, isCall := ast.Unparen(source.value).(*ast.CallExpr)
+	if !isCall {
 		return false, false
 	}
 
-	shared := dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(call), use) &&
-		!slices.ContainsFunc(deciders, func(decider ast.Expr) bool {
+	walk := dc.newDeciderWalk()
+	if !walk.result(call, source.result) {
+		return false, false
+	}
+
+	shared := !walk.varying && dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(call), use) &&
+		!slices.ContainsFunc(walk.deciders, func(decider ast.Expr) bool {
 			return !dc.namesSharedWith(decider, use, traced)
 		})
 
@@ -2150,22 +2216,10 @@ func writtenType(node ast.Node) ast.Expr {
 	return nil
 }
 
-// everyResult asks resultDeciders for the parts that decide any of a call's
+// everyResult asks deciderWalk for the parts that decide any of a call's
 // results, for a call with no single result to follow. It also marks a
 // paramArg that fills its parameter with its whole value.
 const everyResult = -1
-
-// resultDeciders returns the parts of call whose types decide its result type,
-// or false when a builtin takes it from every argument. Each call starts its
-// own deciderWalk, so a call result is read once per call here.
-func resultDeciders(info *types.Info, call *ast.CallExpr, result int) ([]ast.Expr, bool) {
-	walk := newDeciderWalk(info)
-	if !walk.result(call, result) {
-		return nil, false
-	}
-
-	return walk.deciders, true
-}
 
 // result adds the parts of call whose types decide its result type: the
 // callee when calleeDecidesType holds. A generic result adds what infers each
@@ -2173,7 +2227,8 @@ func resultDeciders(info *types.Info, call *ast.CallExpr, result int) ([]ast.Exp
 // reads name alone, and a multi-value call's result adds what decides that
 // result. It adds nothing before returning false for a builtin.
 func (walk *deciderWalk) result(call *ast.CallExpr, result int) bool {
-	if calleeDecidesType(walk.info, call) {
+	info := walk.checker.pass.TypesInfo
+	if calleeDecidesType(info, call) {
 		walk.add(call.Fun)
 
 		return true
@@ -2181,13 +2236,14 @@ func (walk *deciderWalk) result(call *ast.CallExpr, result int) bool {
 
 	ident, _ := calleeIdent(call.Fun)
 
-	generic, isFunc := walk.info.Uses[ident].(*types.Func)
+	generic, isFunc := info.Uses[ident].(*types.Func)
 	if !isFunc {
 		return false
 	}
 
 	origin := generic.Origin().Signature()
-	groups, groupArgs := callGroups(walk.info, call, origin)
+	binding := genericCall{expr: call, signature: origin, args: signatureArgs(info, call)}
+	groups, groupArgs, varying := walk.checker.callGroups(binding)
 
 	resultTypes := varTypes(origin.Results().Variables())
 	if result != everyResult {
@@ -2198,6 +2254,7 @@ func (walk *deciderWalk) result(call *ast.CallExpr, result int) bool {
 
 	for _, resultType := range resultTypes {
 		for _, group := range groupsNamed(resultType, groups) {
+			walk.varying = walk.varying || varying[group]
 			walk.args(groupArgs[group])
 		}
 	}
@@ -2209,7 +2266,7 @@ func (walk *deciderWalk) result(call *ast.CallExpr, result int) bool {
 // alone: a conversion's from the named type, a function's from its signature,
 // a generic one's too when its results name no type parameter the call
 // infers. A builtin like min takes its type from the arguments, and a generic
-// result like slices.Max's from those resultDeciders finds.
+// result like slices.Max's from those deciderWalk finds.
 func calleeDecidesType(info *types.Info, call *ast.CallExpr) bool {
 	fun := info.Types[call.Fun]
 	if fun.IsType() {
@@ -2342,10 +2399,8 @@ func (dc *dupConstChecker) initializerSharedWith(source inferredSource, use toke
 		return dc.operandSharedWith(source.value, use, traced)
 	}
 
-	if call, isCall := ast.Unparen(source.value).(*ast.CallExpr); isCall {
-		if shared, decided := dc.callSharedWith(call, source.result, use, traced); decided {
-			return shared
-		}
+	if shared, decided := dc.callSharedWith(source, use, traced); decided {
+		return shared
 	}
 
 	return dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(source.value), use) && dc.namesSharedWith(source.value, use, traced)

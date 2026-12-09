@@ -271,3 +271,54 @@ func gather[T any](first, second, third, fourth T) T {
 func spreadReadyNow(name string) bool {
 	return gather(spread(spread(spread(spread(spread(spread(spread(spread(spread(spread(spread(spread(spread(spread(spread(spread(name, name, name, name))))))))))))))))) == "dispatch-ready" // want `string literal "dispatch-ready" duplicates constant dispatchReady`
 }
+
+// applyBuilt infers A and B apart, unless the function passed as f ties them
+// through buildMapper, which each build defines its own way.
+func applyBuilt[A, B any](value A, fallback B, f buildMapper[A, B]) A { return value }
+
+// applyBuiltReady keeps its literal: in linux builds identity ties only A,
+// which takes a string from the literal, yet outside linux buildMapper's
+// func(A) B ties A to label, a Phase, which labelReady cannot fill.
+func applyBuiltReady() {
+	applyBuilt("label-ready", label, identity)
+}
+
+// convertBox has a generic method that a method expression passes on as a
+// function value, receiver first.
+type convertBox struct{}
+
+// convert leaves T and U apart, since T fills only the parameter.
+func (convertBox) convert[T, U any](value T) U {
+	var zero U
+
+	return zero
+}
+
+// applyMethod infers A and B apart, unless the function passed as f ties them.
+func applyMethod[A, B any](value A, fallback B, f func(convertBox, A) B) {}
+
+// methodReadyNow reports: convertBox.convert takes its receiver first, so its
+// T lines up with A and its U with B, and dispatchWorkers, declared per build,
+// fills only B.
+func methodReadyNow() {
+	applyMethod("dispatch-ready", dispatchWorkers, convertBox.convert) // want `string literal "dispatch-ready" duplicates constant dispatchReady`
+}
+
+func builtReplacements() {
+	applyBuilt("phase-stopped", label, identity) // want `string literal "phase-stopped" duplicates constant phaseStopped`
+	// An explicit A keeps its type in both builds.
+	applyBuilt[string]("dispatch-ready", dispatchReady, identity) // want `string literal "dispatch-ready" duplicates constant dispatchReady`
+}
+
+// Outside linux, the callback fixes the fallback's type to Mode.
+func builtModeFallback() {
+	applyBuilt(modeDebug, "label-ready", identity[Mode])
+}
+
+func builtResultReady() bool {
+	return applyBuilt("other", label, identity) == "label-ready"
+}
+
+func builtWithoutCallback() {
+	applyBuilt("dispatch-ready", dispatchReady, nil) // want `string literal "dispatch-ready" duplicates constant dispatchReady`
+}
