@@ -41,6 +41,7 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 		pass:         pass,
 		constraints:  constraintKeys(pass),
 		initializers: constInitializers(pass, insp),
+		typeDefs:     typeDefinitions(pass.TypesInfo, insp),
 		inferred:     inferredVarSources(pass.TypesInfo, insp),
 		fixedConsts:  make(map[*types.Const]bool),
 	}
@@ -105,6 +106,7 @@ type dupConstChecker struct {
 	byValue      map[string][]*types.Const
 	constraints  map[*token.File]string
 	initializers map[*types.Const]ast.Expr
+	typeDefs     map[*types.TypeName]ast.Expr
 	inferred     map[*types.Var]ast.Expr
 	fixedConsts  map[*types.Const]bool
 }
@@ -139,6 +141,27 @@ func constInitializers(pass *analysis.Pass, insp *inspector.Inspector) map[*type
 	})
 
 	return initializers
+}
+
+// typeDefinitions maps each defined type the package declares to the type
+// expression it is defined from. go/types keeps only the underlying type, so
+// type names labelNames would lose the name another build declares
+// differently.
+func typeDefinitions(info *types.Info, insp *inspector.Inspector) map[*types.TypeName]ast.Expr {
+	definitions := make(map[*types.TypeName]ast.Expr)
+
+	insp.Preorder([]ast.Node{(*ast.TypeSpec)(nil)}, func(node ast.Node) {
+		spec, isSpec := node.(*ast.TypeSpec)
+		if !isSpec || spec.Assign.IsValid() {
+			return
+		}
+
+		if typeName, isTypeName := info.Defs[spec.Name].(*types.TypeName); isTypeName {
+			definitions[typeName] = spec.Type
+		}
+	})
+
+	return definitions
 }
 
 func recordInitializers(info *types.Info, names []*ast.Ident, values []ast.Expr, initializers map[*types.Const]ast.Expr) {
@@ -283,12 +306,11 @@ func (dc *dupConstChecker) fixedNode(node ast.Node) bool {
 }
 
 // typeBuildsWith reports whether typ, when this package declares its name,
-// comes from a file in every build that compiles use's file. One build may
-// declare it as an alias and another as a defined type, which changes what
-// fits it. An alias is checked through each name in its chain, since another
-// build can swap any of them.
+// comes from a file in every build that compiles use's file. Another build
+// can declare any name in an alias chain differently, or the type a defined
+// type is defined from, as in type names labelNames, so each one is checked.
 func (dc *dupConstChecker) typeBuildsWith(typ types.Type, use token.Pos) bool {
-	for {
+	for typ != nil {
 		named, hasName := typ.(interface{ Obj() *types.TypeName })
 		if !hasName {
 			return true
@@ -299,13 +321,30 @@ func (dc *dupConstChecker) typeBuildsWith(typ types.Type, use token.Pos) bool {
 			return false
 		}
 
-		alias, isAlias := typ.(*types.Alias)
-		if !isAlias {
-			return true
+		typ = dc.definedFrom(typ)
+	}
+
+	return true
+}
+
+// definedFrom returns the type on the right of typ's declaration: an alias's
+// target, or the type a defined type is defined from, whose underlying type
+// it keeps. It is nil for another package's defined type, whose declaration
+// this pass cannot read.
+func (dc *dupConstChecker) definedFrom(typ types.Type) types.Type {
+	switch typed := typ.(type) {
+	case *types.Alias:
+		return typed.Rhs()
+	case *types.Named:
+		definition, declared := dc.typeDefs[typed.Obj()]
+		if !declared {
+			return nil
 		}
 
-		typ = alias.Rhs()
+		return dc.pass.TypesInfo.TypeOf(definition)
 	}
+
+	return nil
 }
 
 // wordSized reports whether typ is uint or uintptr at heart. Their size
@@ -815,7 +854,7 @@ func (dc *dupConstChecker) narrowerLiteral(node ast.Node) bool {
 
 	// One struct declares all its fields in one place, so the first field's
 	// file stands for every field's, keyed or by position.
-	fields, isStruct := compositeUnder(litType).(*types.Struct)
+	fields, isStruct := commonUnder(litType).(*types.Struct)
 	fieldsElsewhere := isStruct && fields.NumFields() > 0 && !dc.buildsWith(fields.Field(0).Pos(), lit.Pos())
 
 	return fieldsElsewhere || !dc.typeBuildsWith(litType, lit.Pos())
@@ -832,52 +871,145 @@ func compositeType(info *types.Info, lit *ast.CompositeLit) types.Type {
 	return litType
 }
 
-// compositeUnder returns the underlying type whose elements a composite
-// literal of type typ fills. A type parameter has none of its own, so, as the
-// Go checker does, it takes the one every type term of its constraint shares,
+// commonUnder returns the underlying type a composite literal of typ fills
+// and an index into typ reads. A type parameter has none of its own, so, as
+// the Go checker does, it takes the one every type in its type set shares,
 // such as []Note for T ~[]Note.
-func compositeUnder(typ types.Type) types.Type {
+func commonUnder(typ types.Type) types.Type {
 	typeParam, isTypeParam := types.Unalias(typ).(*types.TypeParam)
 	if !isTypeParam {
 		return underlyingOf(typ)
 	}
 
-	unders := termUnders(typeParam.Constraint())
-	if len(unders) == 0 {
+	terms, restricted := typeSetTerms(typeParam.Constraint())
+	if !restricted || len(terms) == 0 {
 		return nil
 	}
 
-	differs := func(under types.Type) bool { return !types.Identical(under, unders[0]) }
-	if slices.ContainsFunc(unders, differs) {
+	first := terms[0].typ.Underlying()
+	differs := func(term typeTerm) bool { return !types.Identical(term.typ.Underlying(), first) }
+
+	if slices.ContainsFunc(terms, differs) {
 		return nil
 	}
 
-	return unders[0]
+	return first
 }
 
-// termUnders returns the underlying type of each type term in bound, through
-// unions and embedded interfaces.
-func termUnders(bound types.Type) []types.Type {
-	var unders []types.Type
+// typeTerm is one term of a type set: typ alone, or with tilde every type
+// whose underlying type is typ.
+type typeTerm struct {
+	typ   types.Type
+	tilde bool
+}
 
+// typeSetTerms returns the terms of bound's type set, as go/types computes it
+// in typeset.go. False means bound admits every type, as any, comparable, and
+// a method-only interface do. Embedded elements intersect, so
+// interface{ ~[]Note | ~[]int; ~[]Note | ~[]byte } holds only ~[]Note.
+func typeSetTerms(bound types.Type) ([]typeTerm, bool) {
 	if union, isUnion := bound.(*types.Union); isUnion {
-		for term := range union.Terms() {
-			unders = append(unders, termUnders(term.Type())...)
-		}
-
-		return unders
+		return unionTerms(union)
 	}
 
 	iface, isInterface := bound.Underlying().(*types.Interface)
 	if !isInterface {
-		return []types.Type{bound.Underlying()}
+		return []typeTerm{{typ: bound}}, true
 	}
+
+	var (
+		terms      []typeTerm
+		restricted bool
+	)
 
 	for embedded := range iface.EmbeddedTypes() {
-		unders = append(unders, termUnders(embedded)...)
+		embeddedTerms, embeddedRestricted := typeSetTerms(embedded)
+
+		switch {
+		case !embeddedRestricted:
+			continue
+		case restricted:
+			terms = intersectTerms(terms, embeddedTerms)
+		default:
+			terms, restricted = embeddedTerms, true
+		}
 	}
 
-	return unders
+	return terms, restricted
+}
+
+// unionTerms returns the terms of union. A plain term may itself be an
+// interface, and one that admits every type makes the whole union do so.
+func unionTerms(union *types.Union) ([]typeTerm, bool) {
+	var terms []typeTerm
+
+	for term := range union.Terms() {
+		if term.Tilde() {
+			terms = append(terms, typeTerm{tilde: true, typ: term.Type()})
+
+			continue
+		}
+
+		innerTerms, restricted := typeSetTerms(term.Type())
+		if !restricted {
+			return nil, false
+		}
+
+		terms = append(terms, innerTerms...)
+	}
+
+	return terms, true
+}
+
+// intersectTerms returns the terms both left and right admit, as go/types'
+// intersectTermLists does.
+func intersectTerms(left, right []typeTerm) []typeTerm {
+	terms := make([]typeTerm, 0, len(left))
+
+	for _, leftTerm := range left {
+		terms = append(terms, overlapsWith(leftTerm, right)...)
+	}
+
+	return terms
+}
+
+// overlapsWith returns the part of each term in right that term also admits.
+func overlapsWith(term typeTerm, right []typeTerm) []typeTerm {
+	var overlaps []typeTerm
+
+	for _, rightTerm := range right {
+		if termsOverlap(term, rightTerm) {
+			overlaps = append(overlaps, termIntersection(term, rightTerm))
+		}
+	}
+
+	return overlaps
+}
+
+// termsOverlap reports whether left and right admit a type in common. A tilde
+// term admits every type with its underlying type, so the other side is
+// compared by its underlying type.
+func termsOverlap(left, right typeTerm) bool {
+	leftType, rightType := left.typ, right.typ
+	if right.tilde {
+		leftType = leftType.Underlying()
+	}
+
+	if left.tilde {
+		rightType = rightType.Underlying()
+	}
+
+	return types.Identical(leftType, rightType)
+}
+
+// termIntersection returns what two overlapping terms both admit, the
+// narrower of the two, since T within ~U is T.
+func termIntersection(left, right typeTerm) typeTerm {
+	if left.tilde || !right.tilde {
+		return right
+	}
+
+	return left
 }
 
 // slotTypes maps each operand of node to the declared type of the slot it
@@ -920,7 +1052,7 @@ func paramSlots(info *types.Info, call *ast.CallExpr) map[ast.Expr]types.Type {
 // elementSlots maps each element value of lit to the element or field type it
 // fills.
 func elementSlots(info *types.Info, lit *ast.CompositeLit) map[ast.Expr]types.Type {
-	container := compositeUnder(compositeType(info, lit))
+	container := commonUnder(compositeType(info, lit))
 	values := elementValues(lit)
 	slots := make(map[ast.Expr]types.Type, len(values))
 
@@ -971,7 +1103,7 @@ func fieldSlot(info *types.Info, fields *types.Struct, elt ast.Expr, index int) 
 
 // mapKeySlot maps the key of a map index to the map's key type.
 func mapKeySlot(info *types.Info, index *ast.IndexExpr) map[ast.Expr]types.Type {
-	mapType, isMap := underlyingOf(info.TypeOf(index.X)).(*types.Map)
+	mapType, isMap := commonUnder(info.TypeOf(index.X)).(*types.Map)
 	if !isMap {
 		return nil
 	}

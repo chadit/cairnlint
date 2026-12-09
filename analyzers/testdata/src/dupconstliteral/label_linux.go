@@ -18,7 +18,10 @@ func pickLabel() string {
 	return label
 }
 
-// labelTally and labelSink take plain strings in linux builds.
+// labelTally and labelSink take plain strings in linux builds, and labelNames
+// holds them.
 type labelTally map[string]int
 
 type labelSink func(string)
+
+type labelNames []string
