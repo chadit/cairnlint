@@ -947,7 +947,10 @@ func inferenceInputs(info *types.Info, call *ast.CallExpr) map[ast.Expr][]ast.Ex
 
 	groupInputs := make(map[int][]ast.Expr, len(groupArgs))
 	for group, members := range groupArgs {
-		groupInputs[group] = append([]ast.Expr{call.Fun}, argDeciders(info, members)...)
+		walk := newDeciderWalk(info)
+		walk.add(call.Fun)
+		walk.args(members)
+		groupInputs[group] = walk.deciders
 	}
 
 	inputs := make(map[ast.Expr][]ast.Expr, len(inferred))
@@ -990,30 +993,47 @@ func argsByGroup(signature *types.Signature, groups map[inferredParam]int, args 
 	return byGroup
 }
 
-// argDeciders returns the expressions whose types decide the values in args.
-// A multi-value call adds only what decides the one result that fills the
+// deciderWalk collects the expressions whose types decide a value, reading
+// each call result and adding each expression once. Every result of a nested
+// multi-value call can fill the same group of the call around it, so reading
+// them again at each level would multiply the walk by the result count.
+type deciderWalk struct {
+	info     *types.Info
+	read     map[paramArg]bool
+	added    map[ast.Expr]bool
+	deciders []ast.Expr
+}
+
+func newDeciderWalk(info *types.Info) *deciderWalk {
+	return &deciderWalk{info: info, read: make(map[paramArg]bool), added: make(map[ast.Expr]bool)}
+}
+
+func (walk *deciderWalk) add(exprs ...ast.Expr) {
+	for _, expr := range exprs {
+		if !walk.added[expr] {
+			walk.added[expr] = true
+			walk.deciders = append(walk.deciders, expr)
+		}
+	}
+}
+
+// args adds the expressions whose types decide the values in args. A
+// multi-value call adds only what decides the one result that fills the
 // parameter, so pick(both(dispatchWorkers, name, identity, identity)) reads
 // name for the string both returns second, never dispatchWorkers.
-func argDeciders(info *types.Info, args []paramArg) []ast.Expr {
-	var deciders []ast.Expr
-
+func (walk *deciderWalk) args(args []paramArg) {
 	for _, arg := range args {
-		call, isCall := ast.Unparen(arg.expr).(*ast.CallExpr)
-		if arg.result == everyResult || !isCall {
-			deciders = append(deciders, arg.expr)
-
+		if walk.read[arg] {
 			continue
 		}
 
-		resultDecided, decided := resultDeciders(info, call, arg.result)
-		if !decided {
-			resultDecided = []ast.Expr{arg.expr}
+		walk.read[arg] = true
+
+		call, isCall := ast.Unparen(arg.expr).(*ast.CallExpr)
+		if arg.result == everyResult || !isCall || !walk.result(call, arg.result) {
+			walk.add(arg.expr)
 		}
-
-		deciders = append(deciders, resultDecided...)
 	}
-
-	return deciders
 }
 
 // groupsNamed returns each group that typ names a member of, once. Typ is a
@@ -1081,7 +1101,7 @@ func typeParamGroups(info *types.Info, signature *types.Signature, args []paramA
 	for index, arg := range args {
 		argSignature, inferred := genericArgParams(info, arg.expr)
 		if len(inferred) > 0 {
-			unifyGroups(groups, paramType(signature, index, spread), argSignature, index)
+			unifyGroups(groups, paramShape(paramType(signature, index, spread)), argSignature, index)
 		}
 	}
 
@@ -1129,9 +1149,23 @@ func unifyGroups(groups map[inferredParam]int, left, right types.Type, rightOwne
 	}
 }
 
+// paramShape returns the underlying type of param when param is a defined
+// type. Go matches a function argument with its parameter loosely at the top
+// level, so Mapper[A, B] unifies with convert's func(T) U through func(A) B,
+// and exactly below it, where a defined type never matches a literal.
+func paramShape(param types.Type) types.Type {
+	if named, isNamed := types.Unalias(param).(*types.Named); isNamed {
+		return named.Underlying()
+	}
+
+	return param
+}
+
 // sameShape reports whether left and right are built the same way, so their
 // component types line up. A type parameter, interface, or union matches by
 // its type set rather than its structure, so it never has a shape to share.
+// Below the top level Go unifies exactly, so two defined types match only as
+// instances of one origin, and a defined type never matches a literal.
 func sameShape(left, right types.Type) bool {
 	if setMatched(left) || setMatched(right) {
 		return false
@@ -2017,7 +2051,7 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 			}
 
 			// A call the walk reaches here has no single result to follow,
-			// since argDeciders follows each result of f(g()) on its own, so
+			// since deciderWalk.args follows each result of f(g()) on its own, so
 			// every result counts.
 			callShared, decided := dc.callSharedWith(typed, everyResult, use, traced)
 			if !decided {
@@ -2121,44 +2155,54 @@ func writtenType(node ast.Node) ast.Expr {
 // paramArg that fills its parameter with its whole value.
 const everyResult = -1
 
-// resultDeciders returns the parts of call whose types decide its result type:
-// the callee when calleeDecidesType holds, or false when a builtin takes it
-// from every argument. A generic result adds what infers each group it names,
-// so first(name, dispatchWorkers) on first[A, B any](A, B) A reads name
-// alone, and a multi-value call's result adds what decides that result.
+// resultDeciders returns the parts of call whose types decide its result type,
+// or false when a builtin takes it from every argument. Each call starts its
+// own deciderWalk, so a call result is read once per call here.
 func resultDeciders(info *types.Info, call *ast.CallExpr, result int) ([]ast.Expr, bool) {
-	if calleeDecidesType(info, call) {
-		return []ast.Expr{call.Fun}, true
+	walk := newDeciderWalk(info)
+	if !walk.result(call, result) {
+		return nil, false
+	}
+
+	return walk.deciders, true
+}
+
+// result adds the parts of call whose types decide its result type: the
+// callee when calleeDecidesType holds. A generic result adds what infers each
+// group it names, so first(name, dispatchWorkers) on first[A, B any](A, B) A
+// reads name alone, and a multi-value call's result adds what decides that
+// result. It adds nothing before returning false for a builtin.
+func (walk *deciderWalk) result(call *ast.CallExpr, result int) bool {
+	if calleeDecidesType(walk.info, call) {
+		walk.add(call.Fun)
+
+		return true
 	}
 
 	ident, _ := calleeIdent(call.Fun)
 
-	generic, isFunc := info.Uses[ident].(*types.Func)
+	generic, isFunc := walk.info.Uses[ident].(*types.Func)
 	if !isFunc {
-		return nil, false
+		return false
 	}
 
 	origin := generic.Origin().Signature()
-	groups, groupArgs := callGroups(info, call, origin)
+	groups, groupArgs := callGroups(walk.info, call, origin)
 
 	resultTypes := varTypes(origin.Results().Variables())
 	if result != everyResult {
 		resultTypes = resultTypes[result : result+1]
 	}
 
-	var resultGroups []int
+	walk.add(call.Fun)
+
 	for _, resultType := range resultTypes {
-		resultGroups = append(resultGroups, groupsNamed(resultType, groups)...)
+		for _, group := range groupsNamed(resultType, groups) {
+			walk.args(groupArgs[group])
+		}
 	}
 
-	slices.Sort(resultGroups)
-
-	deciders := []ast.Expr{call.Fun}
-	for _, group := range slices.Compact(resultGroups) {
-		deciders = append(deciders, argDeciders(info, groupArgs[group])...)
-	}
-
-	return deciders, true
+	return true
 }
 
 // calleeDecidesType reports whether call's result type comes from its callee
