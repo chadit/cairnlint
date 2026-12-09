@@ -376,13 +376,31 @@ func (dc *dupConstChecker) importedDefinition(typ types.Type) bool {
 // typeBuildsWith follows aliases and local type definitions. Each local name
 // in the chain must build wherever use does.
 func (dc *dupConstChecker) typeBuildsWith(typ types.Type, use token.Pos) bool {
+	return dc.everyTypeName(typ, func(name *types.TypeName) bool {
+		return dc.nameBuildsWith(name, use)
+	})
+}
+
+// layoutBuildsWith asks more than typeBuildsWith: an imported defined type
+// keeps its identity in every build, but not its underlying type, so
+// dep.Names can be []string in one build and []Word in another. Every name in
+// the chain must come from a file in each build of use.
+func (dc *dupConstChecker) layoutBuildsWith(typ types.Type, use token.Pos) bool {
+	return dc.everyTypeName(typ, func(name *types.TypeName) bool {
+		return dc.nameBuildsWith(name, use) && dc.buildsWith(name.Pos(), use)
+	})
+}
+
+// everyTypeName reports whether keep holds for each name in typ's chain of
+// aliases and local definitions, stopping at the first type without a name.
+func (dc *dupConstChecker) everyTypeName(typ types.Type, keep func(*types.TypeName) bool) bool {
 	for typ != nil {
 		named, hasName := typ.(interface{ Obj() *types.TypeName })
 		if !hasName {
 			return true
 		}
 
-		if !dc.nameBuildsWith(named.Obj(), use) {
+		if !keep(named.Obj()) {
 			return false
 		}
 
@@ -928,10 +946,11 @@ func ownTypeParam(signature *types.Signature, typeParam *types.TypeParam) bool {
 }
 
 // narrowerValues maps each element value of composite literal node to whether
-// the literal's type, or the field the value fills, comes from a file some
-// build of the literal leaves out (see buildsWith). That build can change the
-// value's type, so only an untyped constant fits. A defined type keeps its
-// source struct's fields, as type record labelRec does.
+// the literal's type, any type it is defined from, or the field the value
+// fills comes from a file some build of the literal leaves out (see
+// buildsWith). That build can change the value's type, so only an untyped
+// constant fits. A defined type keeps its source struct's fields, as type
+// record labelRec does.
 func (dc *dupConstChecker) narrowerValues(node ast.Node) map[ast.Expr]bool {
 	lit, isLit := node.(*ast.CompositeLit)
 	if !isLit {
@@ -946,7 +965,7 @@ func (dc *dupConstChecker) narrowerValues(node ast.Node) map[ast.Expr]bool {
 	// for its own value.
 	fields, isStruct := commonUnder(litType).(*types.Struct)
 	fieldsElsewhere := isStruct && fields.NumFields() > 0 && !dc.buildsWith(fields.Field(0).Pos(), lit.Pos())
-	wholeLiteral := fieldsElsewhere || !dc.typeBuildsWith(litType, lit.Pos())
+	wholeLiteral := fieldsElsewhere || !dc.layoutBuildsWith(litType, lit.Pos())
 	narrower := make(map[ast.Expr]bool, len(lit.Elts))
 
 	for _, elt := range lit.Elts {

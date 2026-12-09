@@ -202,7 +202,7 @@ flag dupconstliteral/conversion.go:67 dupconstliteral
 flag dupconstliteral/conversion.go:75 dupconstliteral
 flag dupconstliteral/conversion.go:85 agentstubbody
 flag dupconstliteral/conversion.go:88 agentstubbody
-flag dupconstliteral/count.go:29 dupconstliteral
+flag dupconstliteral/count.go:30 dupconstliteral
 flag dupconstliteral/derived.go:20 dupconstliteral
 flag dupconstliteral/derived.go:24 dupconstliteral
 flag dupconstliteral/derived.go:28 dupconstliteral
@@ -294,8 +294,9 @@ flag dupconstliteral/word.go:11 agentstubbody
 flag dupconstliteral/word.go:24 agentstubbody
 flag dupconstliteral/word.go:29 dupconstliteral
 flag dupconstliteral/word.go:33 dupconstliteral
-flag dupconstliteral/word.go:52 dupconstliteral
-flag dupconstliteral/word.go:56 dupconstliteral
+flag dupconstliteral/word.go:63 dupconstliteral
+flag dupconstliteral/word.go:67 dupconstliteral
+flag dupconstliteral/word.go:71 dupconstliteral
 flag emdash/example.go:10 agentstubbody
 flag emdash/example.go:3 emdash
 flag emdash/example.go:7 emdash
