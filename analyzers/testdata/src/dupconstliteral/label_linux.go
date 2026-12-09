@@ -55,3 +55,9 @@ func boxedLabel() (pickBox, string) {
 func (labelSource) Value() string {
 	return label
 }
+
+// platformValuer's Value returns a plain string in linux builds.
+type platformValuer interface{ Value() string }
+
+// platformEmbed is stringSource in linux builds.
+type platformEmbed = stringSource

@@ -942,7 +942,8 @@ func (dc *dupConstChecker) typedCandidateLiteral(expr ast.Expr) bool {
 // definition can change across builds. Go unifies an argument with that
 // definition, so buildItems[T] ties T to a []Mode only where it is []T. An
 // argument unused in this build can decide a literal's type elsewhere.
-// Interface methods an argument's type declares per build count too.
+// Interface and constraint methods an argument's type declares per build count
+// too.
 func (dc *dupConstChecker) varyingParamGroups(call genericCall, groups inferenceGroups) map[int]bool {
 	var typeArgs []types.Type
 
@@ -955,6 +956,8 @@ func (dc *dupConstChecker) varyingParamGroups(call genericCall, groups inference
 		typeArgs = append(typeArgs, dc.varyingTypeArgs(param, call.expr.Pos())...)
 		typeArgs = append(typeArgs, dc.buildMethodSignatures(param, arg, call.expr.Pos())...)
 	}
+
+	typeArgs = append(typeArgs, dc.constraintMethodSignatures(call)...)
 
 	varying := make(map[int]bool)
 
@@ -996,10 +999,10 @@ func (dc *dupConstChecker) varyingTypeArgs(param types.Type, use token.Pos) []ty
 	return typeArgs
 }
 
-// buildMethodSignatures returns the signature of each method of an interface
-// param that arg's type declares in a file missing from some build of use. Go
-// unifies those methods with the interface's, so in another build a different
-// method can fix the type parameters the signature names.
+// buildMethodSignatures returns the methods of an interface param that arg's
+// type declares per build, as declaredMethodSignatures judges them. A type
+// parameter's methods come from its constraint, which
+// constraintMethodSignatures reads however the parameter names it.
 func (dc *dupConstChecker) buildMethodSignatures(param types.Type, arg paramArg, use token.Pos) []types.Type {
 	iface, isIface := param.Underlying().(*types.Interface)
 	if _, isTypeParam := types.Unalias(param).(*types.TypeParam); isTypeParam || !isIface {
@@ -1011,15 +1014,47 @@ func (dc *dupConstChecker) buildMethodSignatures(param types.Type, arg paramArg,
 		argType = results.At(arg.result).Type()
 	}
 
-	if types.IsInterface(argType) {
+	return dc.declaredMethodSignatures(iface, argType, use)
+}
+
+// constraintMethodSignatures does for each callee type parameter what
+// buildMethodSignatures does for an interface param. Go unifies a known type
+// argument's methods with its constraint's, so in take[T any, S interface{
+// Value() T }] the type S takes fixes T, whether a parameter names S or []S.
+func (dc *dupConstChecker) constraintMethodSignatures(call genericCall) []types.Type {
+	ident, _ := calleeIdent(call.expr.Fun)
+
+	instance, found := dc.pass.TypesInfo.Instances[ident]
+	if !found {
 		return nil
 	}
 
 	var signatures []types.Type
 
+	for typeParam := range call.signature.TypeParams().TypeParams() {
+		if bound, isIface := typeParam.Underlying().(*types.Interface); isIface {
+			typeArg := instance.TypeArgs.At(typeParam.Index())
+			signatures = append(signatures, dc.declaredMethodSignatures(bound, typeArg, call.expr.Pos())...)
+		}
+	}
+
+	return signatures
+}
+
+// declaredMethodSignatures returns the signature of each method of iface that
+// typ declares in a file missing from some build of use, or reaches through an
+// embedded field another build can define as a different type. Go unifies
+// those methods with iface's, so in another build a different method can fix
+// the type parameters the signature names. An interface typ unifies the same
+// way, its methods declared where the interface that holds them is.
+func (dc *dupConstChecker) declaredMethodSignatures(iface *types.Interface, typ types.Type, use token.Pos) []types.Type {
+	var signatures []types.Type
+
 	for method := range iface.Methods() {
-		found, _, _ := types.LookupFieldOrMethod(argType, false, method.Pkg(), method.Name())
-		if declared, isFunc := found.(*types.Func); isFunc && !dc.buildsWith(declared.Pos(), use) {
+		found, path, _ := types.LookupFieldOrMethod(typ, false, method.Pkg(), method.Name())
+		declared, isFunc := found.(*types.Func)
+
+		if isFunc && (!dc.buildsWith(declared.Pos(), use) || !dc.embeddedFieldsBuildWith(typ, path, use)) {
 			signatures = append(signatures, method.Type())
 		}
 	}
