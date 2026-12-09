@@ -560,6 +560,7 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	writes := writesIn(lit.Body, posts, bf.info)
 	deferred := deferredBodies(lit.Body)
 	selects := selectsIn(lit.Body)
+	selectExits := selectBreaks(lit.Body, bf.info)
 
 	// writeRunsFirst reports whether a write taking effect at writtenAt runs
 	// before code at firesAt.
@@ -612,7 +613,7 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 			return !writeRunsFirst(writtenAt, pos)
 		})
 
-		return bf.passedReach(channel, bf.original(arg), paramSend{selects: selects, ahead: ahead, pos: pos})
+		return bf.passedReach(channel, bf.original(arg), paramSend{selects: selects, exits: selectExits, ahead: ahead, pos: pos})
 	}
 
 	markFired := func(channel types.Object, pos, bound token.Pos) {
@@ -643,9 +644,10 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 }
 
 // paramSend is a send or close at pos on a goroutine parameter, with the
-// writes to that parameter that run ahead of it and the selects in the
-// goroutine's body.
+// writes to that parameter that run ahead of it, the selects in the
+// goroutine's body, and the breaks that end each of those selects.
 type paramSend struct {
+	exits   map[*ast.SelectStmt][]token.Pos
 	selects []*ast.SelectStmt
 	ahead   []token.Pos
 	pos     token.Pos
@@ -691,13 +693,22 @@ func (bf *bareReceiveFacts) caseSkips(send paramSend, writtenAt token.Pos) bool 
 }
 
 // caseGoesOn reports whether the case at index in sel can finish without
-// ending the function and without running any of send.ahead. A write in a
-// select nested in that case counts only when no other case of that select
-// goes on, since Go runs only the case a select picks. Checking only nested
-// selects keeps the recursion moving inward.
+// ending the function and without running any of send.ahead. A break in the
+// case that ends sel lets it finish even when its last statement ends the
+// function, since Go goes on after sel. A write in a select nested in that
+// case counts only when no other case of that select goes on, since Go runs
+// only the case a select picks. Checking only nested selects keeps the
+// recursion moving inward.
 func (bf *bareReceiveFacts) caseGoesOn(sel *ast.SelectStmt, index int, send paramSend) bool {
 	comm, isComm := sel.Body.List[index].(*ast.CommClause)
-	if !isComm || (len(comm.Body) > 0 && bf.stmtEndsFunction(comm.Body[len(comm.Body)-1])) {
+	if !isComm {
+		return false
+	}
+
+	breaksOut := slices.ContainsFunc(send.exits[sel], func(pos token.Pos) bool {
+		return spans(comm, pos)
+	})
+	if !breaksOut && len(comm.Body) > 0 && bf.stmtEndsFunction(comm.Body[len(comm.Body)-1]) {
 		return false
 	}
 
@@ -783,8 +794,9 @@ func (bf *bareReceiveFacts) fireSets(obj types.Object, span fireSpan) [][]token.
 // firstUnread returns the first channel started sends on that sits unread
 // when wait.until runs, either later in the pass that started the goroutine or
 // on a later pass of a loop holding both. A wait on the result's own variable
-// reads the result, unless that variable was given a new channel after the go
-// statement passed the old one.
+// later in the same pass reads the result, unless that variable was given a
+// new channel after the go statement passed the old one. readOnNextPass
+// decides the same for a later pass.
 func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, wait pathGoal) types.Object {
 	for _, obj := range started.sends {
 		if !bf.locals[obj] {
@@ -792,11 +804,9 @@ func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, wait pathGoal)
 		}
 
 		result := pendingResult{launch: started.stmt, obj: obj, bound: started.bound[obj]}
-		if obj == wait.until.obj && !bf.replacedBefore(result, wait.until.at) {
-			continue
-		}
+		readsResult := obj == wait.until.obj && !bf.replacedBefore(result, wait.until.at)
 
-		if bf.unreadSamePass(result, wait) || bf.unreadNextPass(result, wait) {
+		if (!readsResult && bf.unreadSamePass(result, wait)) || bf.unreadNextPass(result, wait) {
 			return obj
 		}
 	}
@@ -941,13 +951,18 @@ func (bf *bareReceiveFacts) postEvents(body *ast.BlockStmt, readObj, fireObj typ
 
 // readOnNextPass reports whether, after the pass ending at point, every path
 // from the next pass's start (a for condition or channel range included) to
-// wait.until receives result.obj or runs one of wait.events. A result channel
-// the pass, the post statement, or a make declared in point.loop replaced
-// leaves the goroutine on the old channel, so only wait.events count.
+// wait.until receives result.obj or runs one of wait.events, or wait.until
+// receives result.obj itself. A result channel the pass, the post statement,
+// or a make declared in point.loop replaced leaves the goroutine on the old
+// channel, so only wait.events count, even for a wait on result.obj.
 func (bf *bareReceiveFacts) readOnNextPass(result pendingResult, point nextPassPoint, wait pathGoal) bool {
 	if bf.replacedBefore(result, point.pos) || bf.replacedByPost(result, point.body) ||
 		bf.madeEachPass(result.obj, point.loop) {
 		return bf.anyOnEveryPath(wait)
+	}
+
+	if wait.until.obj == result.obj {
+		return true
 	}
 
 	// A range over anything but a channel evaluates its expression once, so
@@ -1577,11 +1592,25 @@ func reportBareReceives(pass *analysis.Pass, facts *bareReceiveFacts) {
 			continue
 		}
 
-		if result := facts.unreadAtWait(recv); result != nil {
-			pass.Reportf(recv.pos,
-				"bare receive from %s can block until the test times out if the goroutine that sends on %s ends first; receive both in one select",
-				recv.obj.Name(), result.Name())
+		result := facts.unreadAtWait(recv)
+		if result == nil {
+			continue
 		}
+
+		// A wait on the result's own variable is reported only when that
+		// variable holds a new channel by then, so a select on it would wait
+		// on the new channel too.
+		if result == recv.obj {
+			pass.Reportf(recv.pos,
+				"bare receive from %[1]s can block until the test times out, since the goroutine sends on the channel %[1]s held before it was replaced; save that channel in another variable before replacing %[1]s and receive from it",
+				recv.obj.Name())
+
+			continue
+		}
+
+		pass.Reportf(recv.pos,
+			"bare receive from %s can block until the test times out if the goroutine that sends on %s ends first; receive both in one select",
+			recv.obj.Name(), result.Name())
 	}
 }
 
@@ -1757,6 +1786,52 @@ func selectsIn(body *ast.BlockStmt) []*ast.SelectStmt {
 	})
 
 	return selects
+}
+
+// selectBreaks maps each select in body, nested function literals included,
+// to where the breaks that end it sit: a break naming the select's label, or
+// one with no label whose innermost loop, switch, or select is that select.
+func selectBreaks(body *ast.BlockStmt, info *types.Info) map[*ast.SelectStmt][]token.Pos {
+	exits := map[*ast.SelectStmt][]token.Pos{}
+	selects := map[*ast.BlockStmt]*ast.SelectStmt{}
+	labeled := map[types.Object]*ast.SelectStmt{}
+
+	// ast.Inspect visits a statement before the statements inside it, so the
+	// last body here holding a break is the innermost one, and a label is
+	// recorded before any break that names it.
+	var breakables []*ast.BlockStmt
+
+	ast.Inspect(body, func(node ast.Node) bool {
+		if found := breakableBody(node); found != nil {
+			breakables = append(breakables, found)
+		}
+
+		switch typed := node.(type) {
+		case *ast.SelectStmt:
+			selects[typed.Body] = typed
+		case *ast.LabeledStmt:
+			if sel, isSelect := typed.Stmt.(*ast.SelectStmt); isSelect {
+				labeled[info.Defs[typed.Label]] = sel
+			}
+		case *ast.BranchStmt:
+			if typed.Tok != token.BREAK {
+				return true
+			}
+
+			target := selects[innermostSpanning(breakables, typed.Pos())]
+			if typed.Label != nil {
+				target = labeled[info.Uses[typed.Label]]
+			}
+
+			if target != nil {
+				exits[target] = append(exits[target], typed.Pos())
+			}
+		}
+
+		return true
+	})
+
+	return exits
 }
 
 // effectIn returns where code written at pos runs given posts from postEnds:

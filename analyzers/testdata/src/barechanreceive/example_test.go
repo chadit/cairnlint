@@ -1851,7 +1851,7 @@ func TestReportedWaitOnReplacedResultChannel(t *testing.T) {
 		out <- fetch(srv)
 	}(done)
 	done = make(chan error)
-	<-done // want `receive`
+	<-done // want `save that channel in another variable before replacing done and receive from it`
 	<-held // want `receive`
 }
 
@@ -2962,6 +2962,55 @@ func TestReportedResultDeclaredEachPass(t *testing.T) {
 	}
 }
 
+// Flagged: each pass makes a new done, so the second pass waits on a channel
+// no worker sends on while the first pass's result sits on the old one.
+func TestReportedWaitOnResultDeclaredEachPass(t *testing.T) {
+	srv := newFakeServer(ping)
+	for pass := range resultSlots + 1 {
+		done := make(chan error, resultSlots)
+		if pass > 0 {
+			<-done // want `save that channel in another variable before replacing done and receive from it`
+			break
+		}
+		go func(out chan<- error) {
+			out <- fetch(srv)
+		}(done)
+	}
+}
+
+// Flagged: the pass gives done a new channel after the go statement passed
+// the old one, so the second pass waits on a channel no worker sends on.
+func TestReportedWaitOnResultReplacedLaterInPass(t *testing.T) {
+	srv := newFakeServer(ping)
+	done := make(chan error, resultSlots)
+	for pass := range resultSlots + 1 {
+		if pass > 0 {
+			<-done // want `save that channel in another variable before replacing done and receive from it`
+			break
+		}
+		go func(out chan<- error) {
+			out <- fetch(srv)
+		}(done)
+		done = make(chan error)
+	}
+}
+
+// Not flagged: done keeps the channel the worker sends on, so the second pass
+// reads the first pass's result.
+func TestPassesWaitOnSameResultLaterPass(t *testing.T) {
+	srv := newFakeServer(ping)
+	done := make(chan error, resultSlots)
+	for pass := range resultSlots + 1 {
+		if pass > 0 {
+			<-done
+			break
+		}
+		go func() {
+			done <- fetch(srv)
+		}()
+	}
+}
+
 // Not flagged: t.Fatal stops the test right after starting the goroutine, so
 // no later pass receives from jobs with done unread.
 func TestPassesFatalAfterLaunch(t *testing.T) {
@@ -3204,6 +3253,77 @@ func TestPassesSendAfterSelectSiblingCaseReturns(t *testing.T) {
 		case <-stop:
 			out = nil
 		default:
+			return
+		}
+		out <- serve()
+	}(done)
+	<-held
+}
+
+// Flagged: the break leaves the select before the default case's return, so
+// on that path the send below the select reaches done and the result sits
+// unread.
+func TestReportedSendAfterSelectBreakSkipsReturn(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	done := make(chan error, resultSlots)
+	retry := testing.Short()
+	go func(out chan<- error) {
+		select {
+		case <-stop:
+			out = nil
+		default:
+			if retry {
+				break
+			}
+			return
+		}
+		out <- serve()
+	}(done)
+	<-held // want `receive`
+}
+
+// Flagged: the labeled break names the select, so it skips the default case's
+// return the same way.
+func TestReportedSendAfterSelectLabeledBreakSkipsReturn(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	done := make(chan error, resultSlots)
+	retry := testing.Short()
+	go func(out chan<- error) {
+	pick:
+		select {
+		case <-stop:
+			out = nil
+		default:
+			if retry {
+				break pick
+			}
+			return
+		}
+		out <- serve()
+	}(done)
+	<-held // want `receive`
+}
+
+// Not flagged: the break ends the inner loop, so the default case still
+// returns before the send.
+func TestPassesSendAfterSelectInnerBreakBeforeReturn(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	done := make(chan error, resultSlots)
+	retry := testing.Short()
+	go func(out chan<- error) {
+		select {
+		case <-stop:
+			out = nil
+		default:
+			for range resultSlots {
+				if retry {
+					break
+				}
+				ping()
+			}
 			return
 		}
 		out <- serve()
