@@ -70,3 +70,50 @@ func rowWordPending() dep.Row {
 func namesWordPending() dep.Names {
 	return dep.Names{"word-pending"} // want `string literal "word-pending" duplicates constant wordPending`
 }
+
+// indexWordName, appendWordName, rangeWordName, and genericWordName keep
+// their literals: outside linux an element of dep.Names is a dep.Word, and
+// T takes its elements from dep.Names, so wordName fits none of them.
+func indexWordName(names dep.Names) {
+	names[0] = "word-name"
+}
+
+func appendWordName(names dep.Names) dep.Names {
+	return append(names, "word-name")
+}
+
+func rangeWordName(names dep.Names) bool {
+	for _, name := range names {
+		if name == "word-name" {
+			return true
+		}
+	}
+
+	return false
+}
+
+func genericWordName[T dep.Names]() T {
+	return T{"word-name"}
+}
+
+func indexWordPending(names dep.Names) {
+	names[0] = "word-pending" // want `string literal "word-pending" duplicates constant wordPending`
+}
+
+func genericWordPending[T dep.Names]() T {
+	return T{"word-pending"} // want `string literal "word-pending" duplicates constant wordPending`
+}
+
+// namesFor's result is a dep.Names, so its elements are dep.Words outside
+// linux whether a variable holds it or not.
+func namesFor() dep.Names {
+	return nil
+}
+
+func appendResultWordName() dep.Names {
+	return append(namesFor(), "word-name")
+}
+
+func indexResultWordName() {
+	namesFor()[0] = "word-name"
+}
