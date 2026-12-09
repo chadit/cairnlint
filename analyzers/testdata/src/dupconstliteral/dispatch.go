@@ -399,3 +399,69 @@ func (stringSource) Value() string { return "" }
 func takeStringValueReady() {
 	takeValue("label-ready", stringSource{}) // want `string literal "label-ready" duplicates constant labelReady`
 }
+
+// takeConstrained infers T from value and from the Value method of the type
+// S takes.
+func takeConstrained[T any, S interface{ Value() T }](value T, source S) {}
+
+// takeConstrainedReady keeps its literal for the reason takeValueReady does:
+// Go unifies labelSource's Value with S's constraint.
+func takeConstrainedReady() {
+	takeConstrained("label-ready", labelSource{})
+}
+
+// takeConstrainedSlice names S only inside a slice.
+func takeConstrainedSlice[T any, S interface{ Value() T }](value T, sources []S) {}
+
+// takeConstrainedSliceReady keeps its literal: S is labelSource here too.
+func takeConstrainedSliceReady() {
+	takeConstrainedSlice("label-ready", []labelSource{})
+}
+
+// takeConstrainedStringReady reports: stringSource.Value returns a string in
+// every build.
+func takeConstrainedStringReady() {
+	takeConstrained("label-ready", stringSource{}) // want `string literal "label-ready" duplicates constant labelReady`
+}
+
+// labelValuer takes its Value method from platformValuer, which each build
+// declares.
+type labelValuer interface{ platformValuer }
+
+// takeValuerReady keeps its literal: in linux builds source's Value fixes T to
+// a string, yet outside linux it fixes T to Phase.
+func takeValuerReady(source labelValuer) {
+	takeValue("label-ready", source)
+}
+
+// stringValuer declares Value for every build.
+type stringValuer interface{ Value() string }
+
+// takeStringValuerReady reports: stringValuer's Value returns a string in
+// every build.
+func takeStringValuerReady(source stringValuer) {
+	takeValue("label-ready", source) // want `string literal "label-ready" duplicates constant labelReady`
+}
+
+// phaseSource declares Value for every build.
+type phaseSource struct{}
+
+func (phaseSource) Value() Phase { return "" }
+
+// embeddedSource reaches Value through platformEmbed, which each build
+// aliases to another struct.
+type embeddedSource struct{ platformEmbed }
+
+// takeEmbeddedReady keeps its literal: in linux builds stringSource's Value
+// fixes T to a string, yet outside linux phaseSource's fixes T to Phase.
+func takeEmbeddedReady() {
+	takeValue("label-ready", embeddedSource{})
+}
+
+// stringEmbed reaches Value through stringSource in every build.
+type stringEmbed struct{ stringSource }
+
+// takeStringEmbedReady reports: the embedded path is the same in every build.
+func takeStringEmbedReady() {
+	takeValue("label-ready", stringEmbed{}) // want `string literal "label-ready" duplicates constant labelReady`
+}

@@ -56,3 +56,9 @@ func boxedLabel() (pickBox, Phase) {
 func (labelSource) Value() Phase {
 	return label
 }
+
+// platformValuer's Value returns a Phase outside linux.
+type platformValuer interface{ Value() Phase }
+
+// platformEmbed is phaseSource outside linux.
+type platformEmbed = phaseSource
