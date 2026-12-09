@@ -1974,3 +1974,92 @@ func TestPassesConditionReceiveBeforeNextPass(t *testing.T) {
 		}()
 	}
 }
+
+// Flagged: more starts false, and Go runs the post statement only after a
+// pass, so the loop never reads done and the test waits on held with the
+// worker's result unread.
+func TestReportedFalseConditionSkipsPostReceive(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	var more bool
+	for ; more; <-done {
+	}
+	<-held // want `receive`
+}
+
+// Flagged: more starts false, so Go never runs the post statement that sends
+// on held, and the test blocks on it with the worker's result unread on done.
+func TestReportedFalseConditionSkipsPostSend(t *testing.T) {
+	held := make(chan bool, resultSlots)
+	srv := newFakeServer(func() {})
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	var more bool
+	for ; more; held <- true {
+	}
+	<-held // want `receive`
+}
+
+// Not flagged: the worker starts inside the body, so a path that started it
+// finished that pass and ran the post statement that reads done before the
+// loop ended.
+func TestPassesPostReceiveAfterLaunchInBody(t *testing.T) {
+	held := make(chan struct{}, resultSlots)
+	srv := newFakeServer(func() { held <- struct{}{} })
+	done := make(chan error, resultSlots)
+	for more := srv != nil; more; more = <-done != nil {
+		go func() {
+			done <- fetch(srv)
+		}()
+	}
+	<-held
+}
+
+// Flagged: the first pass passes the original done to the worker, and the
+// post statement then gives done a closed channel, so the second pass reads
+// the replacement and waits on held with the worker's result unread.
+func TestReportedPostReplacesBoundResult(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	closedDone := make(chan error)
+	close(closedDone)
+	for pass := 0; ; done = closedDone {
+		if pass > 0 {
+			<-done
+			<-held // want `receive`
+			break
+		}
+		go func(out chan<- error) {
+			out <- fetch(srv)
+		}(done)
+		pass++
+	}
+}
+
+// Not flagged: ranging over done receives before every pass, so the second
+// pass waits on held only after reading the first pass's worker result. The
+// buffered value starts the first pass.
+func TestPassesRangeReceiveBeforeNextPass(t *testing.T) {
+	held := make(chan struct{}, resultSlots)
+	srv := newFakeServer(func() { held <- struct{}{} })
+	done := make(chan error, resultSlots)
+	done <- nil
+	var pass int
+	for range done {
+		if pass > 0 {
+			<-held
+			return
+		}
+		go func() {
+			done <- fetch(srv)
+		}()
+		pass++
+	}
+}

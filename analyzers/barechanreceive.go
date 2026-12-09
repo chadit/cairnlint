@@ -2,6 +2,7 @@ package analyzers
 
 import (
 	"go/ast"
+	"go/constant"
 	"go/token"
 	"go/types"
 	"slices"
@@ -63,8 +64,9 @@ func runBareChanReceive(pass *analysis.Pass) (any, error) {
 
 // chanOp is a receive from a channel named by an identifier, written at pos.
 // at is where it runs, which differs from pos for a receive inside a select
-// case's communication or a for loop's post statement. seq orders receives
-// sharing one at. bare marks a receive outside a select case.
+// case's communication, a for loop's post statement, or a range over a
+// channel. seq orders receives sharing one at. bare marks a receive outside a
+// select case.
 type chanOp struct {
 	obj  types.Object
 	pos  token.Pos
@@ -138,6 +140,7 @@ type bareReceiveFacts struct {
 	reassigned    map[types.Object][]reassignment
 	posts         map[*ast.BlockStmt]ast.Stmt
 	passStarts    map[*ast.BlockStmt]token.Pos
+	mayNotRun     map[*ast.BlockStmt]bool
 	info          *types.Info
 	goroutines    []startedGoroutine
 	selects       []*ast.SelectStmt
@@ -163,6 +166,7 @@ func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 		reassigned:    map[types.Object][]reassignment{},
 		posts:         map[*ast.BlockStmt]ast.Stmt{},
 		passStarts:    map[*ast.BlockStmt]token.Pos{},
+		mayNotRun:     map[*ast.BlockStmt]bool{},
 		info:          info,
 	}
 
@@ -213,8 +217,11 @@ func (bf *bareReceiveFacts) record(node ast.Node) {
 		bf.loopBodies = append(bf.loopBodies, typed.Body)
 		bf.recordReassignment(typed, typed.Body.Pos())
 
+		// Go receives from a ranged channel before each pass, while any other
+		// range expression runs once, so only a channel starts each pass at for.
 		if obj := rangedChan(typed, bf.info); obj != nil {
-			bf.receives = append(bf.receives, chanOp{obj: obj, pos: typed.Pos(), at: typed.Pos()})
+			bf.receives = append(bf.receives, chanOp{obj: obj, pos: typed.Pos(), at: typed.X.Pos()})
+			bf.passStarts[typed.Body] = typed.For
 		}
 	case *ast.SendStmt:
 		if obj := sentChan(typed, bf.info); obj != nil {
@@ -247,10 +254,12 @@ func (bf *bareReceiveFacts) recordBranch(branch *ast.BranchStmt) {
 	}
 }
 
-// recordFor notes the loop's body and where a later pass starts, and moves
-// each receive in its post statement to after the body.
+// recordFor notes the loop's body, where a later pass starts, and whether the
+// loop can end before its first pass, and moves each receive in its post
+// statement to after the body.
 func (bf *bareReceiveFacts) recordFor(stmt *ast.ForStmt) {
 	bf.loopBodies = append(bf.loopBodies, stmt.Body)
+	bf.mayNotRun[stmt.Body] = !firstCheckHolds(stmt, bf.info)
 
 	// The init statement runs once, so a later pass starts with the condition.
 	bf.passStarts[stmt.Body] = stmt.For
@@ -435,7 +444,8 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 
 // firesBetween returns where the body sends on or closes obj, or starts a
 // goroutine that does so before returning, after from and ahead of until. A
-// fire in a loop's post statement that a break can skip is left out.
+// fire in a loop's post statement that a path starting at from can skip is
+// left out.
 func (bf *bareReceiveFacts) firesBetween(obj types.Object, from, until token.Pos) []token.Pos {
 	var fires []token.Pos
 
@@ -446,7 +456,7 @@ func (bf *bareReceiveFacts) firesBetween(obj types.Object, from, until token.Pos
 	}
 
 	for _, fire := range bf.bodyFires {
-		if fire.obj == obj && fire.from > from && fire.from < until && !bf.skippedByBreak(fire.pos, until) {
+		if fire.obj == obj && fire.from > from && fire.from < until && !bf.postSkipped(fire.pos, from, until) {
 			fires = append(fires, fire.pos)
 		}
 	}
@@ -571,7 +581,7 @@ func (bf *bareReceiveFacts) unreadLaterPass(result pendingResult, loop *ast.Bloc
 	}
 
 	return slices.ContainsFunc(bf.nextPassPoints(goStmt, loop), func(point nextPassPoint) bool {
-		return passLeavesUnread(point) && !bf.readOnNextPass(result, loop, point.pos, wait)
+		return passLeavesUnread(point) && !bf.readOnNextPass(result, loop, point, wait)
 	})
 }
 
@@ -601,17 +611,19 @@ func (bf *bareReceiveFacts) postEvents(body *ast.BlockStmt, readObj, fireObj typ
 }
 
 // readOnNextPass reports whether every path from the start of a new pass of
-// loop, a for loop's condition included, to wait.until receives result.obj or
-// runs one of wait.events, after a pass that ended at point. A pass that gave a
-// bound result's channel a new value left the goroutine on the old one, so only
-// wait.events count then.
-func (bf *bareReceiveFacts) readOnNextPass(result pendingResult, loop *ast.BlockStmt, point token.Pos, wait pathGoal) bool {
-	if bf.replacedBefore(result, point) {
+// loop, a for loop's condition or a channel range included, to wait.until
+// receives result.obj or runs one of wait.events, after a pass that ended at
+// point. A pass or post statement that gave a bound result's channel a new
+// value left the goroutine on the old one, so only wait.events count then.
+func (bf *bareReceiveFacts) readOnNextPass(result pendingResult, loop *ast.BlockStmt, point nextPassPoint, wait pathGoal) bool {
+	if bf.replacedBefore(result, point.pos) || bf.replacedByPost(result, point.body) {
 		return bf.anyOnEveryPath(wait)
 	}
 
-	start, isFor := bf.passStarts[loop]
-	if !isFor {
+	// A range over anything but a channel evaluates its expression once, so
+	// a later pass starts inside the body.
+	start, hasStart := bf.passStarts[loop]
+	if !hasStart {
 		start = loop.Lbrace
 	}
 
@@ -630,6 +642,20 @@ func (bf *bareReceiveFacts) replacedBefore(result pendingResult, point token.Pos
 	return slices.ContainsFunc(bf.reassigned[result.obj], func(change reassignment) bool {
 		return change.at > result.launch.End() && change.at < point &&
 			!bf.anyOnEveryPath(pathGoal{events: bf.casesSkipping(change.start), until: passEnd})
+	})
+}
+
+// replacedByPost reports whether the post statement of the loop with body
+// assigns a bound result's channel. That assignment runs after the pass ends,
+// so replacedBefore misses it, yet the next pass reads the new channel.
+func (bf *bareReceiveFacts) replacedByPost(result pendingResult, body *ast.BlockStmt) bool {
+	post := bf.posts[body]
+	if !result.bound || post == nil {
+		return false
+	}
+
+	return slices.ContainsFunc(bf.reassigned[result.obj], func(change reassignment) bool {
+		return spans(post, change.start)
 	})
 }
 
@@ -732,15 +758,19 @@ func innermostSpanning(bodies []*ast.BlockStmt, pos token.Pos) *ast.BlockStmt {
 	return innermost
 }
 
-// skippedByBreak reports whether pos sits in the post statement of a loop that
-// a break can end, with until after that loop, so a path out through the break
-// reaches until without running pos.
-func (bf *bareReceiveFacts) skippedByBreak(pos, until token.Pos) bool {
+// postSkipped reports whether pos sits in the post statement of a loop that
+// ends before until, on a path starting at from that leaves the loop without
+// running pos. Go runs the post only after a pass, so a break skips it, and so
+// does a condition that fails first unless from sits in the body, since that
+// path already started a pass.
+func (bf *bareReceiveFacts) postSkipped(pos, from, until token.Pos) bool {
 	// At most one post statement can hold pos, so map order does not matter.
 	for body, post := range bf.posts {
-		if spans(post, pos) && until > body.End() && bf.canBreak(body) {
-			return true
+		if !spans(post, pos) || until <= body.End() {
+			continue
 		}
+
+		return bf.canBreak(body) || (bf.mayNotRun[body] && !spans(body, from))
 	}
 
 	return false
@@ -795,13 +825,13 @@ func (bf *bareReceiveFacts) receivedBetween(result pendingResult, from token.Pos
 }
 
 // readsBefore returns where the body receives from obj after from and before
-// until runs. A receive in a loop's post statement that a break can skip is
-// left out.
+// until runs. A receive in a loop's post statement that a path starting at
+// from can skip is left out.
 func (bf *bareReceiveFacts) readsBefore(obj types.Object, from token.Pos, until chanOp) []token.Pos {
 	var reads []token.Pos
 
 	for _, recv := range bf.receives {
-		if recv.obj == obj && recv.at > from && recv.runsBefore(until) && !bf.skippedByBreak(recv.pos, until.at) {
+		if recv.obj == obj && recv.at > from && recv.runsBefore(until) && !bf.postSkipped(recv.pos, from, until.at) {
 			reads = append(reads, recv.pos)
 		}
 	}
@@ -1216,4 +1246,70 @@ func closedChan(node ast.Node, info *types.Info) types.Object {
 	obj, _ := identObject(ast.Unparen(call.Args[0]), info)
 
 	return obj
+}
+
+// firstCheckHolds reports whether the loop's condition is true when Go first
+// checks it, so the loop runs at least one pass. A condition that reads a
+// variable the init statement sets, such as pass < 1 after pass := 0, folds
+// with that variable's starting value.
+func firstCheckHolds(stmt *ast.ForStmt, info *types.Info) bool {
+	if stmt.Cond == nil {
+		return true
+	}
+
+	value := constantWith(stmt.Cond, initConstants(stmt.Init, info), info)
+
+	return value != nil && value.Kind() == constant.Bool && constant.BoolVal(value)
+}
+
+// initConstants returns the constant each variable an init assignment sets
+// starts with, leaving out any variable given a value that is not constant.
+func initConstants(init ast.Stmt, info *types.Info) map[types.Object]constant.Value {
+	values := map[types.Object]constant.Value{}
+
+	assign, isAssign := init.(*ast.AssignStmt)
+	if !isAssign || len(assign.Lhs) != len(assign.Rhs) {
+		return values
+	}
+
+	for index, target := range assign.Lhs {
+		obj, _ := identObject(ast.Unparen(target), info)
+		if value := info.Types[assign.Rhs[index]].Value; obj != nil && value != nil {
+			values[obj] = value
+		}
+	}
+
+	return values
+}
+
+// constantWith folds expr to a constant, reading each variable in values as
+// its constant, or returns nil. Only comparisons fold beyond what the type
+// checker already did, since a loop condition is usually one comparison.
+func constantWith(expr ast.Expr, values map[types.Object]constant.Value, info *types.Info) constant.Value {
+	if value := info.Types[expr].Value; value != nil {
+		return value
+	}
+
+	switch typed := ast.Unparen(expr).(type) {
+	case *ast.Ident:
+		return values[info.ObjectOf(typed)]
+	case *ast.BinaryExpr:
+		if !isComparison(typed.Op) {
+			return nil
+		}
+
+		left, right := constantWith(typed.X, values, info), constantWith(typed.Y, values, info)
+		if left == nil || right == nil {
+			return nil
+		}
+
+		return constant.MakeBool(constant.Compare(left, typed.Op, right))
+	}
+
+	return nil
+}
+
+// isComparison reports whether op compares two operands to give a bool.
+func isComparison(op token.Token) bool {
+	return slices.Contains([]token.Token{token.EQL, token.NEQ, token.LSS, token.LEQ, token.GTR, token.GEQ}, op)
 }
