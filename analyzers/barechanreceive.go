@@ -376,32 +376,6 @@ func (bf *bareReceiveFacts) recordMakes(node ast.Node) {
 	}
 }
 
-// assignedValues returns the targets and values of an assignment or a var
-// declaration, or nil for any other node.
-func assignedValues(node ast.Node) ([]ast.Expr, []ast.Expr) {
-	switch typed := node.(type) {
-	case *ast.AssignStmt:
-		return typed.Lhs, typed.Rhs
-	case *ast.ValueSpec:
-		names := make([]ast.Expr, len(typed.Names))
-		for index, name := range typed.Names {
-			names[index] = name
-		}
-
-		return names, typed.Values
-	}
-
-	return nil, nil
-}
-
-// isBuiltinCall reports whether call calls the predeclared function name, so a
-// local that shadows the name does not match.
-func isBuiltinCall(call *ast.CallExpr, info *types.Info, name string) bool {
-	builtin, isBuiltin := typeutil.Callee(info, call).(*types.Builtin)
-
-	return isBuiltin && builtin.Name() == name
-}
-
 // recordSelect notes the select and each case's own send or receive. Receives
 // in a case operand move to the select's start, since Go evaluates every
 // operand on entering, and receives on the left of a case assignment move to
@@ -491,16 +465,37 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	posts := postEnds(lit.Body)
 	writes := writesIn(lit.Body, posts, bf.info)
 	deferred := deferredBodies(lit.Body)
+	selects := selectsIn(lit.Body)
 
 	// writeRunsFirst reports whether a write taking effect at writtenAt runs
-	// before code at firesAt. Go runs a deferred literal as its function
-	// returns, and runs the literals one function defers in the reverse order
-	// it deferred them, so a write inside one counts only for code inside it or
-	// in a literal deferred ahead of it.
+	// before code at firesAt.
 	writeRunsFirst := func(writtenAt, firesAt token.Pos) bool {
+		// Go evaluates every case operand and then runs only the picked case, so
+		// a write in one case never runs ahead of other code in that select.
+		if slices.ContainsFunc(selects, func(sel *ast.SelectStmt) bool {
+			picked := pickedCase(sel, writtenAt)
+
+			return picked >= 0 && spans(sel, firesAt) && pickedCase(sel, firesAt) != picked
+		}) {
+			return false
+		}
+
+		// Go runs a deferred literal as its function returns, in the reverse
+		// order that function deferred them. A write inside one counts for code
+		// inside it or in a literal deferred ahead of it, and when its function
+		// is called where it is written, for code after that call returns.
 		holder := innermostDeferred(deferred, writtenAt)
-		if holder != nil && !spans(holder.body, firesAt) {
-			return deferredAhead(deferred, holder, firesAt)
+		for holder != nil && !spans(holder.body, firesAt) {
+			if deferredAhead(deferred, holder, firesAt) {
+				return true
+			}
+
+			if !holder.returnsAt.IsValid() {
+				return false
+			}
+
+			writtenAt = effectIn(posts, holder.returnsAt)
+			holder = innermostDeferred(deferred, writtenAt)
 		}
 
 		runsAt := effectIn(posts, firesAt)
@@ -924,20 +919,6 @@ func (bf *bareReceiveFacts) firstLeave(goStmt *ast.GoStmt, body, loop *ast.Block
 	return loop.End()
 }
 
-// innermostSpanning returns the last of bodies holding pos, or nil. Bodies are
-// recorded outermost first, so that one is the innermost.
-func innermostSpanning(bodies []*ast.BlockStmt, pos token.Pos) *ast.BlockStmt {
-	var innermost *ast.BlockStmt
-
-	for _, body := range bodies {
-		if spans(body, pos) {
-			innermost = body
-		}
-	}
-
-	return innermost
-}
-
 // postSkipped reports whether pos sits in the post statement of a loop ending
 // before until, on a path that leaves the loop without running pos. Go runs
 // the post only after a pass, so a break skips it, and so does a failing first
@@ -1076,21 +1057,6 @@ func (bf *bareReceiveFacts) listLeavesAfter(list []ast.Stmt, loop *ast.BlockStmt
 	return !slices.ContainsFunc(bf.branches, func(branch *ast.BranchStmt) bool {
 		return branch.Pos() > pos && branch.Pos() < exitPos
 	})
-}
-
-// stmtList returns the statements node holds directly when it is a block or
-// a switch or select case, or nil.
-func stmtList(node ast.Node) []ast.Stmt {
-	switch typed := node.(type) {
-	case *ast.BlockStmt:
-		return typed.List
-	case *ast.CaseClause:
-		return typed.Body
-	case *ast.CommClause:
-		return typed.Body
-	}
-
-	return nil
 }
 
 // anyOnEveryPath reports whether one of goal.events, sitting before
@@ -1277,13 +1243,6 @@ func (bf *bareReceiveFacts) exitsEndless(stmt *ast.SelectStmt, exit *ast.BranchS
 	return target != nil && target != loop && spans(target, loop.Pos()) && !bf.restartsEndless(stmt, exit)
 }
 
-// reachedThrough reports whether a pass of loop reaches pos only through stmt:
-// pos sits in stmt, whose cases are checked on their own, or after stmt when
-// stmt is a statement of loop's own list and so runs on every pass.
-func reachedThrough(stmt *ast.SelectStmt, loop *ast.BlockStmt, pos token.Pos) bool {
-	return spans(stmt, pos) || (pos >= stmt.End() && slices.Contains(loop.List, ast.Stmt(stmt)))
-}
-
 // branchedBody returns the body of the statement whose current pass branch
 // cuts short: the labeled statement for a continue or break with a label, or
 // else the innermost loop holding a continue. A break with no label ends only
@@ -1323,6 +1282,68 @@ func (bf *bareReceiveFacts) leavesLoop(stmt ast.Stmt, loop *ast.BlockStmt) bool 
 	}
 
 	return false
+}
+
+// assignedValues returns the targets and values of an assignment or a var
+// declaration, or nil for any other node.
+func assignedValues(node ast.Node) ([]ast.Expr, []ast.Expr) {
+	switch typed := node.(type) {
+	case *ast.AssignStmt:
+		return typed.Lhs, typed.Rhs
+	case *ast.ValueSpec:
+		names := make([]ast.Expr, len(typed.Names))
+		for index, name := range typed.Names {
+			names[index] = name
+		}
+
+		return names, typed.Values
+	}
+
+	return nil, nil
+}
+
+// isBuiltinCall reports whether call calls the predeclared function name, so a
+// local that shadows the name does not match.
+func isBuiltinCall(call *ast.CallExpr, info *types.Info, name string) bool {
+	builtin, isBuiltin := typeutil.Callee(info, call).(*types.Builtin)
+
+	return isBuiltin && builtin.Name() == name
+}
+
+// innermostSpanning returns the last of bodies holding pos, or nil. Bodies are
+// recorded outermost first, so that one is the innermost.
+func innermostSpanning(bodies []*ast.BlockStmt, pos token.Pos) *ast.BlockStmt {
+	var innermost *ast.BlockStmt
+
+	for _, body := range bodies {
+		if spans(body, pos) {
+			innermost = body
+		}
+	}
+
+	return innermost
+}
+
+// stmtList returns the statements node holds directly when it is a block or
+// a switch or select case, or nil.
+func stmtList(node ast.Node) []ast.Stmt {
+	switch typed := node.(type) {
+	case *ast.BlockStmt:
+		return typed.List
+	case *ast.CaseClause:
+		return typed.Body
+	case *ast.CommClause:
+		return typed.Body
+	}
+
+	return nil
+}
+
+// reachedThrough reports whether a pass of loop reaches pos only through stmt:
+// pos sits in stmt, whose cases are checked on their own, or after stmt when
+// stmt is a statement of loop's own list and so runs on every pass.
+func reachedThrough(stmt *ast.SelectStmt, loop *ast.BlockStmt, pos token.Pos) bool {
+	return spans(stmt, pos) || (pos >= stmt.End() && slices.Contains(loop.List, ast.Stmt(stmt)))
 }
 
 // breakableBody returns the body of node when a break can end it, as a loop,
@@ -1451,10 +1472,13 @@ func writesIn(body *ast.BlockStmt, posts map[ast.Stmt]token.Pos, info *types.Inf
 
 // deferredCall is the body of a function literal a defer statement calls and
 // runAt, the end of the function body holding that defer statement, since Go
-// runs the literal only as that function returns.
+// runs the literal only as that function returns. returnsAt is the closing
+// parenthesis of a call that invokes that function where it is written, or
+// token.NoPos when nothing does.
 type deferredCall struct {
-	body  *ast.BlockStmt
-	runAt token.Pos
+	body      *ast.BlockStmt
+	runAt     token.Pos
+	returnsAt token.Pos
 }
 
 // deferredBodies returns each function literal a defer statement in body
@@ -1464,16 +1488,28 @@ func deferredBodies(body *ast.BlockStmt) []deferredCall {
 
 	// ast.Inspect visits a function literal before the statements inside it, so
 	// the last body here holding a defer statement is the one it returns from.
+	// It visits a defer or go statement before its call, and a call before the
+	// literal it calls, so both maps are filled before a lookup needs them.
 	funcBodies := []*ast.BlockStmt{body}
+	scheduled := map[*ast.CallExpr]bool{}
+	invoked := map[*ast.BlockStmt]token.Pos{}
 
 	ast.Inspect(body, func(node ast.Node) bool {
 		switch typed := node.(type) {
 		case *ast.FuncLit:
 			funcBodies = append(funcBodies, typed.Body)
+		case *ast.GoStmt:
+			scheduled[typed.Call] = true
+		case *ast.CallExpr:
+			if lit, isLit := ast.Unparen(typed.Fun).(*ast.FuncLit); isLit && !scheduled[typed] {
+				invoked[lit.Body] = typed.Rparen
+			}
 		case *ast.DeferStmt:
+			scheduled[typed.Call] = true
+
 			if lit, isLit := ast.Unparen(typed.Call.Fun).(*ast.FuncLit); isLit {
 				holder := innermostSpanning(funcBodies, typed.Pos())
-				calls = append(calls, deferredCall{body: lit.Body, runAt: holder.End()})
+				calls = append(calls, deferredCall{body: lit.Body, runAt: holder.End(), returnsAt: invoked[holder]})
 			}
 		}
 
@@ -1537,6 +1573,22 @@ func postEnds(body *ast.BlockStmt) map[ast.Stmt]token.Pos {
 	})
 
 	return ends
+}
+
+// selectsIn returns each select statement in body, nested function literals
+// included.
+func selectsIn(body *ast.BlockStmt) []*ast.SelectStmt {
+	var selects []*ast.SelectStmt
+
+	ast.Inspect(body, func(node ast.Node) bool {
+		if sel, isSelect := node.(*ast.SelectStmt); isSelect {
+			selects = append(selects, sel)
+		}
+
+		return true
+	})
+
+	return selects
 }
 
 // effectIn returns where code written at pos runs given posts from postEnds:

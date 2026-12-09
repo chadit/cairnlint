@@ -136,6 +136,23 @@ func TestPassesSynctestBubble(t *testing.T) {
 	})
 }
 
+// Not flagged: parentheses around the callback still pass it to
+// synctest.Test, so a deadlocked bubble fails the test instead of hanging.
+func TestPassesParenthesizedSynctestBubble(t *testing.T) {
+	synctest.Test(t, (func(t *testing.T) {
+		held := make(chan struct{})
+		srv := newFakeServer(func() { close(held) })
+		done := make(chan error, resultSlots)
+		go func() {
+			done <- fetch(srv)
+		}()
+		<-held
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}))
+}
+
 // Not flagged: the result is read before the test waits on held.
 func TestPassesResultReceivedFirst(t *testing.T) {
 	held := make(chan struct{})
@@ -512,6 +529,43 @@ func TestReportedParameterSendBeforeReassignment(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Flagged: Go runs only the case a select picks, so when it takes default
+// the send reaches done with out unchanged, and the result sits unread.
+func TestReportedSelectSiblingCaseReassignment(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		select {
+		case <-stop:
+			out = nil
+		default:
+			out <- serve()
+		}
+	}(done)
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the case clears out before it sends, so nothing the goroutine
+// sends reaches done.
+func TestPassesSelectSameCaseReassignment(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		select {
+		case <-stop:
+		default:
+			out = nil
+			out <- serve()
+		}
+	}(done)
+	<-held
 }
 
 // Flagged: parentheses around the channel the goroutine sends on still name
@@ -3028,6 +3082,60 @@ func TestReportedDeferredReassignmentAfterDeferredClose(t *testing.T) {
 		done <- serve()
 	}(held)
 	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the inner function runs its deferred call as it returns, before
+// the goroutine closes ch, so the close reaches spare and the test waits on
+// held with done unread.
+func TestReportedInvokedDeferredReassignmentBeforeClose(t *testing.T) {
+	held := make(chan struct{})
+	spare := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(ch chan<- struct{}) {
+		func() { defer func() { ch = spare }() }()
+		close(ch)
+		done <- serve()
+	}(held)
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the goroutine closes held before the inner function gives ch a
+// new channel.
+func TestPassesCloseBeforeInvokedDeferredReassignment(t *testing.T) {
+	held := make(chan struct{})
+	spare := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(ch chan<- struct{}) {
+		close(ch)
+		func() { defer func() { ch = spare }() }()
+		done <- serve()
+	}(held)
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the inner function closes held before it returns and runs the
+// deferred call that gives ch a new channel.
+func TestPassesInvokedCloseBeforeItsDeferredReassignment(t *testing.T) {
+	held := make(chan struct{})
+	spare := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(ch chan<- struct{}) {
+		func() {
+			defer func() { ch = spare }()
+			close(ch)
+		}()
+		done <- serve()
+	}(held)
+	<-held
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}

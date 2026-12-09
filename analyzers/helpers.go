@@ -262,16 +262,16 @@ func isInsideSynctestClosure(stack []ast.Node, info *types.Info) bool {
 }
 
 // isInsideClosureArgOf walks the stack looking for a function literal that is
-// an argument to a call accepted by isTarget.
+// an argument to a call accepted by isTarget, parentheses around it included.
 func isInsideClosureArgOf(stack []ast.Node, isTarget func(*ast.CallExpr) bool) bool {
 	for idx := range slices.Backward(stack) {
 		funcLit, isFuncLit := stack[idx].(*ast.FuncLit)
-		if !isFuncLit || idx == 0 {
+		if !isFuncLit {
 			continue
 		}
 
-		parentCall, isCall := stack[idx-1].(*ast.CallExpr)
-		if !isCall {
+		parentCall := callAbove(stack, idx)
+		if parentCall == nil {
 			continue
 		}
 
@@ -281,6 +281,23 @@ func isInsideClosureArgOf(stack []ast.Node, isTarget func(*ast.CallExpr) bool) b
 	}
 
 	return false
+}
+
+// callAbove returns the call expression holding the node at stack[idx], past
+// any parentheses between them, or nil when the first node above them is not
+// a call.
+func callAbove(stack []ast.Node, idx int) *ast.CallExpr {
+	for parent := idx - 1; parent >= 0; parent-- {
+		if _, isParen := stack[parent].(*ast.ParenExpr); isParen {
+			continue
+		}
+
+		call, _ := stack[parent].(*ast.CallExpr)
+
+		return call
+	}
+
+	return nil
 }
 
 // isTestingType reports whether typ is testing.T, testing.B, testing.F, or
@@ -378,10 +395,11 @@ func exprStmtCall(stmt ast.Stmt) *ast.CallExpr {
 	return call
 }
 
-// isFuncLitArg reports whether lit appears as an argument in call.
+// isFuncLitArg reports whether lit appears as an argument in call, with or
+// without parentheses around it.
 func isFuncLitArg(call *ast.CallExpr, lit *ast.FuncLit) bool {
 	for _, arg := range call.Args {
-		if arg == lit {
+		if ast.Unparen(arg) == lit {
 			return true
 		}
 	}
