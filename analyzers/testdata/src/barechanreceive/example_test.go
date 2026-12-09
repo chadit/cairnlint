@@ -1039,6 +1039,27 @@ func TestReportedStartedOnEarlierPass(t *testing.T) {
 	}
 }
 
+// Not flagged: range resultSlots runs one pass, so the case that starts the
+// goroutine never leads to a later pass that waits on held in the default case.
+func TestPassesStartedOnOnlyPass(t *testing.T) {
+	held := make(chan struct{})
+	start := make(chan struct{}, resultSlots)
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	for range resultSlots {
+		select {
+		case <-start:
+			go func() {
+				done <- fetch(srv)
+			}()
+			continue
+		default:
+			<-held
+		}
+	}
+}
+
 // Not flagged: the case that starts the goroutine returns, so no later pass
 // runs and the default case waits on held with nothing started.
 func TestPassesStartingCaseReturnsBeforeDefaultWait(t *testing.T) {
@@ -2354,6 +2375,30 @@ outer:
 		default:
 			if retry {
 				break outer
+			}
+			return
+		}
+	}
+	<-held // want `receive`
+}
+
+// Flagged: the labeled continue skips the default case's return and starts no
+// second pass, so the loop ends and held runs with the worker's result unread.
+func TestReportedOuterContinueSkipsDefaultReturn(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	retry := testing.Short()
+	go func() {
+		done <- fetch(srv)
+	}()
+outer:
+	for range resultSlots {
+		select {
+		case <-done:
+		default:
+			if retry {
+				continue outer
 			}
 			return
 		}

@@ -143,6 +143,7 @@ type bareReceiveFacts struct {
 	conds         map[*ast.BlockStmt]ast.Expr
 	passStarts    map[*ast.BlockStmt]token.Pos
 	mayNotRun     map[*ast.BlockStmt]bool
+	noLaterPass   map[*ast.BlockStmt]bool
 	info          *types.Info
 	goroutines    []startedGoroutine
 	selects       []*ast.SelectStmt
@@ -171,6 +172,7 @@ func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 		conds:         map[*ast.BlockStmt]ast.Expr{},
 		passStarts:    map[*ast.BlockStmt]token.Pos{},
 		mayNotRun:     map[*ast.BlockStmt]bool{},
+		noLaterPass:   map[*ast.BlockStmt]bool{},
 		info:          info,
 	}
 
@@ -219,6 +221,7 @@ func (bf *bareReceiveFacts) record(node ast.Node) {
 		bf.recordFor(typed)
 	case *ast.RangeStmt:
 		bf.loopBodies = append(bf.loopBodies, typed.Body)
+		bf.noLaterPass[typed.Body] = rangesOnceAtMost(typed, bf.info)
 		bf.recordReassignment(typed, typed.Body.Pos())
 
 		// Go receives from a ranged channel before each pass, while any other
@@ -557,7 +560,7 @@ func (bf *bareReceiveFacts) unreadSamePass(result pendingResult, wait pathGoal) 
 // loop's passes while an outer one starts the launch again.
 func (bf *bareReceiveFacts) unreadNextPass(result pendingResult, wait pathGoal) bool {
 	return slices.ContainsFunc(bf.loopBodies, func(loop *ast.BlockStmt) bool {
-		return spans(loop, result.launch.Pos()) && bf.runsEachPass(loop, wait.until.pos) &&
+		return !bf.noLaterPass[loop] && spans(loop, result.launch.Pos()) && bf.runsEachPass(loop, wait.until.pos) &&
 			bf.unreadLaterPass(result, loop, wait)
 	})
 }
@@ -964,8 +967,8 @@ func (bf *bareReceiveFacts) onEveryPath(pos token.Pos, scope ast.Node, goal path
 
 // everyCaseCovers reports whether stmt cannot reach goal.until without an
 // event: the case holding the event at pos reaches goal.until with no break
-// before pos going on toward it, and each other case leaves before goal.until
-// or holds an event on every select path through it.
+// or continue before pos going on toward it, and each other case leaves before
+// goal.until or holds an event on every select path through it.
 func (bf *bareReceiveFacts) everyCaseCovers(stmt *ast.SelectStmt, pos token.Pos, goal pathGoal) bool {
 	eventCase := pickedCase(stmt, pos)
 
@@ -976,7 +979,7 @@ func (bf *bareReceiveFacts) everyCaseCovers(stmt *ast.SelectStmt, pos token.Pos,
 		}
 
 		leaves := bf.leavesBefore(stmt, comm, goal.until.pos)
-		if index == eventCase && (leaves || bf.breaksToward(stmt, comm, goal.until.pos, pos)) {
+		if index == eventCase && (leaves || bf.jumpsToward(stmt, comm, goal.until.pos, pos)) {
 			return false
 		}
 
@@ -990,8 +993,8 @@ func (bf *bareReceiveFacts) everyCaseCovers(stmt *ast.SelectStmt, pos token.Pos,
 
 // caseHolds reports whether the case of stmt at index runs one of
 // goal.events on every select path through it to goal.until. An event after a
-// break that can go on toward goal.until does not count, since that path skips
-// it.
+// break or continue that can go on toward goal.until does not count, since
+// that path skips it.
 func (bf *bareReceiveFacts) caseHolds(stmt *ast.SelectStmt, index int, goal pathGoal) bool {
 	comm, isComm := stmt.Body.List[index].(*ast.CommClause)
 	if !isComm {
@@ -999,18 +1002,18 @@ func (bf *bareReceiveFacts) caseHolds(stmt *ast.SelectStmt, index int, goal path
 	}
 
 	return slices.ContainsFunc(goal.events, func(pos token.Pos) bool {
-		return pickedCase(stmt, pos) == index && !bf.breaksToward(stmt, comm, goal.until.pos, pos) &&
+		return pickedCase(stmt, pos) == index && !bf.jumpsToward(stmt, comm, goal.until.pos, pos) &&
 			bf.onEveryPath(pos, comm, goal)
 	})
 }
 
 // leavesBefore reports whether comm, a case of stmt, never reaches until: it
-// ends the function, or it ends in a continue of a loop or a labeled break of
-// a statement whose body holds until. A break that ends the select, or a
-// labeled break of a statement holding it whose body does not hold until,
-// goes on toward until, wherever it sits in comm.
+// ends the function, or ends in a continue or labeled break of a statement
+// whose body holds until. A break anywhere in comm that ends the select, or a
+// break or continue of an enclosing statement not holding until, goes on
+// toward until.
 func (bf *bareReceiveFacts) leavesBefore(stmt *ast.SelectStmt, comm *ast.CommClause, until token.Pos) bool {
-	if len(comm.Body) == 0 || bf.breaksToward(stmt, comm, until, comm.End()) {
+	if len(comm.Body) == 0 || bf.jumpsToward(stmt, comm, until, comm.End()) {
 		return false
 	}
 
@@ -1037,17 +1040,20 @@ func (bf *bareReceiveFacts) breaksSelect(stmt *ast.SelectStmt, comm *ast.CommCla
 	})
 }
 
-// breaksToward reports whether some break in comm, a case of stmt, written
-// before limit, goes on toward until: one that ends stmt, or a labeled break
-// of a statement holding stmt whose body does not hold until. Go goes on after
-// the statement a break ends, so the rest of the case does not run.
-func (bf *bareReceiveFacts) breaksToward(stmt *ast.SelectStmt, comm *ast.CommClause, until, limit token.Pos) bool {
-	return slices.ContainsFunc(bf.breaks, func(branch *ast.BranchStmt) bool {
+// jumpsToward reports whether some break or continue in comm, a case of stmt,
+// written before limit, goes on toward until and skips the rest of the case:
+// a break that ends stmt, or a break or continue of a statement holding stmt
+// whose body does not hold until, since Go goes on after it once it ends.
+func (bf *bareReceiveFacts) jumpsToward(stmt *ast.SelectStmt, comm *ast.CommClause, until, limit token.Pos) bool {
+	return slices.ContainsFunc(slices.Concat(bf.breaks, bf.continues), func(branch *ast.BranchStmt) bool {
 		if !spans(comm, branch.Pos()) || branch.Pos() >= limit {
 			return false
 		}
 
 		target := bf.breakTarget(branch)
+		if branch.Tok == token.CONTINUE {
+			target = bf.branchedBody(branch)
+		}
 
 		return target == stmt.Body || (target != nil && spans(target, stmt.Pos()) && !spans(target, until))
 	})
@@ -1425,6 +1431,18 @@ func closedChan(node ast.Node, info *types.Info) types.Object {
 	obj, _ := identObject(ast.Unparen(call.Args[0]), info)
 
 	return obj
+}
+
+// rangesOnceAtMost reports whether stmt ranges over an integer constant of one
+// or less, since Go runs such a loop for the values 0 through n-1 and so never
+// starts a second pass.
+func rangesOnceAtMost(stmt *ast.RangeStmt, info *types.Info) bool {
+	bound := info.Types[stmt.X].Value
+	if bound == nil || bound.Kind() != constant.Int {
+		return false
+	}
+
+	return constant.Compare(bound, token.LEQ, constant.MakeInt64(1))
 }
 
 // firstCheckHolds reports whether the loop's condition is true when Go first
