@@ -3157,3 +3157,120 @@ func TestPassesDeferredCloseAfterDeferredReassignment(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Flagged: the default case leaves out alone, so on that path the send below
+// the select reaches done and the result sits unread.
+func TestReportedSendAfterSelectSiblingCaseReassignment(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		select {
+		case <-stop:
+			out = nil
+		default:
+		}
+		out <- serve()
+	}(done)
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the default case returns, so only the path that cleared out
+// reaches the send.
+func TestPassesSendAfterSelectSiblingCaseReturns(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		select {
+		case <-stop:
+			out = nil
+		default:
+			return
+		}
+		out <- serve()
+	}(done)
+	<-held
+}
+
+// Not flagged: every case clears out, so the send below the select never
+// reaches done.
+func TestPassesSendAfterSelectEveryCaseReassignment(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		select {
+		case <-stop:
+			out = nil
+		default:
+			out = nil
+		}
+		out <- serve()
+	}(done)
+	<-held
+}
+
+// Not flagged: result holds the same channel as done, so the receive reads
+// the worker's result.
+func TestPassesReceiveThroughLocalCopy(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	result := done
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the test reads the result through a copy of done before it
+// waits on held, which fetch closes before it returns.
+func TestPassesReceiveThroughTypedCopyBeforeWait(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	var result <-chan error = done
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	<-held
+}
+
+// Not flagged: a copy of a copy still holds the channel done holds.
+func TestPassesReceiveThroughCopyOfCopy(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	first := done
+	result := first
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: result takes a new channel before the wait, so the receive no
+// longer reads done and the worker's result sits unread.
+func TestReportedReceiveThroughReassignedCopy(t *testing.T) {
+	done := make(chan error, resultSlots)
+	spare := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	result := done
+	result = spare
+	if err := <-result; err != nil { // want `receive`
+		t.Fatal(err)
+	}
+}
