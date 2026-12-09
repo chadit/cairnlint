@@ -649,6 +649,8 @@ inferred type parameter, that argument counts only when it infers the same type
 parameter, or one tied to it. A constraint such as `S ~[]E` ties `S` to `E`,
 and so does a generic function argument whose type parameter fills both, such
 as `identity[T any](T) T` passed as the `func(A) B` of `apply[A, B any]`.
+When the callback type has build-specific definitions, a literal whose type
+is inferred through that callback accepts only an untyped replacement.
 A `min` or `max` operand still counts every other operand.
 
 An `==` or `!=` comparison with an untyped constant accepts a constant of any
