@@ -409,16 +409,18 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 
 	started := startedGoroutine{stmt: stmt, bound: map[types.Object]bool{}}
 	passed := passedArgs(stmt, lit, bf.info)
-	assignedAt := firstAssignments(lit.Body, bf.info)
+	posts := postEnds(lit.Body)
+	assignedAt := firstAssignments(lit.Body, posts, bf.info)
 
-	// A send or close on a parameter, written before the body first assigns
-	// that parameter, reaches the channel the go statement passed for it.
-	// Anything else, nil included, stays as it is.
+	// A send or close on a parameter that runs before the body first assigns
+	// that parameter reaches the channel the go statement passed for it. One in
+	// a for loop's post statement runs after the loop body. Anything else, nil
+	// included, stays as it is.
 	reached := func(ch types.Object, pos token.Pos) types.Object {
 		arg, isParam := passed[ch]
 		assigned, isAssigned := assignedAt[ch]
 
-		if !isParam || (isAssigned && pos >= assigned) {
+		if !isParam || (isAssigned && effectIn(posts, pos) >= assigned) {
 			return ch
 		}
 
@@ -481,12 +483,22 @@ func (bf *bareReceiveFacts) firesBetween(obj types.Object, from, until, ran toke
 // go statement needs a read of its result.
 func (bf *bareReceiveFacts) unreadAtWait(recv chanOp) types.Object {
 	for _, started := range bf.goroutines {
-		// Every path checked for started runs its launch, so a loop holding the
-		// launch ran a pass, and its post statement runs unless a break skips it.
-		for _, fires := range bf.fireSets(recv.obj, token.NoPos, recv.at, started.stmt.Pos()) {
-			if result := bf.firstUnread(started, pathGoal{events: fires, until: &recv}); result != nil {
-				return result
-			}
+		if result := bf.unreadFrom(started, recv); result != nil {
+			return result
+		}
+	}
+
+	return nil
+}
+
+// unreadFrom returns the result channel of started that some path leaves
+// unread when recv runs with its channel still unmade, or nil. Every path
+// checked runs the launch, so a loop holding it ran a pass, and its post
+// statement runs unless a break skips it.
+func (bf *bareReceiveFacts) unreadFrom(started startedGoroutine, recv chanOp) types.Object {
+	for _, fires := range bf.fireSets(recv.obj, token.NoPos, recv.at, started.stmt.Pos()) {
+		if result := bf.firstUnread(started, pathGoal{events: fires, until: &recv}); result != nil {
+			return result
 		}
 	}
 
@@ -792,11 +804,7 @@ func (bf *bareReceiveFacts) postSkipped(pos, until token.Pos, ran ...token.Pos) 
 // with body. One inside an if counts, since it can run.
 func (bf *bareReceiveFacts) canBreak(body *ast.BlockStmt) bool {
 	return slices.ContainsFunc(bf.breaks, func(branch *ast.BranchStmt) bool {
-		if branch.Label != nil {
-			return bf.branchedBody(branch) == body
-		}
-
-		return innermostSpanning(bf.breakables, branch.Pos()) == body
+		return bf.breakTarget(branch) == body
 	})
 }
 
@@ -950,14 +958,17 @@ func (bf *bareReceiveFacts) onEveryPath(pos token.Pos, scope ast.Node, goal path
 			return untilCase != eventCase
 		}
 
-		return !bf.everyCaseCovers(stmt, eventCase, goal)
+		return !bf.everyCaseCovers(stmt, pos, goal)
 	})
 }
 
 // everyCaseCovers reports whether stmt cannot reach goal.until without an
-// event: the case at eventCase reaches goal.until, and each other case leaves
-// before goal.until or holds an event on every select path through it.
-func (bf *bareReceiveFacts) everyCaseCovers(stmt *ast.SelectStmt, eventCase int, goal pathGoal) bool {
+// event: the case holding the event at pos reaches goal.until with no break
+// before pos going on toward it, and each other case leaves before goal.until
+// or holds an event on every select path through it.
+func (bf *bareReceiveFacts) everyCaseCovers(stmt *ast.SelectStmt, pos token.Pos, goal pathGoal) bool {
+	eventCase := pickedCase(stmt, pos)
+
 	for index, clause := range stmt.Body.List {
 		comm, isComm := clause.(*ast.CommClause)
 		if !isComm {
@@ -965,7 +976,7 @@ func (bf *bareReceiveFacts) everyCaseCovers(stmt *ast.SelectStmt, eventCase int,
 		}
 
 		leaves := bf.leavesBefore(stmt, comm, goal.until.pos)
-		if index == eventCase && leaves {
+		if index == eventCase && (leaves || bf.breaksToward(stmt, comm, goal.until.pos, pos)) {
 			return false
 		}
 
@@ -978,21 +989,28 @@ func (bf *bareReceiveFacts) everyCaseCovers(stmt *ast.SelectStmt, eventCase int,
 }
 
 // caseHolds reports whether the case of stmt at index runs one of
-// goal.events on every select path through it to goal.until.
+// goal.events on every select path through it to goal.until. An event after a
+// break that can go on toward goal.until does not count, since that path skips
+// it.
 func (bf *bareReceiveFacts) caseHolds(stmt *ast.SelectStmt, index int, goal pathGoal) bool {
-	scope := stmt.Body.List[index]
+	comm, isComm := stmt.Body.List[index].(*ast.CommClause)
+	if !isComm {
+		return false
+	}
 
 	return slices.ContainsFunc(goal.events, func(pos token.Pos) bool {
-		return pickedCase(stmt, pos) == index && bf.onEveryPath(pos, scope, goal)
+		return pickedCase(stmt, pos) == index && !bf.breaksToward(stmt, comm, goal.until.pos, pos) &&
+			bf.onEveryPath(pos, comm, goal)
 	})
 }
 
 // leavesBefore reports whether comm, a case of stmt, never reaches until: it
 // ends the function, or it ends in a continue of a loop or a labeled break of
-// a statement whose body holds until. Any other branch, such as a break with
-// no label, leaves only the select, and so does a break earlier in comm.
+// a statement whose body holds until. A break that ends the select, or a
+// labeled break of a statement holding it whose body does not hold until,
+// goes on toward until, wherever it sits in comm.
 func (bf *bareReceiveFacts) leavesBefore(stmt *ast.SelectStmt, comm *ast.CommClause, until token.Pos) bool {
-	if len(comm.Body) == 0 || bf.breaksSelect(stmt, comm) {
+	if len(comm.Body) == 0 || bf.breaksToward(stmt, comm, until, comm.End()) {
 		return false
 	}
 
@@ -1015,16 +1033,35 @@ func (bf *bareReceiveFacts) endsFunction(stmt *ast.SelectStmt, comm *ast.CommCla
 // since Go then goes on after stmt and skips the rest of the case.
 func (bf *bareReceiveFacts) breaksSelect(stmt *ast.SelectStmt, comm *ast.CommClause) bool {
 	return slices.ContainsFunc(bf.breaks, func(branch *ast.BranchStmt) bool {
-		if !spans(comm, branch.Pos()) {
+		return spans(comm, branch.Pos()) && bf.breakTarget(branch) == stmt.Body
+	})
+}
+
+// breaksToward reports whether some break in comm, a case of stmt, written
+// before limit, goes on toward until: one that ends stmt, or a labeled break
+// of a statement holding stmt whose body does not hold until. Go goes on after
+// the statement a break ends, so the rest of the case does not run.
+func (bf *bareReceiveFacts) breaksToward(stmt *ast.SelectStmt, comm *ast.CommClause, until, limit token.Pos) bool {
+	return slices.ContainsFunc(bf.breaks, func(branch *ast.BranchStmt) bool {
+		if !spans(comm, branch.Pos()) || branch.Pos() >= limit {
 			return false
 		}
 
-		if branch.Label != nil {
-			return bf.branchedBody(branch) == stmt.Body
-		}
+		target := bf.breakTarget(branch)
 
-		return innermostSpanning(bf.breakables, branch.Pos()) == stmt.Body
+		return target == stmt.Body || (target != nil && spans(target, stmt.Pos()) && !spans(target, until))
 	})
+}
+
+// breakTarget returns the body of the statement branch, a break, ends: the
+// labeled statement for a break with a label, or else the innermost loop,
+// switch, or select holding it.
+func (bf *bareReceiveFacts) breakTarget(branch *ast.BranchStmt) *ast.BlockStmt {
+	if branch.Label != nil {
+		return bf.branchedBody(branch)
+	}
+
+	return innermostSpanning(bf.breakables, branch.Pos())
 }
 
 // stmtEndsFunction reports whether stmt is a return, a panic, or a testing
@@ -1190,24 +1227,16 @@ func passedArgs(stmt *ast.GoStmt, lit *ast.FuncLit, info *types.Info) map[types.
 
 // firstAssignments returns where body first writes each object, through an
 // assignment or a range that assigns its key or value to existing variables.
-// A write in a for loop's post statement takes effect after the body, since
-// Go runs that statement after each pass.
-func firstAssignments(body *ast.BlockStmt, info *types.Info) map[types.Object]token.Pos {
+// A write in a for loop's post statement, found in posts from postEnds, takes
+// effect after the body, since Go runs that statement after each pass.
+func firstAssignments(body *ast.BlockStmt, posts map[ast.Stmt]token.Pos, info *types.Info) map[types.Object]token.Pos {
 	first := map[types.Object]token.Pos{}
-	postEnds := map[ast.Node]token.Pos{}
 
 	ast.Inspect(body, func(node ast.Node) bool {
-		if loop, isFor := node.(*ast.ForStmt); isFor && loop.Post != nil {
-			postEnds[loop.Post] = loop.Body.End()
-		}
-
-		writtenAt, isPost := postEnds[node]
-		if !isPost && node != nil {
-			writtenAt = node.Pos()
-		}
-
 		for _, target := range assignedExprs(node) {
 			obj, _ := identObject(ast.Unparen(target), info)
+			writtenAt := effectIn(posts, node.Pos())
+
 			if earliest, seen := first[obj]; obj != nil && (!seen || writtenAt < earliest) {
 				first[obj] = writtenAt
 			}
@@ -1217,6 +1246,38 @@ func firstAssignments(body *ast.BlockStmt, info *types.Info) map[types.Object]to
 	})
 
 	return first
+}
+
+// postEnds maps each for loop post statement in body, nested function
+// literals included, to the end of its loop's body, where Go runs it.
+func postEnds(body *ast.BlockStmt) map[ast.Stmt]token.Pos {
+	ends := map[ast.Stmt]token.Pos{}
+
+	ast.Inspect(body, func(node ast.Node) bool {
+		if loop, isFor := node.(*ast.ForStmt); isFor && loop.Post != nil {
+			ends[loop.Post] = loop.Body.End()
+		}
+
+		return true
+	})
+
+	return ends
+}
+
+// effectIn returns where code written at pos runs given posts from postEnds:
+// after the loop body for code in a post statement, or else pos. Taking the
+// latest end keeps map order out of it, since a post nested in another runs
+// after the outer loop's body too.
+func effectIn(posts map[ast.Stmt]token.Pos, pos token.Pos) token.Pos {
+	runsAt := pos
+
+	for post, end := range posts {
+		if spans(post, pos) {
+			runsAt = max(runsAt, end)
+		}
+	}
+
+	return runsAt
 }
 
 // assignedExprs returns the expressions node writes to when it is an

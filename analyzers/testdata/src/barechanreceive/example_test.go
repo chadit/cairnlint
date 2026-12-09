@@ -2335,3 +2335,132 @@ func TestPassesBodyAssignmentBeforeParamSend(t *testing.T) {
 	}(done)
 	<-held
 }
+
+// Flagged: the labeled break ends the loop instead of the select, so it skips
+// the default case's return and reaches held after the loop with the worker's
+// result unread.
+func TestReportedOuterBreakSkipsDefaultReturn(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	retry := testing.Short()
+	go func() {
+		done <- fetch(srv)
+	}()
+outer:
+	for range resultSlots {
+		select {
+		case <-done:
+		default:
+			if retry {
+				break outer
+			}
+			return
+		}
+	}
+	<-held // want `receive`
+}
+
+// Not flagged: the labeled break ends the loop that holds held, so the default
+// case leaves before the wait either way.
+func TestPassesOuterBreakPastHeld(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	retry := testing.Short()
+	go func() {
+		done <- fetch(srv)
+	}()
+outer:
+	for range resultSlots {
+		select {
+		case <-done:
+		default:
+			if retry {
+				break outer
+			}
+			return
+		}
+		<-held
+	}
+}
+
+// Flagged: the break leaves the select before the default case reads done, so
+// that read does not cover the path to held.
+func TestReportedBreakSkipsDefaultRead(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	retry := testing.Short()
+	go func() {
+		done <- fetch(srv)
+	}()
+	select {
+	case <-done:
+	default:
+		if retry {
+			break
+		}
+		<-done
+	}
+	<-held // want `receive`
+}
+
+// Not flagged: the default case reads done before its break, so every path to
+// held reads the worker's result.
+func TestPassesDefaultReadBeforeBreak(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	retry := testing.Short()
+	go func() {
+		done <- fetch(srv)
+	}()
+	select {
+	case <-done:
+	default:
+		<-done
+		if retry {
+			break
+		}
+		ping()
+	}
+	<-held
+}
+
+// Flagged: Go runs the post statement close(out) after the body gives out a
+// new channel, so the worker closes spare instead of held and the test waits
+// on held with done unread.
+func TestReportedPostCloseAfterParamReassignment(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(out chan<- struct{}) {
+		spare := make(chan struct{})
+		for pass := 0; pass < 1; close(out) {
+			out = spare
+			pass++
+		}
+		done <- serve()
+	}(held)
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: nothing gives out a new channel, so the post statement closes
+// held after the first pass.
+func TestPassesPostCloseOfParam(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(out chan<- struct{}) {
+		for pass := 0; pass < 1; close(out) {
+			pass++
+		}
+		done <- serve()
+	}(held)
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
