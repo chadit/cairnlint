@@ -644,8 +644,10 @@ function being called. For function literals, only the signature is checked.
 If another argument uses a build-dependent name, only untyped constants
 qualify for an inferred type parameter or a `min` or `max` operand. For an
 inferred type parameter, that argument counts only when it infers the same type
-parameter, or one that a constraint such as `S ~[]E` ties to it. A `min` or
-`max` operand still counts every other operand.
+parameter, or one tied to it. A constraint such as `S ~[]E` ties `S` to `E`,
+and so does a generic function argument whose type parameter fills both, such
+as `identity[T any](T) T` passed as the `func(A) B` of `apply[A, B any]`.
+A `min` or `max` operand still counts every other operand.
 
 An `==` or `!=` comparison with an untyped constant accepts a constant of any
 string type. If no constant fits the literal's own type, an explicit conversion

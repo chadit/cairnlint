@@ -62,3 +62,30 @@ func emitPair[A, B any](first A, second B) {}
 func emitPairNow() {
 	emitPair("dispatch-ready", dispatchWorkers) // want `string literal "dispatch-ready" duplicates constant dispatchReady`
 }
+
+// apply infers A and B apart, unless the function passed as f ties them.
+func apply[A, B any](value A, fallback B, f func(A) B) {}
+
+// identity joins A and B when passed to apply, since its T fills both.
+func identity[T any](value T) T {
+	return value
+}
+
+// convert leaves A and B apart when passed to apply, since T fills only A.
+func convert[T, U any](value T) U {
+	var zero U
+
+	return zero
+}
+
+// applyReady keeps its literal: identity ties A to B, and outside linux label
+// is a Phase, which labelReady cannot fill.
+func applyReady() {
+	apply("label-ready", label, identity)
+}
+
+// convertReadyNow reports: dispatchWorkers differs by build, yet convert ties
+// it only to B, and Go infers A from the literal alone.
+func convertReadyNow() {
+	apply("dispatch-ready", dispatchWorkers, convert) // want `string literal "dispatch-ready" duplicates constant dispatchReady`
+}

@@ -11,6 +11,7 @@ import (
 	"io"
 	"iter"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -885,7 +886,7 @@ func collectionSources(info *types.Info, call *ast.CallExpr) map[ast.Expr]ast.Ex
 // typeDeciders maps each argument of a call to the expressions whose types
 // decide its own: the callee, which sets the parameter types, and every
 // operand of min or max, which share one type. An argument filling a type
-// parameter the call infers adds the arguments inference reads (see
+// parameter the call infers takes the callee and what inference reads (see
 // inferenceInputs). duplicateOf checks them once a typed constant could match.
 func typeDeciders(info *types.Info, node ast.Node) map[ast.Expr][]ast.Expr {
 	call, isCall := node.(*ast.CallExpr)
@@ -906,7 +907,7 @@ func typeDeciders(info *types.Info, node ast.Node) map[ast.Expr][]ast.Expr {
 		case jointlyTyped:
 			deciders[arg] = everyOperand
 		case fillsInferred:
-			deciders[arg] = append([]ast.Expr{call.Fun}, inputs...)
+			deciders[arg] = inputs
 		default:
 			deciders[arg] = callee
 		}
@@ -916,10 +917,11 @@ func typeDeciders(info *types.Info, node ast.Node) map[ast.Expr][]ast.Expr {
 }
 
 // inferenceInputs maps each argument of call that fills an inferred type
-// parameter to the arguments whose parameter type names a type parameter in
-// its group (see typeParamGroups). Go infers each group from its own
-// arguments, so emitPair("dispatch-ready", dispatchWorkers) on
-// emitPair[A, B any] takes A from the literal alone.
+// parameter to the callee and the arguments whose parameter type names a
+// member of its group (see typeParamGroups), one slice per group so a long
+// call stays linear. Go infers each group from its own arguments, so
+// emitPair("dispatch-ready", dispatchWorkers) on emitPair[A, B any] takes A
+// from the literal alone.
 func inferenceInputs(info *types.Info, call *ast.CallExpr) map[ast.Expr][]ast.Expr {
 	ident, _ := calleeIdent(call.Fun)
 	generic, isFunc := info.Uses[ident].(*types.Func)
@@ -930,10 +932,15 @@ func inferenceInputs(info *types.Info, call *ast.CallExpr) map[ast.Expr][]ast.Ex
 	}
 
 	origin := generic.Origin().Signature()
-	groups := typeParamGroups(origin.TypeParams())
 	spread := call.Ellipsis.IsValid()
 	args := signatureArgs(info, call)
+	groups := typeParamGroups(info, origin, args, spread)
 	groupArgs := argsByGroup(origin, groups, args, spread)
+
+	for group, members := range groupArgs {
+		groupArgs[group] = append([]ast.Expr{call.Fun}, members...)
+	}
+
 	inputs := make(map[ast.Expr][]ast.Expr, len(inferred))
 
 	for index, arg := range args {
@@ -977,24 +984,123 @@ func groupsNamed(typ types.Type, groups map[*types.TypeParam]int) []int {
 	return named
 }
 
-// typeParamGroups labels each type parameter in own with a group, joining two
-// when either one's constraint names the other. In [S ~[]E, E any], S's core
-// type carries E, so the arguments for either decide both. A type parameter
-// outside own, such as a generic method's receiver one, is fixed by the
-// receiver and joins nothing.
-func typeParamGroups(own *types.TypeParamList) map[*types.TypeParam]int {
-	groups := make(map[*types.TypeParam]int, own.Len())
-	for typeParam := range own.TypeParams() {
-		groups[typeParam] = typeParam.Index()
+// typeParamGroups labels each type parameter the call binds with a group:
+// signature's own, then those of each generic function argument Go infers
+// alongside them. Two join when one's constraint names the other, as in
+// [S ~[]E, E any], or when unification matches them. A type parameter bound
+// elsewhere, such as a generic method's receiver one, joins nothing.
+func typeParamGroups(info *types.Info, signature *types.Signature, args []ast.Expr, spread bool) map[*types.TypeParam]int {
+	bound := slices.Collect(signature.TypeParams().TypeParams())
+
+	for _, arg := range args {
+		_, inferred := genericArgParams(info, arg)
+		bound = append(bound, inferred...)
 	}
 
-	for typeParam := range own.TypeParams() {
+	groups := make(map[*types.TypeParam]int, len(bound))
+	for position, typeParam := range bound {
+		groups[typeParam] = position
+	}
+
+	for _, typeParam := range bound {
 		for _, named := range typeParamsIn(typeParam.Constraint()) {
 			joinGroup(groups, groups[typeParam], named)
 		}
 	}
 
+	for index, arg := range args {
+		argSignature, inferred := genericArgParams(info, arg)
+		if len(inferred) > 0 {
+			unifyGroups(groups, paramType(signature, index, spread), argSignature)
+		}
+	}
+
 	return groups
+}
+
+// genericArgParams returns the generic signature of the function arg names
+// and the type parameters the call leaves to infer for it, or nil when arg
+// names no generic function or instantiates it in full.
+func genericArgParams(info *types.Info, arg ast.Expr) (*types.Signature, []*types.TypeParam) {
+	ident, explicit := calleeIdent(arg)
+
+	generic, isFunc := info.Uses[ident].(*types.Func)
+	if !isFunc {
+		return nil, nil
+	}
+
+	signature := generic.Origin().Signature()
+	typeParams := slices.Collect(signature.TypeParams().TypeParams())
+
+	if explicit >= len(typeParams) {
+		return nil, nil
+	}
+
+	return signature, typeParams[explicit:]
+}
+
+// unifyGroups joins the groups of type parameters that unifying left with
+// right would match. Matching shapes pair up component by component, so
+// func(A) B against convert's func(T) U ties A to T and B to U only. Past a
+// type parameter or a shape mismatch, every type parameter on either side
+// joins one group.
+func unifyGroups(groups map[*types.TypeParam]int, left, right types.Type) {
+	left, right = types.Unalias(left), types.Unalias(right)
+	leftParts, rightParts := componentTypes(left), componentTypes(right)
+
+	if !sameShape(left, right) || len(leftParts) != len(rightParts) {
+		joinAll(groups, append(typeParamsIn(left), typeParamsIn(right)...))
+
+		return
+	}
+
+	for index := range leftParts {
+		unifyGroups(groups, leftParts[index], rightParts[index])
+	}
+}
+
+// sameShape reports whether left and right are built the same way, so their
+// component types line up. A type parameter, interface, or union matches by
+// its type set rather than its structure, so it never has a shape to share.
+func sameShape(left, right types.Type) bool {
+	if setMatched(left) || setMatched(right) {
+		return false
+	}
+
+	leftNamed, leftIsNamed := left.(*types.Named)
+	rightNamed, rightIsNamed := right.(*types.Named)
+
+	if leftIsNamed && rightIsNamed {
+		return leftNamed.Origin() == rightNamed.Origin()
+	}
+
+	return reflect.TypeOf(left) == reflect.TypeOf(right)
+}
+
+func setMatched(typ types.Type) bool {
+	switch typ.(type) {
+	case *types.TypeParam, *types.Interface, *types.Union:
+		return true
+	}
+
+	return false
+}
+
+// joinAll joins the groups of every member groups holds into one, skipping
+// members bound elsewhere, such as explicitly instantiated ones.
+func joinAll(groups map[*types.TypeParam]int, members []*types.TypeParam) {
+	first := slices.IndexFunc(members, func(member *types.TypeParam) bool {
+		_, isBound := groups[member]
+
+		return isBound
+	})
+	if first < 0 {
+		return
+	}
+
+	for _, member := range members[first+1:] {
+		joinGroup(groups, groups[members[first]], member)
+	}
 }
 
 // joinGroup relabels every member of member's group to group, leaving groups
@@ -1014,14 +1120,24 @@ func joinGroup(groups map[*types.TypeParam]int, group int, member *types.TypePar
 
 // typeParamsIn returns every type parameter typ names at any depth. It stops
 // at a type parameter rather than reading its constraint, which
-// typeParamGroups follows on its own.
+// typeParamGroups follows on its own. Each type is expanded once, since
+// aliased interfaces that embed a shared one twice per layer would otherwise
+// double the walk at every layer.
 func typeParamsIn(typ types.Type) []*types.TypeParam {
 	var found []*types.TypeParam
 
+	visited := make(map[types.Type]bool)
 	pending := []types.Type{typ}
+
 	for len(pending) > 0 {
 		next := types.Unalias(pending[len(pending)-1])
 		pending = pending[:len(pending)-1]
+
+		if visited[next] {
+			continue
+		}
+
+		visited[next] = true
 
 		if typeParam, isTypeParam := next.(*types.TypeParam); isTypeParam {
 			found = append(found, typeParam)

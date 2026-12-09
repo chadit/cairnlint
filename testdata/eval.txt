@@ -213,7 +213,9 @@ flag dupconstliteral/dispatch.go:44 dupconstliteral
 flag dupconstliteral/dispatch.go:52 dupconstliteral
 flag dupconstliteral/dispatch.go:58 agentstubbody
 flag dupconstliteral/dispatch.go:63 dupconstliteral
+flag dupconstliteral/dispatch.go:67 agentstubbody
 flag dupconstliteral/dispatch.go:7 agentstubbody
+flag dupconstliteral/dispatch.go:90 dupconstliteral
 flag dupconstliteral/emit.go:16 dupconstliteral
 flag dupconstliteral/emit.go:30 dupconstliteral
 flag dupconstliteral/emit.go:40 dupconstliteral
@@ -259,6 +261,7 @@ flag dupconstliteral/label.go:73 dupconstliteral
 flag dupconstliteral/label.go:86 prefercolonequals
 flag dupconstliteral/label.go:92 slicescontains
 flag dupconstliteral/layers.go:227 dupconstliteral
+flag dupconstliteral/layers.go:237 dupconstliteral
 flag dupconstliteral/lineconst_test.go:1 externaltestpkg
 flag dupconstliteral/lineuse.go:5 agentstubbody
 flag dupconstliteral/linewalk.go:5 agentstubbody
