@@ -242,9 +242,10 @@ func (dc *dupConstChecker) stringConstsByValue() map[string][]*types.Const {
 
 // fixed reports whether named holds one value and type in every build that
 // compiles its file. A declared type or initializer that reads runtime.GOOS,
-// the word size, an array's length, or a type another build declares breaks
-// that, so a matching literal may differ or fail to compile elsewhere. Results
-// are cached because constants chain.
+// the word size, an array's length, or a type another build can declare
+// differently, such as an alias another package declares, breaks that, so a
+// matching literal may differ or fail to compile elsewhere. Results are
+// cached because constants chain.
 func (dc *dupConstChecker) fixed(named *types.Const) bool {
 	if known, seen := dc.fixedConsts[named]; seen {
 		return known
@@ -305,10 +306,8 @@ func (dc *dupConstChecker) fixedNode(node ast.Node) bool {
 	return named.Pkg() == dc.pass.Pkg && dc.buildsWith(named.Pos(), ident.Pos()) && dc.fixed(named)
 }
 
-// typeBuildsWith reports whether typ, when this package declares its name,
-// comes from a file in every build that compiles use's file. Another build
-// can declare any name in an alias chain differently, or the type a defined
-// type is defined from, as in type names labelNames, so each one is checked.
+// typeBuildsWith follows aliases and local type definitions. Each local name
+// in the chain must build wherever use does.
 func (dc *dupConstChecker) typeBuildsWith(typ types.Type, use token.Pos) bool {
 	for typ != nil {
 		named, hasName := typ.(interface{ Obj() *types.TypeName })
@@ -316,8 +315,7 @@ func (dc *dupConstChecker) typeBuildsWith(typ types.Type, use token.Pos) bool {
 			return true
 		}
 
-		typeName := named.Obj()
-		if typeName.Pkg() == dc.pass.Pkg && !dc.buildsWith(typeName.Pos(), use) {
+		if !dc.nameBuildsWith(named.Obj(), use) {
 			return false
 		}
 
@@ -325,6 +323,16 @@ func (dc *dupConstChecker) typeBuildsWith(typ types.Type, use token.Pos) bool {
 	}
 
 	return true
+}
+
+// Imported aliases can resolve to different types across builds. Predeclared
+// aliases, such as any, have no package and are stable.
+func (dc *dupConstChecker) nameBuildsWith(name *types.TypeName, use token.Pos) bool {
+	if name.Pkg() == dc.pass.Pkg {
+		return dc.buildsWith(name.Pos(), use)
+	}
+
+	return name.Pkg() == nil || !name.IsAlias()
 }
 
 // definedFrom returns the type on the right of typ's declaration: an alias's
@@ -881,15 +889,15 @@ func commonUnder(typ types.Type) types.Type {
 		return underlyingOf(typ)
 	}
 
-	terms, restricted := typeSetTerms(typeParam.Constraint())
-	if !restricted || len(terms) == 0 {
+	set := typeSetOf(typeParam.Constraint(), map[types.Type]typeSet{})
+	if !set.restricted || len(set.terms) == 0 {
 		return nil
 	}
 
-	first := terms[0].typ.Underlying()
+	first := set.terms[0].typ.Underlying()
 	differs := func(term typeTerm) bool { return !types.Identical(term.typ.Underlying(), first) }
 
-	if slices.ContainsFunc(terms, differs) {
+	if slices.ContainsFunc(set.terms, differs) {
 		return nil
 	}
 
@@ -903,62 +911,112 @@ type typeTerm struct {
 	tilde bool
 }
 
-// typeSetTerms returns the terms of bound's type set, as go/types computes it
-// in typeset.go. False means bound admits every type, as any, comparable, and
-// a method-only interface do. Embedded elements intersect, so
-// interface{ ~[]Note | ~[]int; ~[]Note | ~[]byte } holds only ~[]Note.
-func typeSetTerms(bound types.Type) ([]typeTerm, bool) {
+// A bound may require strict comparability even when it lists no type terms.
+type typeSet struct {
+	terms      []typeTerm
+	restricted bool
+	comparable bool
+}
+
+// Cache by unaliased type so a shared constraint is expanded once per walk.
+func typeSetOf(bound types.Type, memo map[types.Type]typeSet) typeSet {
+	key := types.Unalias(bound)
+	if set, seen := memo[key]; seen {
+		return set
+	}
+
+	set := buildTypeSet(key, memo)
+	memo[key] = set
+
+	return set
+}
+
+// Embedded elements intersect. A bound without explicit terms can still
+// require comparability through another interface.
+func buildTypeSet(bound types.Type, memo map[types.Type]typeSet) typeSet {
 	if union, isUnion := bound.(*types.Union); isUnion {
-		return unionTerms(union)
+		return unionSet(union, memo)
 	}
 
 	iface, isInterface := bound.Underlying().(*types.Interface)
 	if !isInterface {
-		return []typeTerm{{typ: bound}}, true
+		return typeSet{terms: []typeTerm{{typ: bound}}, restricted: true}
 	}
 
-	var (
-		terms      []typeTerm
-		restricted bool
-	)
-
+	var set typeSet
 	for embedded := range iface.EmbeddedTypes() {
-		embeddedTerms, embeddedRestricted := typeSetTerms(embedded)
-
-		switch {
-		case !embeddedRestricted:
-			continue
-		case restricted:
-			terms = intersectTerms(terms, embeddedTerms)
-		default:
-			terms, restricted = embeddedTerms, true
-		}
+		set = set.intersect(typeSetOf(embedded, memo))
 	}
 
-	return terms, restricted
+	if !set.restricted {
+		set.comparable = iface.IsComparable()
+	}
+
+	return set
 }
 
-// unionTerms returns the terms of union. A plain term may itself be an
-// interface, and one that admits every type makes the whole union do so.
-func unionTerms(union *types.Union) ([]typeTerm, bool) {
+// A plain union term may be an interface whose terms overlap other members.
+func unionSet(union *types.Union, memo map[types.Type]typeSet) typeSet {
 	var terms []typeTerm
 
 	for term := range union.Terms() {
 		if term.Tilde() {
-			terms = append(terms, typeTerm{tilde: true, typ: term.Type()})
+			terms = includeTerm(terms, typeTerm{tilde: true, typ: term.Type()})
 
 			continue
 		}
 
-		innerTerms, restricted := typeSetTerms(term.Type())
-		if !restricted {
-			return nil, false
+		inner := typeSetOf(term.Type(), memo)
+		if !inner.restricted {
+			return typeSet{}
 		}
 
-		terms = append(terms, innerTerms...)
+		for _, member := range inner.terms {
+			terms = includeTerm(terms, member)
+		}
 	}
 
-	return terms, true
+	return typeSet{terms: terms, restricted: true}
+}
+
+// Keep union terms disjoint so repeated embeddings cannot multiply their size.
+func includeTerm(terms []typeTerm, member typeTerm) []typeTerm {
+	overlaps := func(existing typeTerm) bool { return termsOverlap(existing, member) }
+	if member.tilde {
+		terms = slices.DeleteFunc(terms, overlaps)
+	} else if slices.ContainsFunc(terms, overlaps) {
+		return terms
+	}
+
+	return append(terms, member)
+}
+
+// Embedded constraints intersect. Clone the terms before filtering because
+// another embedding may reuse the unfiltered slice from the cache.
+func (set typeSet) intersect(other typeSet) typeSet {
+	comparableOnly := set.comparable || other.comparable
+
+	switch {
+	case !set.restricted:
+		set = other
+	case other.restricted:
+		set.terms = intersectTerms(set.terms, other.terms)
+	}
+
+	set.comparable = comparableOnly && !set.restricted
+	if comparableOnly && set.restricted {
+		set.terms = slices.DeleteFunc(slices.Clone(set.terms), notStrictlyComparable)
+	}
+
+	return set
+}
+
+func notStrictlyComparable(term typeTerm) bool {
+	// Implements checks strict comparability, including for struct fields
+	// with interface types that could panic during comparison.
+	comparableType, _ := types.Universe.Lookup("comparable").Type().Underlying().(*types.Interface)
+
+	return !types.Implements(term.typ, comparableType)
 }
 
 // intersectTerms returns the terms both left and right admit, as go/types'

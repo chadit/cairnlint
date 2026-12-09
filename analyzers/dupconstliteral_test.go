@@ -1,6 +1,7 @@
 package analyzers_test
 
 import (
+	"path/filepath"
 	"testing"
 
 	"golang.org/x/tools/go/analysis"
@@ -24,4 +25,10 @@ func TestDupConstLiteral(t *testing.T) {
 
 	testdata := analysistest.TestData()
 	analysistest.Run(t, testdata, wrapped[0], analyzerName)
+
+	// x/tools' go/ssa panics building a composite literal whose type
+	// parameter's constraint embeds comparable, and the eval runs the whole
+	// tool, SSA included, over analyzers/testdata/src, so this fixture has a
+	// root of its own.
+	analysistest.Run(t, filepath.Join(testdata, "outsideeval"), wrapped[0], "dupconstcomparable")
 }
