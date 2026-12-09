@@ -90,6 +90,26 @@ func convertReadyNow() {
 	apply("dispatch-ready", dispatchWorkers, convert) // want `string literal "dispatch-ready" duplicates constant dispatchReady`
 }
 
+// Mapper names the callback shape applyMapped takes.
+type Mapper[A, B any] func(A) B
+
+// applyMapped infers A and B apart, unless the function passed as f ties
+// them. Go unifies Mapper with that function through its func(A) B.
+func applyMapped[A, B any](value A, fallback B, f Mapper[A, B]) {}
+
+// convertMappedReadyNow reports: dispatchWorkers differs by build, yet
+// convert ties it only to B through Mapper's func(A) B, and Go infers A from
+// the literal alone.
+func convertMappedReadyNow() {
+	applyMapped("dispatch-ready", dispatchWorkers, convert) // want `string literal "dispatch-ready" duplicates constant dispatchReady`
+}
+
+// applyMappedReady keeps its literal: identity ties A to B through Mapper's
+// func(A) B, and outside linux label is a Phase, which labelReady cannot fill.
+func applyMappedReady() {
+	applyMapped("label-ready", label, identity)
+}
+
 // both infers A and B apart, even when one generic function fills f and g.
 func both[A, B any](first A, second B, f func(A) A, g func(B) B) (A, B) {
 	return f(first), g(second)
@@ -232,4 +252,22 @@ func boxedReadyNow(name string) bool {
 // a Phase outside linux, which labelReady cannot match.
 func boxedLabelReady() bool {
 	return pickBox.pick(boxedLabel()) == "label-ready"
+}
+
+// spread fills every result from first, so each result of a spread call fills
+// the one group of the call around it, and reading each result's arguments
+// again would multiply the walk at every level.
+func spread[T any](first, second, third, fourth T) (T, T, T, T) {
+	return first, first, first, first
+}
+
+// gather returns first, so its one group takes all four spread results.
+func gather[T any](first, second, third, fourth T) T {
+	return first
+}
+
+// spreadReadyNow reports: every level of spread infers T from name alone, and
+// the walk reads each nested call once however many results feed it.
+func spreadReadyNow(name string) bool {
+	return gather(spread(spread(spread(spread(spread(spread(spread(spread(spread(spread(spread(spread(spread(spread(spread(spread(name, name, name, name))))))))))))))))) == "dispatch-ready" // want `string literal "dispatch-ready" duplicates constant dispatchReady`
 }
