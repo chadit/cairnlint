@@ -28,3 +28,9 @@ type labelNames []string
 
 // labelKeys is keyed by arrays of plain strings in linux builds.
 type labelKeys map[[1]string]int
+
+// labelStream carries plain strings in linux builds.
+type labelStream chan string
+
+// platformValue holds whatever linux builds store in it.
+var platformValue any

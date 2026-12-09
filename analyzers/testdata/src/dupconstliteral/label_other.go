@@ -29,3 +29,9 @@ type labelNames []Phase
 
 // labelKeys is keyed by arrays of Phases outside linux.
 type labelKeys map[[1]Phase]int
+
+// labelStream carries Phases outside linux.
+type labelStream chan Phase
+
+// platformValue holds whatever other builds store in it.
+var platformValue any

@@ -112,3 +112,9 @@ func slicedReadyNow(name string) bool {
 func slicedLabelReady() bool {
 	return label[dispatchWorkers:] == "label-ready"
 }
+
+// instantiatedReadyNow reports: convert[int, string] writes U out as a string,
+// so dispatchWorkers fills only T and cannot change the result.
+func instantiatedReadyNow() bool {
+	return convert[int, string](dispatchWorkers) == "dispatch-ready" // want `string literal "dispatch-ready" duplicates constant dispatchReady`
+}
