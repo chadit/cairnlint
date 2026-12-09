@@ -1141,8 +1141,9 @@ func (bf *bareReceiveFacts) caseGoesOn(sel *ast.SelectStmt, index int, send para
 
 // firesBetween returns where the body sends on or closes obj, or starts a
 // goroutine that does so before returning, after span.from and ahead of
-// span.until. A fire in a loop's post statement that a path starting at
-// span.from and running span.ran can skip is left out.
+// span.until. When obj is a save, a fire on its source counts while the
+// source keeps the saved channel. A fire in a loop's post statement that a
+// path starting at span.from and running span.ran can skip is left out.
 func (bf *bareReceiveFacts) firesBetween(obj types.Object, span fireSpan) []token.Pos {
 	var fires []token.Pos
 
@@ -1153,7 +1154,8 @@ func (bf *bareReceiveFacts) firesBetween(obj types.Object, span fireSpan) []toke
 	}
 
 	for _, fire := range bf.bodyFires {
-		if fire.obj == obj && fire.from > span.from && fire.from < span.until &&
+		reaches := fire.obj == obj || bf.saveReaches(obj, fire.obj, fire.pos, span.until)
+		if reaches && fire.from > span.from && fire.from < span.until &&
 			!bf.postSkipped(fire.pos, span.until, span.from, span.ran) {
 			fires = append(fires, fire.pos)
 		}
@@ -1162,15 +1164,28 @@ func (bf *bareReceiveFacts) firesBetween(obj types.Object, span fireSpan) []toke
 	return fires
 }
 
-// firesOn reports whether fire reaches obj by until. Nothing writes a save, so
-// a fire on a save always reaches a receive that names that same save.
-// firedChan resolves a save to its source, so it alone misses that match.
+// firesOn reports whether fire reaches obj by until, directly or through the
+// source obj saves. Nothing writes a save, so a fire on a save always reaches
+// a receive that names that same save. firedChan resolves a save to its
+// source, so it alone misses that match.
 func (bf *bareReceiveFacts) firesOn(fire goroutineFire, obj types.Object, until token.Pos) bool {
 	if _, isSave := bf.saves[fire.named]; isSave && fire.named == obj {
 		return true
 	}
 
-	return bf.firedChan(fire, until) == obj
+	fired := bf.firedChan(fire, until)
+
+	return fired == obj || bf.saveReaches(obj, fired, fire.launch.Pos(), until)
+}
+
+// saveReaches reports whether a fire on target that starts at from reaches
+// save, a receive's variable. Nothing writes a save, so it shares target's
+// channel when target is its source and keeps one value from the earlier of
+// from and the save's declaration through until.
+func (bf *bareReceiveFacts) saveReaches(save, target types.Object, from, until token.Pos) bool {
+	source, isSave := bf.saves[save]
+
+	return isSave && bf.original(source, until) == target && bf.keepsValue(source, min(from, save.Pos()), until)
 }
 
 // firedChan returns the channel fire reaches by until. Nothing writes a save,
@@ -1408,14 +1423,30 @@ func (bf *bareReceiveFacts) unreadLaterPass(result pendingResult, loop *ast.Bloc
 }
 
 // remadeOnNextPass reports whether the pass after point makes the channel
-// wait.until reads again with make before the wait, in the post statement Go
-// runs first or on every select path through point.loop's body that
-// wait.events leave uncovered, so a fire on the earlier pass reaches only the
-// old channel.
+// wait.until reads again with make before the wait, so a fire on the earlier
+// pass reaches only the old channel. A save declared in point.loop is a new
+// variable each pass, so a make of its source ahead of the declaration gives
+// it a new channel too.
 func (bf *bareReceiveFacts) remadeOnNextPass(point nextPassPoint, wait pathGoal) bool {
+	if bf.remadeAhead(point, wait, wait.until.obj, *wait.until) {
+		return true
+	}
+
+	save := wait.until.obj
+	source, isSave := bf.saves[save]
+
+	return isSave && spans(point.loop, save.Pos()) &&
+		bf.remadeAhead(point, wait, source, chanOp{pos: save.Pos(), at: save.Pos()})
+}
+
+// remadeAhead reports whether the pass after point makes obj again with make
+// ahead of before, in the post statement Go runs first or on every select
+// path through point.loop's body to wait.until that wait.events leave
+// uncovered.
+func (bf *bareReceiveFacts) remadeAhead(point nextPassPoint, wait pathGoal, obj types.Object, before chanOp) bool {
 	post := bf.posts[point.body]
 
-	return slices.ContainsFunc(bf.made[wait.until.obj], func(change reassignment) bool {
+	return slices.ContainsFunc(bf.made[obj], func(change reassignment) bool {
 		if post != nil && spans(post, change.start) {
 			return true
 		}
@@ -1423,7 +1454,7 @@ func (bf *bareReceiveFacts) remadeOnNextPass(point nextPassPoint, wait pathGoal)
 		made := chanOp{pos: change.start, at: change.at}
 		events := slices.Concat([]token.Pos{change.start}, wait.events)
 
-		return spans(point.loop, change.start) && made.runsBefore(*wait.until) &&
+		return spans(point.loop, change.start) && made.runsBefore(before) &&
 			bf.anyOnEveryPath(pathGoal{events: events, until: wait.until})
 	})
 }
