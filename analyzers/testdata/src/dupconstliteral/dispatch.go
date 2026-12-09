@@ -338,3 +338,19 @@ func takeItemsReady() {
 func takeItemsWithoutItems() {
 	takeItems("label-ready", nil) // want `string literal "label-ready" duplicates constant labelReady`
 }
+
+// takeItemLists names itemList below the top of a parameter type, where Go
+// unifies exactly yet still sees through an alias to the build's definition.
+func takeItemLists[T any](value T, lists []itemList[T]) {}
+
+// takeItemListsReady keeps its literal: in linux builds T takes a string from
+// the literal, yet outside linux [][]Mode{} fixes T to Mode, which labelReady
+// cannot fill.
+func takeItemListsReady() {
+	takeItemLists("label-ready", [][]Mode{})
+}
+
+// An untyped nil gives inference nothing, so T is a string in both builds.
+func takeItemListsWithoutLists() {
+	takeItemLists("label-ready", nil) // want `string literal "label-ready" duplicates constant labelReady`
+}

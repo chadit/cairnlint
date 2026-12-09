@@ -940,8 +940,10 @@ func (dc *dupConstChecker) typedCandidateLiteral(expr ast.Expr) bool {
 
 // varyingParamGroups includes every type argument of a parameter type whose
 // definition can change across builds. Go unifies an argument with that
-// definition, so buildItems[T] ties T to a []Mode only where it is []T. Even
-// an argument unused in this build can decide the type of a literal elsewhere.
+// definition, so buildItems[T] ties T to a []Mode only where it is []T. Below
+// the top of a parameter type, Go still sees through an alias but matches a
+// defined type by name, so only a nested alias counts. An argument unused in
+// this build can decide a literal's type elsewhere.
 func (dc *dupConstChecker) varyingParamGroups(call genericCall, groups inferenceGroups) map[int]bool {
 	var typeArgs []types.Type
 
@@ -950,16 +952,7 @@ func (dc *dupConstChecker) varyingParamGroups(call genericCall, groups inference
 			continue
 		}
 
-		param := call.param(index)
-
-		applied, hasArgs := param.(interface{ TypeArgs() *types.TypeList })
-		if !hasArgs || applied.TypeArgs().Len() == 0 {
-			continue
-		}
-
-		if !dc.layoutBuildsWith(param, call.expr.Pos()) {
-			typeArgs = slices.AppendSeq(typeArgs, applied.TypeArgs().Types())
-		}
+		typeArgs = append(typeArgs, dc.varyingTypeArgs(call.param(index), call.expr.Pos())...)
 	}
 
 	varying := make(map[int]bool)
@@ -971,6 +964,51 @@ func (dc *dupConstChecker) varyingParamGroups(call genericCall, groups inference
 	}
 
 	return varying
+}
+
+// varyingTypeArgs walks every part of param, since []itemList[T] hides a
+// build-specific alias below its top. Each type is expanded once, as in
+// typeParamsIn.
+func (dc *dupConstChecker) varyingTypeArgs(param types.Type, use token.Pos) []types.Type {
+	typeArgs := dc.buildTypeArgs(param, use, true)
+	visited := map[types.Type]bool{param: true}
+	pending := componentTypes(types.Unalias(param))
+
+	for len(pending) > 0 {
+		next := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+
+		if visited[next] {
+			continue
+		}
+
+		visited[next] = true
+		typeArgs = append(typeArgs, dc.buildTypeArgs(next, use, false)...)
+		pending = append(pending, componentTypes(types.Unalias(next))...)
+	}
+
+	return typeArgs
+}
+
+// buildTypeArgs returns the type arguments of typ when its definition can
+// change across builds and unification reads that definition. At the top of a
+// parameter type Go can match a defined type through its underlying type, but
+// below the top only an alias is seen through.
+func (dc *dupConstChecker) buildTypeArgs(typ types.Type, use token.Pos, topLevel bool) []types.Type {
+	applied, hasArgs := typ.(interface{ TypeArgs() *types.TypeList })
+	if !hasArgs || applied.TypeArgs().Len() == 0 {
+		return nil
+	}
+
+	if _, isAlias := typ.(*types.Alias); !isAlias && !topLevel {
+		return nil
+	}
+
+	if dc.layoutBuildsWith(typ, use) {
+		return nil
+	}
+
+	return slices.Collect(applied.TypeArgs().Types())
 }
 
 // inferenceInputs maps each argument of call that fills an inferred type
