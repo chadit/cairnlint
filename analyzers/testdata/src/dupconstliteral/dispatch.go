@@ -89,3 +89,14 @@ func applyReady() {
 func convertReadyNow() {
 	apply("dispatch-ready", dispatchWorkers, convert) // want `string literal "dispatch-ready" duplicates constant dispatchReady`
 }
+
+// both infers A and B apart, even when one generic function fills f and g.
+func both[A, B any](first A, second B, f func(A) A, g func(B) B) (A, B) {
+	return f(first), g(second)
+}
+
+// bothReadyNow reports: identity fills f and g, yet Go gives each argument its
+// own T, so dispatchWorkers only reaches B, and Go infers A from the literal.
+func bothReadyNow() {
+	both("dispatch-ready", dispatchWorkers, identity, identity) // want `string literal "dispatch-ready" duplicates constant dispatchReady`
+}
