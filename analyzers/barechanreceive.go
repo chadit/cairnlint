@@ -188,7 +188,7 @@ type bareReceiveFacts struct {
 // collectBodyFacts walks body without entering nested function literals,
 // so a channel declared in an enclosing function is not local here.
 func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
-	aliases := localCopies(body, info)
+	aliases := localCopies(body, body, info)
 
 	facts := &bareReceiveFacts{
 		locals:        map[types.Object]bool{},
@@ -249,12 +249,23 @@ func (bf *bareReceiveFacts) original(obj types.Object, at token.Pos) types.Objec
 }
 
 // localAliases holds the channel variables body declares from other channel
-// variables it declares: copies, snapshots of reassigned sources in saves, and
-// in pointers each pointer declared as &x, mapped to x up to its first write.
+// variables in scope: copies, snapshots of reassigned sources in saves, and in
+// pointers each pointer declared as &x or as a copy of one, mapped to x up to
+// its first write.
 type localAliases struct {
 	copies   map[types.Object]channelCopy
 	saves    map[types.Object]types.Object
 	pointers map[types.Object]channelCopy
+}
+
+// heldSource returns the source a copy in found still holds when ahead, the
+// writes to that copy that run first, is empty. Otherwise it returns alias.
+func (found localAliases) heldSource(alias types.Object, ahead []token.Pos) types.Object {
+	if pair, isCopy := found.copies[alias]; isCopy && len(ahead) == 0 {
+		return pair.source
+	}
+
+	return alias
 }
 
 // aliasScan gathers what localCopies needs in one walk of body. A write it
@@ -264,7 +275,7 @@ type localAliases struct {
 // keeps x tracked, so its writes in pointerWrites count as writes to x.
 type aliasScan struct {
 	info          *types.Info
-	body          *ast.BlockStmt
+	scope         ast.Node
 	written       map[types.Object]bool
 	untracked     map[types.Object]bool
 	limits        map[types.Object]token.Pos
@@ -275,6 +286,7 @@ type aliasScan struct {
 	derefs        map[*ast.Ident]bool
 	loops         []aliasLoop
 	pairs         []channelCopy
+	pointerPairs  []channelCopy
 	literalEnd    token.Pos
 	backwardGoto  bool
 }
@@ -285,13 +297,14 @@ type aliasLoop struct {
 	start token.Pos
 }
 
-// localCopies finds the channel aliases body declares. A copy written only
-// directly in body still holds its source until that write, so code ahead of
-// it reads the source. A save needs an alias nothing writes.
-func localCopies(body *ast.BlockStmt, info *types.Info) localAliases {
+// localCopies finds the channel aliases body declares from channels declared
+// in scope. A copy written only directly in body still holds its source until
+// that write, so code ahead of it reads the source. A save needs an alias
+// nothing writes.
+func localCopies(scope ast.Node, body *ast.BlockStmt, info *types.Info) localAliases {
 	scan := &aliasScan{
 		info:          info,
-		body:          body,
+		scope:         scope,
 		written:       map[types.Object]bool{},
 		untracked:     map[types.Object]bool{},
 		limits:        map[types.Object]token.Pos{},
@@ -432,8 +445,8 @@ func (scan *aliasScan) loopStart(obj types.Object, effect token.Pos) token.Pos {
 }
 
 // recordAlias notes target as a copy when it declares a variable whose value
-// names a channel variable body declares, or as a pointer when the value is
-// that variable's address.
+// names a channel variable in scope, as a pointer when the value is that
+// variable's address, or as a pointer copy when the value names such a pointer.
 func (scan *aliasScan) recordAlias(target, value ast.Expr) {
 	targetIdent, isTargetIdent := ast.Unparen(target).(*ast.Ident)
 	if !isTargetIdent || scan.info.Defs[targetIdent] == nil {
@@ -449,6 +462,10 @@ func (scan *aliasScan) recordAlias(target, value ast.Expr) {
 	if addr, isUnary := ast.Unparen(value).(*ast.UnaryExpr); isUnary && addr.Op == token.AND {
 		scan.pointees[alias] = scan.bodyChannel(addr.X)
 		scan.declaredAddrs[addr] = scan.pointees[alias] != nil
+	}
+
+	if ident, isIdent := ast.Unparen(value).(*ast.Ident); isIdent && scan.pointees[scan.info.Uses[ident]] != nil {
+		scan.pointerPairs = append(scan.pointerPairs, channelCopy{alias: alias, source: scan.info.Uses[ident]})
 	}
 }
 
@@ -467,9 +484,10 @@ func (scan *aliasScan) placePointerWrites(pointer, pointee types.Object) {
 	}
 }
 
-// bodyChannel returns the channel variable declared in body that expr names,
-// or nil. A parameter or a variable from outside body can hold a channel body
-// never sees made, so it stays apart.
+// bodyChannel returns the channel variable declared in scope that expr names,
+// or nil. A variable from outside scope can hold a channel body never sees
+// made, so it stays apart. A go statement's literal takes its parameters into
+// scope, since reached maps each one to the channel the statement passes.
 func (scan *aliasScan) bodyChannel(expr ast.Expr) types.Object {
 	ident, isIdent := ast.Unparen(expr).(*ast.Ident)
 	if !isIdent {
@@ -477,7 +495,7 @@ func (scan *aliasScan) bodyChannel(expr ast.Expr) types.Object {
 	}
 
 	source, isVar := scan.info.Uses[ident].(*types.Var)
-	if !isVar || !spans(scan.body, source.Pos()) {
+	if !isVar || !spans(scan.scope, source.Pos()) {
 		return nil
 	}
 
@@ -490,7 +508,8 @@ func (scan *aliasScan) bodyChannel(expr ast.Expr) types.Object {
 
 // aliases sorts the declared pairs. A copy keeps its source only while that
 // source never changes, and a copy of a copy reaches the first source. A
-// pointer keeps its target up to its own first write.
+// pointer keeps its target up to its own first write, and so does a copy of a
+// pointer that never changes.
 func (scan *aliasScan) aliases() localAliases {
 	found := localAliases{
 		copies:   map[types.Object]channelCopy{},
@@ -527,7 +546,24 @@ func (scan *aliasScan) aliases() localAliases {
 		found.pointers[pointer] = channelCopy{alias: pointer, source: pointee, limit: scan.limits[pointer]}
 	}
 
+	scan.placePointerCopies(found.pointers)
+
 	return found
+}
+
+// placePointerCopies maps each copy of a tracked pointer to that pointer's
+// target, since Go copies the address. A copy of a pointer that changes, or
+// one this scan cannot follow, stays unmapped. Go declares a pointer before
+// its copies, so a copy of a copy finds its source already placed.
+func (scan *aliasScan) placePointerCopies(pointers map[types.Object]channelCopy) {
+	for _, pair := range scan.pointerPairs {
+		source, isPointer := pointers[pair.source]
+		if !isPointer || scan.written[pair.source] || scan.untracked[pair.alias] || (scan.backwardGoto && scan.written[pair.alias]) {
+			continue
+		}
+
+		pointers[pair.alias] = channelCopy{alias: pair.alias, source: source.source, limit: scan.limits[pair.alias]}
+	}
 }
 
 // record adds node to bf when it declares, assigns, sends on, closes,
@@ -822,7 +858,8 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	started := startedGoroutine{stmt: stmt, bound: map[types.Object]bool{}}
 	passed := passedArgs(stmt, lit, bf.info)
 	posts := postEnds(lit.Body)
-	writes := writesIn(lit.Body, posts, bf.info)
+	writes := bf.writesIn(lit.Body, posts)
+	own := localCopies(lit, lit.Body, bf.info)
 	deferred := deferredBodies(lit.Body)
 	selects := selectsIn(lit.Body)
 	selectExits := selectBreaks(lit.Body, bf.info)
@@ -866,6 +903,13 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 		return writtenAt <= runsAt
 	}
 
+	// writesAhead returns the writes to channel that run before code at pos.
+	writesAhead := func(channel types.Object, pos token.Pos) []token.Pos {
+		return slices.DeleteFunc(slices.Clone(writes[channel]), func(writtenAt token.Pos) bool {
+			return !writeRunsFirst(writtenAt, pos)
+		})
+	}
+
 	// A send or close on a parameter reaches the channel the go statement passed
 	// for it unless a write to the parameter runs first.
 	reached := func(channel types.Object, pos token.Pos) (types.Object, types.Object) {
@@ -874,22 +918,20 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 			return channel, channel
 		}
 
-		ahead := slices.DeleteFunc(slices.Clone(writes[channel]), func(writtenAt token.Pos) bool {
-			return !writeRunsFirst(writtenAt, pos)
-		})
+		ahead := writesAhead(channel, pos)
 
 		return bf.passedReach(channel, bf.original(arg, stmt.Pos()), paramSend{selects: selects, exits: selectExits, ahead: ahead, pos: pos})
 	}
 
-	// A copy the literal declares keeps one value for the whole run or goes
-	// untracked, so resolving it first lets reached follow a parameter it
-	// copies. A copy from outside waits for firesBetween, which knows the wait.
-	ownCopy := func(channel types.Object) types.Object {
+	// A copy the literal declares holds its source at pos unless a write to the
+	// copy runs first, so reached can follow a parameter the copy took. A copy
+	// from outside waits for firesBetween, which knows the wait.
+	ownCopy := func(channel types.Object, pos token.Pos) types.Object {
 		if channel == nil || !spans(lit, channel.Pos()) {
 			return channel
 		}
 
-		return bf.original(channel, token.NoPos)
+		return bf.original(own.heldSource(channel, writesAhead(channel, pos)), token.NoPos)
 	}
 
 	markFired := func(channel types.Object, pos, bound token.Pos) {
@@ -904,7 +946,7 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 			return
 		}
 
-		if sent := ownCopy(sentChan(node, bf.info)); sent != nil {
+		if sent := ownCopy(sentChan(node, bf.info), node.Pos()); sent != nil {
 			fires, reachedResult := reached(sent, node.Pos())
 			result := bf.original(reachedResult, token.NoPos)
 			started.sends = append(started.sends, result)
@@ -912,7 +954,7 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 			markFired(fires, node.Pos(), bound)
 		}
 
-		if ch, _ := reached(ownCopy(closedChan(node, bf.info)), node.Pos()); ch != nil {
+		if ch, _ := reached(ownCopy(closedChan(node, bf.info), node.Pos()), node.Pos()); ch != nil {
 			markFired(ch, node.Pos(), bound)
 		}
 	})
@@ -2046,71 +2088,24 @@ func passedArgs(stmt *ast.GoStmt, lit *ast.FuncLit, info *types.Info) map[types.
 }
 
 // writesIn returns where body writes each object, through an assignment or a
-// range that assigns its key or value to existing variables. A write through
-// *p counts against the variable p last took the address of. A write in a for
-// loop's post statement, found in posts from postEnds, takes effect after the
-// body, since Go runs that statement after each pass.
-func writesIn(body *ast.BlockStmt, posts map[ast.Stmt]token.Pos, info *types.Info) map[types.Object][]token.Pos {
+// range that assigns to existing variables. A write through *p counts against
+// x while p still holds &x. A write in a for loop's post statement, found in
+// posts from postEnds, takes effect after the body, since Go runs that
+// statement after each pass.
+func (bf *bareReceiveFacts) writesIn(body *ast.BlockStmt, posts map[ast.Stmt]token.Pos) map[types.Object][]token.Pos {
 	writes := map[types.Object][]token.Pos{}
-	pointees := map[types.Object]types.Object{}
 
-	// ast.Inspect visits in source order, and Go declares a pointer before any
-	// write through it, so pointees is filled before a lookup needs it.
 	ast.Inspect(body, func(node ast.Node) bool {
 		for _, target := range assignedExprs(node) {
-			if obj := writtenThrough(ast.Unparen(target), pointees, info); obj != nil {
+			if obj := bf.writtenVar(target); obj != nil {
 				writes[obj] = append(writes[obj], effectIn(posts, node.Pos()))
 			}
 		}
-
-		notePointees(node, pointees, info)
 
 		return true
 	})
 
 	return writes
-}
-
-// writtenThrough returns the variable an assignment to target writes: the
-// named variable, or for *p, the one p last took the address of.
-func writtenThrough(target ast.Expr, pointees map[types.Object]types.Object, info *types.Info) types.Object {
-	if star, isStar := target.(*ast.StarExpr); isStar {
-		pointer, _ := identObject(ast.Unparen(star.X), info)
-
-		return pointees[pointer]
-	}
-
-	obj, _ := identObject(target, info)
-
-	return obj
-}
-
-// notePointees maps each pointer node assigns to the variable whose address it
-// takes. Any other value clears the mapping, so a retargeted pointer no longer
-// counts as writing the old variable.
-func notePointees(node ast.Node, pointees map[types.Object]types.Object, info *types.Info) {
-	targets, values := assignedValues(node)
-	if len(targets) != len(values) {
-		return
-	}
-
-	for index, target := range targets {
-		if pointer, _ := identObject(ast.Unparen(target), info); pointer != nil {
-			pointees[pointer] = addressedVar(values[index], info)
-		}
-	}
-}
-
-// addressedVar returns the variable value takes the address of as &x, or nil.
-func addressedVar(value ast.Expr, info *types.Info) types.Object {
-	addr, isUnary := ast.Unparen(value).(*ast.UnaryExpr)
-	if !isUnary || addr.Op != token.AND {
-		return nil
-	}
-
-	obj, _ := identObject(ast.Unparen(addr.X), info)
-
-	return obj
 }
 
 // deferredCall is the body of a function literal a defer statement calls and

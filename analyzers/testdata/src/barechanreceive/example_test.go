@@ -3984,3 +3984,76 @@ func TestReportedParameterCopySend(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Flagged: the worker clears c only after sending through it, so the result
+// still reaches done and sits unread while the test waits on held.
+func TestReportedParameterCopyClearedAfterSend(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		c := out
+		c <- fetch(srv)
+		c = nil
+	}(done)
+	<-held // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: Go runs the deferred close as the worker returns, after c takes a
+// new channel, so the close never reaches started and the wait hangs.
+func TestReportedParameterCopyReplacedBeforeDeferredClose(t *testing.T) {
+	started := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(ready chan<- struct{}) {
+		c := ready
+		defer func() { close(c) }()
+		c = make(chan struct{})
+		done <- serve()
+	}(started)
+	<-started // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: q copies p, so replacing the parameter through q points ready at a
+// new channel and the close never reaches started.
+func TestReportedParameterReplacedThroughPointerCopy(t *testing.T) {
+	started := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(ready chan<- struct{}) {
+		p := &ready
+		q := p
+		*q = make(chan struct{})
+		close(ready)
+		done <- serve()
+	}(started)
+	<-started // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the worker points p at spare before writing through it, so
+// ready still holds started when the worker closes it.
+func TestPassesParameterPointerRetargeted(t *testing.T) {
+	started := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(ready chan<- struct{}) {
+		var spare chan<- struct{}
+		p := &ready
+		p, _ = pickChan(&spare)
+		*p = make(chan struct{})
+		close(ready)
+		done <- serve()
+	}(started)
+	<-started
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func pickChan(ch *chan<- struct{}) (*chan<- struct{}, bool) { return ch, true }
