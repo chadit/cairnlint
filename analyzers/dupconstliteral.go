@@ -897,7 +897,9 @@ func collectionSources(info *types.Info, call *ast.CallExpr) map[ast.Expr]ast.Ex
 // inferenceInputs). The second map marks arguments requiring an untyped constant.
 func (dc *dupConstChecker) typeDeciders(node ast.Node) (map[ast.Expr][]ast.Expr, map[ast.Expr]bool) {
 	call, isCall := node.(*ast.CallExpr)
-	if !isCall {
+	// duplicateOf reads both maps only for a literal a typed constant holds,
+	// so a nested call without one starts no inference walk of its own.
+	if !isCall || !slices.ContainsFunc(call.Args, dc.typedCandidateLiteral) {
 		return nil, nil
 	}
 
@@ -923,10 +925,24 @@ func (dc *dupConstChecker) typeDeciders(node ast.Node) (map[ast.Expr][]ast.Expr,
 	return deciders, untypedOnly
 }
 
-// varyingCallbackGroups includes every type argument of a callback whose
-// definition can change across builds. Even an argument unused in this
-// build can decide the type of a literal elsewhere.
-func (dc *dupConstChecker) varyingCallbackGroups(call genericCall, groups inferenceGroups) map[int]bool {
+// typedCandidateLiteral reports whether expr is a string literal whose value
+// a typed constant holds, the one case duplicateOf reads the deciders for.
+func (dc *dupConstChecker) typedCandidateLiteral(expr ast.Expr) bool {
+	lit, isLit := ast.Unparen(expr).(*ast.BasicLit)
+	if !isLit || lit.Kind != token.STRING {
+		return false
+	}
+
+	value := dc.pass.TypesInfo.Types[lit].Value
+
+	return value != nil && value.Kind() == constant.String && slices.ContainsFunc(dc.byValue[constant.StringVal(value)], isTypedConst)
+}
+
+// varyingParamGroups includes every type argument of a parameter type whose
+// definition can change across builds. Go unifies an argument with that
+// definition, so buildItems[T] ties T to a []Mode only where it is []T. Even
+// an argument unused in this build can decide the type of a literal elsewhere.
+func (dc *dupConstChecker) varyingParamGroups(call genericCall, groups inferenceGroups) map[int]bool {
 	var typeArgs []types.Type
 
 	for index, arg := range call.args {
@@ -941,7 +957,7 @@ func (dc *dupConstChecker) varyingCallbackGroups(call genericCall, groups infere
 			continue
 		}
 
-		if _, callback := param.Underlying().(*types.Signature); callback && !dc.layoutBuildsWith(param, call.expr.Pos()) {
+		if !dc.layoutBuildsWith(param, call.expr.Pos()) {
 			typeArgs = slices.AppendSeq(typeArgs, applied.TypeArgs().Types())
 		}
 	}
@@ -999,8 +1015,8 @@ func (dc *dupConstChecker) inferenceInputs(call *ast.CallExpr) (map[ast.Expr][]a
 		group := groups[inferredParam{param: typeParam, owner: calleeOwner}]
 		inputs[arg.expr] = groupInputs[group]
 		// Go rejects a typed constant when another operand infers an interface
-		// (Go issue 60933). A different callback definition can also change
-		// the inferred type, even when every operand stays the same.
+		// (Go issue 60933). A parameter type another build defines differently
+		// can also change the inferred type, even when every operand stays the same.
 		untypedOnly[arg.expr] = types.IsInterface(typeArg) || varying[group]
 	}
 
@@ -1020,11 +1036,11 @@ func (call genericCall) param(index int) types.Type {
 }
 
 // callGroups returns the type parameter groups, their arguments, and the
-// groups whose callback definitions can vary between builds.
+// groups whose parameter type definitions can vary between builds.
 func (dc *dupConstChecker) callGroups(call genericCall) (inferenceGroups, map[int][]paramArg, map[int]bool) {
 	groups := call.typeParamGroups(dc.pass.TypesInfo)
 
-	return groups, call.argsByGroup(groups), dc.varyingCallbackGroups(call, groups)
+	return groups, call.argsByGroup(groups), dc.varyingParamGroups(call, groups)
 }
 
 // argsByGroup maps each group of type parameters to the values filling a

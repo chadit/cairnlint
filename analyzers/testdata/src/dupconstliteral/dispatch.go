@@ -322,3 +322,19 @@ func builtResultReady() bool {
 func builtWithoutCallback() {
 	applyBuilt("dispatch-ready", dispatchReady, nil) // want `string literal "dispatch-ready" duplicates constant dispatchReady`
 }
+
+// takeItems infers T from value alone in linux builds, and from items too
+// outside linux, where buildItems is []T.
+func takeItems[T any](value T, items buildItems[T]) {}
+
+// takeItemsReady keeps its literal: in linux builds T takes a string from the
+// literal, yet outside linux []Mode{} fixes T to Mode, which labelReady
+// cannot fill.
+func takeItemsReady() {
+	takeItems("label-ready", []Mode{})
+}
+
+// An untyped nil gives inference nothing, so T is a string in both builds.
+func takeItemsWithoutItems() {
+	takeItems("label-ready", nil) // want `string literal "label-ready" duplicates constant labelReady`
+}
