@@ -221,3 +221,9 @@ func mixedTitled() titled {
 		Title: "label-ready", // want `string literal "label-ready" duplicates constant labelReady`
 	}
 }
+
+// convertedReady reports: string(label) is a string in every build, whatever
+// label is.
+func convertedReady() bool {
+	return string(label) == "label-ready" // want `string literal "label-ready" duplicates constant labelReady`
+}

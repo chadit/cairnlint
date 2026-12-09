@@ -246,6 +246,7 @@ flag dupconstliteral/label.go:195 dupconstliteral
 flag dupconstliteral/label.go:207 dupconstliteral
 flag dupconstliteral/label.go:21 dupconstliteral
 flag dupconstliteral/label.go:221 dupconstliteral
+flag dupconstliteral/label.go:228 dupconstliteral
 flag dupconstliteral/label.go:37 dupconstliteral
 flag dupconstliteral/label.go:50 dupconstliteral
 flag dupconstliteral/label.go:68 dupconstliteral
@@ -287,6 +288,7 @@ flag dupconstliteral/status.go:11 agentstubbody
 flag dupconstliteral/word.go:11 agentstubbody
 flag dupconstliteral/word.go:24 agentstubbody
 flag dupconstliteral/word.go:29 dupconstliteral
+flag dupconstliteral/word.go:39 dupconstliteral
 flag emdash/example.go:10 agentstubbody
 flag emdash/example.go:3 emdash
 flag emdash/example.go:7 emdash
@@ -803,6 +805,7 @@ quiet dupconstliteral/label.go:203 dupconstliteral
 quiet dupconstliteral/note.go:76 dupconstliteral
 quiet dupconstliteral/note.go:94 dupconstliteral
 quiet dupconstliteral/emit.go:36 dupconstliteral
+quiet dupconstliteral/word.go:35 dupconstliteral
 quiet nodefaulthttpclient/example.go:28 nodefaulthttpclient
 quiet httpclienttimeout/example.go:22 httpclienttimeout
 quiet redundantbodydrain/example.go:23 redundantbodydrain

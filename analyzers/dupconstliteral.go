@@ -1452,6 +1452,16 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 			shared = shared && dc.namesSharedWith(typed.Type, use, traced)
 
 			return false
+		case *ast.CallExpr:
+			// A conversion has the type it names, so string(label) is a string
+			// whatever label is in a given build.
+			if !dc.pass.TypesInfo.Types[typed.Fun].IsType() {
+				return shared
+			}
+
+			shared = shared && dc.namesSharedWith(typed.Fun, use, traced)
+
+			return false
 		case *ast.IndexExpr:
 			// A value index only picks an element, and the container alone
 			// decides its type. A type index instantiates a generic and does
@@ -1474,12 +1484,20 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 // nameSharedWith reports whether ident's declaration, and the type it declares
 // ident with, build with use's file when this package declares it. A variable
 // declared without a type takes it from its initializer, so that expression's
-// names must build with use too. traced visits each variable once, since a
-// chain of them can repeat names.
+// names must build with use too. Another package's function never counts as
+// shared, since the pass sees one build of it and another build can give it
+// other parameter types. traced visits each variable once, since a chain of
+// them can repeat names.
 func (dc *dupConstChecker) nameSharedWith(ident *ast.Ident, use token.Pos, traced map[*types.Var]bool) bool {
 	object := dc.pass.TypesInfo.ObjectOf(ident)
-	if object == nil || object.Pkg() != dc.pass.Pkg {
+	if object == nil || object.Pkg() == nil {
 		return true
+	}
+
+	if object.Pkg() != dc.pass.Pkg {
+		_, isFunc := object.(*types.Func)
+
+		return !isFunc
 	}
 
 	if !dc.buildsWith(object.Pos(), use) || !dc.typeBuildsWith(object.Type(), use) {
