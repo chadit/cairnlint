@@ -35,3 +35,6 @@ type labelStream chan Phase
 
 // platformValue holds whatever other builds store in it.
 var platformValue any
+
+// labelRef points at a Phase outside linux.
+type labelRef *Phase

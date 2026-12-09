@@ -118,3 +118,27 @@ func slicedLabelReady() bool {
 func instantiatedReadyNow() bool {
 	return convert[int, string](dispatchWorkers) == "dispatch-ready" // want `string literal "dispatch-ready" duplicates constant dispatchReady`
 }
+
+// zero writes R out at every call, while V comes from its argument.
+func zero[R, V any](value V) R {
+	var result R
+
+	return result
+}
+
+// zeroReadyNow reports: zero[string] writes R out as a string, so
+// dispatchWorkers fills only V and cannot change the result.
+func zeroReadyNow() bool {
+	return zero[string](dispatchWorkers) == "dispatch-ready" // want `string literal "dispatch-ready" duplicates constant dispatchReady`
+}
+
+// echo returns its value, so B, which the call infers, is the result type.
+func echo[A, B any](value B) B {
+	return value
+}
+
+// echoReady keeps its literal: echo[int] infers B from label, a Phase outside
+// linux, which labelReady cannot match.
+func echoReady() bool {
+	return echo[int](label) == "label-ready"
+}

@@ -34,3 +34,6 @@ type labelStream chan string
 
 // platformValue holds whatever linux builds store in it.
 var platformValue any
+
+// labelRef points at a plain string in linux builds.
+type labelRef *string
