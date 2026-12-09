@@ -5,11 +5,11 @@ import "dupconstliteral/dep"
 // localCount is an integer or a float32 wherever dep.Count is.
 type localCount dep.Count
 
-// A float32 holds only even integers between 2^24 and 2^25, ties going to the
-// even mantissa. So countMark and localCountMark are "1" and "3" where
-// dep.Count is an int32 and "0" and "4" where it is a float32. countDigit
-// reads dep.Tally, an integer at either width, and stays below 2^24, which a
-// float32 holds exactly, so it is "5" in every build.
+// A float32 holds only even integers between 2^24 and 2^25. So countMark and
+// localCountMark are "1" and "3" where dep.Count is an int32 and "0" and "4"
+// where it is a float32. countDigit reads dep.Tally, an integer at either
+// width, and stays below 2^24, which a float32 holds exactly, so it is "5" in
+// every build.
 const (
 	countMark      = string('0' + rune(dep.Count(16777217)-16777216))
 	localCountMark = string('0' + rune(localCount(16777219)-16777216))

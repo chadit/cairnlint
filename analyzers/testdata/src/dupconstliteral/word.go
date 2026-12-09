@@ -117,3 +117,25 @@ func appendResultWordName() dep.Names {
 func indexResultWordName() {
 	namesFor()[0] = "word-name"
 }
+
+// groupsWordName keeps its literal: groups[0] is a dep.Names, so outside
+// linux groups[0][0] is a dep.Word, which wordName cannot fill.
+func groupsWordName(groups []dep.Names) {
+	groups[0][0] = "word-name"
+}
+
+func groupsWordPending(groups []dep.Names) {
+	groups[0][0] = "word-pending" // want `string literal "word-pending" duplicates constant wordPending`
+}
+
+// Batch embeds platformBatch, which holds plain strings in linux builds and
+// dep.Words outside linux, so batchWordName keeps its literal.
+type Batch interface{ platformBatch }
+
+func batchWordName[T Batch]() T {
+	return T{"word-name"}
+}
+
+func batchWordPending[T Batch]() T {
+	return T{"word-pending"} // want `string literal "word-pending" duplicates constant wordPending`
+}
