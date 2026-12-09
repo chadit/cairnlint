@@ -26,3 +26,6 @@ type labelTally map[Phase]int
 type labelSink func(Phase)
 
 type labelNames []Phase
+
+// labelKeys is keyed by arrays of Phases outside linux.
+type labelKeys map[[1]Phase]int

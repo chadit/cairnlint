@@ -113,7 +113,8 @@ type dupConstChecker struct {
 	inferred     map[*types.Var]ast.Expr
 	fixedConsts  map[*types.Const]bool
 	// elidedNarrower marks each inner literal that omits its type, such as
-	// {"a"} in Rows{{"a"}}, inside a literal narrowerValues found narrower.
+	// {"a"} in Rows{{"a"}} or Keys{{"a"}: 1}, inside a literal narrowerValues
+	// found narrower.
 	// The inner literal takes the outer one's type, and the inspector visits
 	// the outer literal first.
 	elidedNarrower map[*ast.CompositeLit]bool
@@ -1004,11 +1005,11 @@ func ownedBy(owner int, typeParams []*types.TypeParam) []inferredParam {
 }
 
 // typeParamGroups labels each type parameter the call binds with a group:
-// signature's own, then those of each generic function argument Go infers
-// alongside them, each argument's apart from the others'. Two join when one's
-// constraint names the other, as in [S ~[]E, E any], or when unification
-// matches them. A type parameter bound elsewhere, such as a generic method's
-// receiver one, joins nothing.
+// signature's own, then those each generic function argument leaves to
+// inference, one set per argument. Two join when one's constraint names the
+// other, as in [S ~[]E, E any], or when unification matches them. A type
+// parameter bound elsewhere, such as a generic method's receiver one, joins
+// nothing.
 func typeParamGroups(info *types.Info, signature *types.Signature, args []ast.Expr, spread bool) map[inferredParam]int {
 	bound := ownedBy(calleeOwner, slices.Collect(signature.TypeParams().TypeParams()))
 
@@ -1059,12 +1060,11 @@ func genericArgParams(info *types.Info, arg ast.Expr) (*types.Signature, []*type
 	return signature, typeParams[explicit:]
 }
 
-// unifyGroups joins the groups of type parameters that unifying left, a
-// callee parameter type, with right, the generic signature of the argument at
-// index rightOwner, would match. Matching shapes pair up component by
-// component, so func(A) B against convert's func(T) U ties A to T and B to U
-// only. Past a type parameter or a shape mismatch, every type parameter on
-// either side joins one group.
+// unifyGroups joins the type parameter groups that unifying left, a callee
+// parameter type, with right, argument rightOwner's generic signature, would
+// match. Matching shapes pair up part by part, so func(A) B against convert's
+// func(T) U ties A to T and B to U only. A type parameter or a shape mismatch
+// joins every type parameter on both sides.
 func unifyGroups(groups map[inferredParam]int, left, right types.Type, rightOwner int) {
 	left, right = types.Unalias(left), types.Unalias(right)
 	leftParts, rightParts := componentTypes(left), componentTypes(right)
@@ -1360,10 +1360,10 @@ func ownTypeParam(signature *types.Signature, typeParam *types.TypeParam) bool {
 }
 
 // narrowerValues maps each element value of composite literal node to whether
-// the literal's type, any type it is defined from, or the field the value
-// fills comes from a file some build of the literal leaves out. That build can
-// change the value's type, so only an untyped constant fits. An inner literal
-// that omits its type shares this answer.
+// the literal's type, a type it derives from, or the value's field comes from
+// a file another build leaves out. That build can retype the value, so only an
+// untyped constant fits. An inner literal that omits its type, as an element
+// or a map key, shares this answer.
 func (dc *dupConstChecker) narrowerValues(node ast.Node) map[ast.Expr]bool {
 	lit, isLit := node.(*ast.CompositeLit)
 	if !isLit {
@@ -1374,9 +1374,9 @@ func (dc *dupConstChecker) narrowerValues(node ast.Node) map[ast.Expr]bool {
 
 	// One struct declares all its own fields in one place, and a defined type
 	// keeps its source struct's fields, so the first field's file stands for
-	// every field set by position. A key can select a promoted field, which the
-	// embedded type declares and reaches through embedded fields another build
-	// can lay out differently, so each key is checked for its own value.
+	// every field set by position. A key can select a promoted field through
+	// embedded fields another build can lay out differently, so each key is
+	// checked for its own value.
 	fields, isStruct := commonUnder(litType).(*types.Struct)
 	fieldsElsewhere := isStruct && fields.NumFields() > 0 && !dc.buildsWith(fields.Field(0).Pos(), lit.Pos())
 	wholeLiteral := dc.elidedNarrower[lit] || fieldsElsewhere || !dc.layoutBuildsWith(litType, lit.Pos())
@@ -1390,16 +1390,25 @@ func (dc *dupConstChecker) narrowerValues(node ast.Node) map[ast.Expr]bool {
 			continue
 		}
 
+		dc.markElided(keyValue.Key, wholeLiteral)
 		narrower[keyValue.Value] = wholeLiteral || dc.keyedFieldElsewhere(keyValue, fields, lit.Pos())
 	}
 
 	for value, isNarrower := range narrower {
-		if inner, isInner := value.(*ast.CompositeLit); isInner && inner.Type == nil && isNarrower {
-			dc.elidedNarrower[inner] = true
-		}
+		dc.markElided(value, isNarrower)
 	}
 
 	return narrower
+}
+
+// markElided records inner in elidedNarrower when it is a composite literal
+// that omits its type and the literal holding it is narrower, since it then
+// takes its type from that literal.
+func (dc *dupConstChecker) markElided(inner ast.Expr, isNarrower bool) {
+	lit, isLit := inner.(*ast.CompositeLit)
+	if isLit && lit.Type == nil && isNarrower {
+		dc.elidedNarrower[lit] = true
+	}
 }
 
 // keyedFieldElsewhere looks up a literal key on its underlying struct, which
@@ -1943,17 +1952,14 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 				dc.namesSharedWith(typed.Fun, use, traced)
 
 			return false
-		case *ast.IndexExpr:
-			// A value index only picks an element, and the container alone
-			// decides its type, so groups[0][0] needs groups[0]'s layout as
-			// well as groups'. A type index instantiates a generic and does
-			// decide it, so that walk goes on.
-			if dc.pass.TypesInfo.Types[typed.Index].IsType() {
+		case *ast.IndexExpr, *ast.SliceExpr:
+			operand := decidingOperand(dc.pass.TypesInfo, typed)
+			if operand == nil {
 				return shared
 			}
 
-			shared = shared && dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(typed.X), use) &&
-				dc.namesSharedWith(typed.X, use, traced)
+			shared = shared && dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(operand), use) &&
+				dc.namesSharedWith(operand, use, traced)
 
 			return false
 		}
@@ -1964,19 +1970,57 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 	return shared
 }
 
+// decidingOperand returns the operand whose type alone decides an index or
+// slice expression's, or nil for a type index, which instantiates a generic
+// and does decide it. A value index only picks an element, so groups[0][0]
+// needs groups[0]'s layout as well as groups'. A slice bound such as
+// dispatchWorkers in name[dispatchWorkers:] cannot change the type either.
+func decidingOperand(info *types.Info, node ast.Node) ast.Expr {
+	switch typed := node.(type) {
+	case *ast.IndexExpr:
+		if info.Types[typed.Index].IsType() {
+			return nil
+		}
+
+		return typed.X
+	case *ast.SliceExpr:
+		return typed.X
+	}
+
+	return nil
+}
+
 // calleeDecidesType reports whether call's result type comes from its callee
-// alone: a conversion's from the type it names, an ordinary function's from
-// its signature. A builtin such as min or append, or a generic function, takes
-// its result type from the arguments.
+// alone: a conversion's from the named type, a function's from its signature,
+// a generic one's too when its declared results name no type parameter, as
+// text[T any](v T) string's do. A builtin like min or append, or a generic
+// result like slices.Max's, takes its type from the arguments.
 func calleeDecidesType(info *types.Info, call *ast.CallExpr) bool {
-	if info.Types[call.Fun].IsType() {
+	fun := info.Types[call.Fun]
+	if fun.IsType() {
 		return true
 	}
 
-	ident, _ := calleeIdent(call.Fun)
-	_, generic := info.Instances[ident]
+	return !fun.IsBuiltin() && !genericResult(info, call)
+}
 
-	return !info.Types[call.Fun].IsBuiltin() && !generic
+// genericResult reports whether call instantiates a generic function whose
+// declared results name a type parameter, which the type arguments then fill,
+// as slices.Max's E is.
+func genericResult(info *types.Info, call *ast.CallExpr) bool {
+	ident, _ := calleeIdent(call.Fun)
+	if _, generic := info.Instances[ident]; !generic {
+		return false
+	}
+
+	declared, isFunc := info.Uses[ident].(*types.Func)
+	if !isFunc {
+		return true
+	}
+
+	return slices.ContainsFunc(varTypes(declared.Origin().Signature().Results().Variables()), func(result types.Type) bool {
+		return len(typeParamsIn(result)) > 0
+	})
 }
 
 // allocatedType returns the type argument of a builtin make or new call, the

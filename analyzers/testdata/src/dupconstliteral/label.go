@@ -239,8 +239,25 @@ func sprintedReady() bool {
 	return fmt.Sprint(label) == "label-ready" // want `string literal "label-ready" duplicates constant labelReady`
 }
 
+// text returns a string whatever type it infers for v.
+func text[T any](v T) string {
+	return fmt.Sprint(v)
+}
+
+// textReady reports: text's declared result is a string in every build,
+// whatever type dispatchWorkers gives T.
+func textReady() bool {
+	return text(dispatchWorkers) == "label-ready" // want `string literal "label-ready" duplicates constant labelReady`
+}
+
 // maxReady keeps its literal: slices.Max is generic and returns labelList's
 // element type, a Phase outside linux.
 func maxReady() bool {
 	return slices.Max(labelList) == "label-ready"
+}
+
+// keysReady keeps its literal: outside linux, the key is a [1]Phase, which
+// labelReady cannot fill.
+func keysReady() labelKeys {
+	return labelKeys{{"label-ready"}: 1}
 }
