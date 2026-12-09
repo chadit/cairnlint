@@ -503,7 +503,8 @@ flag dupconstliteral/label.go:131 dupconstliteral
 flag dupconstliteral/label.go:135 dupconstliteral
 flag dupconstliteral/label.go:165 dupconstliteral
 flag dupconstliteral/label.go:182 dupconstliteral
-flag dupconstliteral/label.go:194 dupconstliteral
+flag dupconstliteral/label.go:195 dupconstliteral
+flag dupconstliteral/label.go:207 dupconstliteral
 flag dupconstliteral/label.go:21 dupconstliteral
 flag dupconstliteral/label.go:37 dupconstliteral
 flag dupconstliteral/label.go:50 dupconstliteral
@@ -517,6 +518,7 @@ flag dupconstliteral/lineuse.go:1 unreadname
 flag dupconstliteral/lineuse.go:5 agentstubbody
 flag dupconstliteral/linewalk.go:5 agentstubbody
 flag dupconstliteral/linewalk.go:5 unreadname
+flag dupconstliteral/mask.go:28 dupconstliteral
 flag dupconstliteral/mode.go:14 dupconstliteral
 flag dupconstliteral/mode.go:7 unreadname
 flag dupconstliteral/note.go:105 dupconstliteral
@@ -1104,6 +1106,8 @@ quiet dupconstliteral/osname.go:15 dupconstliteral
 quiet dupconstliteral/conversion.go:19 dupconstliteral
 quiet dupconstliteral/cgouse.go:5 dupconstliteral
 quiet dupconstliteral/wordsize.go:14 dupconstliteral
+quiet dupconstliteral/mask.go:20 dupconstliteral
+quiet dupconstliteral/mask.go:24 dupconstliteral
 quiet dupconstliteral/slotdigit.go:9 dupconstliteral
 quiet dupconstliteral/shadow.go:15 dupconstliteral
 quiet dupconstliteral/conversion.go:54 dupconstliteral
@@ -1137,7 +1141,8 @@ quiet dupconstliteral/label.go:145 dupconstliteral
 quiet dupconstliteral/label.go:157 dupconstliteral
 quiet dupconstliteral/label.go:174 dupconstliteral
 quiet dupconstliteral/label.go:178 dupconstliteral
-quiet dupconstliteral/label.go:190 dupconstliteral
+quiet dupconstliteral/label.go:191 dupconstliteral
+quiet dupconstliteral/label.go:203 dupconstliteral
 quiet dupconstliteral/note.go:76 dupconstliteral
 quiet dupconstliteral/note.go:94 dupconstliteral
 quiet dupconstliteral/emit.go:36 dupconstliteral

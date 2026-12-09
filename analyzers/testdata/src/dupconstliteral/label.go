@@ -182,6 +182,19 @@ func pendingRecord() record {
 	return record{Name: "label-pending"} // want `string literal "label-pending" duplicates constant labelPending`
 }
 
+// wrapper embeds labelRec, so its key Name selects the promoted field, a
+// Phase outside linux. readyWrapper keeps its literal for the reason readyRec
+// does.
+type wrapper struct{ labelRec }
+
+func readyWrapper() wrapper {
+	return wrapper{Name: "label-ready"}
+}
+
+func pendingWrapper() wrapper {
+	return wrapper{Name: "label-pending"} // want `string literal "label-pending" duplicates constant labelPending`
+}
+
 // names is labelNames under another name, so its elements are Phases outside
 // linux as well. readyNames keeps its literal for the reason readyRec does.
 type names labelNames

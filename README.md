@@ -610,16 +610,17 @@ that are available in every build. A constant may refer to another constant
 in the package if that constant builds wherever the referring declaration does.
 The analyzer skips constants whose value depends on another package's constant
 (such as `runtime.GOOS`), a word-sized `uint` or `uintptr` value (such as
-`unsafe.Sizeof`), or the `len` or `cap` of an array.
+`unsafe.Sizeof`), the `^` complement of another package's integer type, or the
+`len` or `cap` of an array.
 
 Only untyped constants qualify when the type of the literal or its destination
 can change between builds. This includes parameter types, composite-literal
-elements and fields, and map index keys. For assignments and `==` or `!=`
-comparisons, the analyzer also checks names used by the target or the other
-operand. It follows declared types, including the source type of a defined
-type. It treats imported aliases as build-dependent because it sees only one
-build of the dependency. A constant whose declared type or initializer names
-a build-dependent type is skipped.
+elements and fields, promoted fields a key selects included, and map index
+keys. For assignments and `==` or `!=` comparisons, the analyzer also checks
+names used by the target or the other operand. It follows declared types,
+including the source type of a defined type. It treats imported aliases as
+build-dependent because it sees only one build of the dependency. A constant
+whose declared type or initializer names a build-dependent type is skipped.
 
 A generic call parameter inferred as an interface accepts only an untyped
 replacement. The same restriction applies when the callee's type or a name
