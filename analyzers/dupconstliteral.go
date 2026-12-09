@@ -971,22 +971,41 @@ func callGroups(info *types.Info, call *ast.CallExpr, origin *types.Signature) (
 	args := signatureArgs(info, call)
 	groups := typeParamGroups(info, origin, args, spread)
 
-	return groups, argsByGroup(origin, groups, args, spread)
+	return groups, argsByGroup(info, origin, groups, args, spread)
 }
 
 // argsByGroup maps each group of type parameters to the arguments whose
 // parameter type names one of the callee's members, the arguments go/types
-// unifies when it infers that group.
-func argsByGroup(signature *types.Signature, groups map[inferredParam]int, args []ast.Expr, spread bool) map[int][]ast.Expr {
+// unifies when it infers that group. A call spread as f(g()) fills one
+// parameter per result of g.
+func argsByGroup(info *types.Info, signature *types.Signature, groups map[inferredParam]int, args []ast.Expr, spread bool) map[int][]ast.Expr {
 	byGroup := make(map[int][]ast.Expr)
 
 	for index, arg := range args {
-		for _, group := range groupsNamed(paramType(signature, index, spread), groups) {
+		for _, group := range argGroups(info, signature, groups, index, arg, spread) {
 			byGroup[group] = append(byGroup[group], arg)
 		}
 	}
 
 	return byGroup
+}
+
+// argGroups returns each group named by a parameter that arg, the argument at
+// index, fills, once.
+func argGroups(info *types.Info, signature *types.Signature, groups map[inferredParam]int, index int, arg ast.Expr, spread bool) []int {
+	filled := 1
+	if results, isTuple := info.TypeOf(arg).(*types.Tuple); isTuple {
+		filled = results.Len()
+	}
+
+	named := make([]int, 0, filled)
+	for offset := range filled {
+		named = append(named, groupsNamed(paramType(signature, index+offset, spread), groups)...)
+	}
+
+	slices.Sort(named)
+
+	return slices.Compact(named)
 }
 
 // groupsNamed returns each group that typ names a member of, once. Typ is a
@@ -2112,9 +2131,8 @@ func resultDeciders(info *types.Info, call *ast.CallExpr, result int) ([]ast.Exp
 // calleeDecidesType reports whether call's result type comes from its callee
 // alone: a conversion's from the named type, a function's from its signature,
 // a generic one's too when its results name no type parameter the call
-// infers, as text[T any](v T) string's and zero[string](v)'s do. A builtin
-// like min takes its type from the arguments, and a generic result like
-// slices.Max's from those resultDeciders finds.
+// infers. A builtin like min takes its type from the arguments, and a generic
+// result like slices.Max's from those resultDeciders finds.
 func calleeDecidesType(info *types.Info, call *ast.CallExpr) bool {
 	fun := info.Types[call.Fun]
 	if fun.IsType() {

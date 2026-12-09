@@ -41,3 +41,8 @@ type labelRef *Phase
 
 // labelRow holds one Phase outside linux.
 type labelRow [1]Phase
+
+// pickCounted returns a count and a Phase outside linux.
+func pickCounted() (int, Phase) {
+	return 0, label
+}

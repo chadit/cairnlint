@@ -40,3 +40,8 @@ type labelRef *string
 
 // labelRow holds one plain string in linux builds.
 type labelRow [1]string
+
+// pickCounted returns a count and a plain string in linux builds.
+func pickCounted() (int, string) {
+	return 0, label
+}
