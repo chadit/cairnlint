@@ -139,3 +139,25 @@ func batchWordName[T Batch]() T {
 func batchWordPending[T Batch]() T {
 	return T{"word-pending"} // want `string literal "word-pending" duplicates constant wordPending`
 }
+
+// rangeGroupsWordName keeps its literal: groups[0] is a dep.Names, so outside
+// linux each name the range yields is a dep.Word, which wordName cannot fill.
+func rangeGroupsWordName(groups []dep.Names) bool {
+	for _, name := range groups[0] {
+		if name == "word-name" {
+			return true
+		}
+	}
+
+	return false
+}
+
+// rowsWordName keeps its literal: the inner literal takes Rows' element type,
+// a []dep.Word outside linux, which wordName cannot fill.
+func rowsWordName() Rows {
+	return Rows{{"word-name"}}
+}
+
+func rowsWordPending() Rows {
+	return Rows{{"word-pending"}} // want `string literal "word-pending" duplicates constant wordPending`
+}
