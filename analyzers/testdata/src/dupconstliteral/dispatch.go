@@ -12,6 +12,20 @@ func dispatchNow() {
 	dispatch("dispatch-ready", dispatchWorkers) // want `string literal "dispatch-ready" duplicates constant dispatchReady`
 }
 
+// dispatchLabels holds a string in every slot.
+var dispatchLabels [10]string
+
+// labelSlotNow reports: dispatchWorkers differs by build, yet it only picks
+// the slot, and the array alone decides that the slot holds a string.
+func labelSlotNow() {
+	dispatchLabels[dispatchWorkers] = "dispatch-ready" // want `string literal "dispatch-ready" duplicates constant dispatchReady`
+}
+
+// listSlotReady keeps its literal: outside linux, labelList holds Phases.
+func listSlotReady() {
+	labelList[dispatchWorkers] = "label-ready"
+}
+
 // fillList infers E from both arguments, items through the constraint on S.
 func fillList[S ~[]E, E any](items S, value E) {}
 

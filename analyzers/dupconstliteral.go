@@ -285,7 +285,7 @@ func (dc *dupConstChecker) fixedNode(node ast.Node) bool {
 	}
 
 	if wordSized(dc.pass.TypesInfo.TypeOf(expr)) || arrayLength(dc.pass.TypesInfo, expr) ||
-		dc.importedComplement(expr) || dc.importedFloatOrComplex(expr) {
+		dc.importedComplement(expr) || dc.importedFloatOrComplex(expr) || dc.importedQuotient(expr) {
 		return false
 	}
 
@@ -313,6 +313,15 @@ func (dc *dupConstChecker) importedComplement(expr ast.Expr) bool {
 	unary, isUnary := expr.(*ast.UnaryExpr)
 
 	return isUnary && unary.Op == token.XOR && dc.importedDefinition(dc.pass.TypesInfo.TypeOf(unary.X))
+}
+
+// importedQuotient reports whether expr is x / y on a type that another
+// package defines. Integer division truncates and float division does not,
+// so dep.Number(3)/2 is 1 for an int32 Number and 1.5 for a float64 one.
+func (dc *dupConstChecker) importedQuotient(expr ast.Expr) bool {
+	binary, isBinary := expr.(*ast.BinaryExpr)
+
+	return isBinary && binary.Op == token.QUO && dc.importedDefinition(dc.pass.TypesInfo.TypeOf(binary))
 }
 
 // importedFloatOrComplex reports whether expr has a floating-point or complex
@@ -1381,7 +1390,8 @@ func isTypedConst(named *types.Const) bool {
 // sharedWith reports whether expr's own type, and every name expr reads that
 // this package declares, come from files in each build that compiles use's
 // file. A name or type declared in a file another build swaps out can differ
-// in that build.
+// in that build. Names in a value index are skipped, since the index picks an
+// element without deciding its type.
 func (dc *dupConstChecker) sharedWith(expr ast.Expr, use token.Pos) bool {
 	return dc.typeBuildsWith(dc.pass.TypesInfo.TypeOf(expr), use) && dc.namesSharedWith(expr, use, make(map[*types.Var]bool))
 }
@@ -1397,6 +1407,17 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 			// A function literal's type is its signature, so a name its body
 			// reads cannot change it.
 			shared = shared && dc.namesSharedWith(typed.Type, use, traced)
+
+			return false
+		case *ast.IndexExpr:
+			// A value index only picks an element, and the container alone
+			// decides its type. A type index instantiates a generic and does
+			// decide it, so that walk goes on.
+			if dc.pass.TypesInfo.Types[typed.Index].IsType() {
+				return shared
+			}
+
+			shared = shared && dc.namesSharedWith(typed.X, use, traced)
 
 			return false
 		}

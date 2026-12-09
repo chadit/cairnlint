@@ -205,7 +205,8 @@ flag dupconstliteral/derived.go:20 dupconstliteral
 flag dupconstliteral/derived.go:24 dupconstliteral
 flag dupconstliteral/derived.go:28 dupconstliteral
 flag dupconstliteral/dispatch.go:12 dupconstliteral
-flag dupconstliteral/dispatch.go:16 agentstubbody
+flag dupconstliteral/dispatch.go:21 dupconstliteral
+flag dupconstliteral/dispatch.go:30 agentstubbody
 flag dupconstliteral/dispatch.go:7 agentstubbody
 flag dupconstliteral/emit.go:16 dupconstliteral
 flag dupconstliteral/emit.go:30 dupconstliteral
@@ -272,6 +273,7 @@ flag dupconstliteral/phase.go:20 agentstubbody
 flag dupconstliteral/phase.go:29 agentstubbody
 flag dupconstliteral/phase.go:37 dupconstliteral
 flag dupconstliteral/phase.go:8 agentstubbody
+flag dupconstliteral/quotient.go:29 dupconstliteral
 flag dupconstliteral/real.go:42 dupconstliteral
 flag dupconstliteral/spool.go:10 agentstubbody
 flag dupconstliteral/spool.go:11 dupconstliteral
@@ -758,6 +760,9 @@ quiet dupconstliteral/real.go:34 dupconstliteral
 quiet dupconstliteral/real.go:38 dupconstliteral
 quiet dupconstliteral/real.go:48 dupconstliteral
 quiet dupconstliteral/real.go:52 dupconstliteral
+quiet dupconstliteral/quotient.go:21 dupconstliteral
+quiet dupconstliteral/quotient.go:25 dupconstliteral
+quiet dupconstliteral/dispatch.go:26 dupconstliteral
 quiet dupconstliteral/slotdigit.go:9 dupconstliteral
 quiet dupconstliteral/shadow.go:15 dupconstliteral
 quiet dupconstliteral/conversion.go:54 dupconstliteral
