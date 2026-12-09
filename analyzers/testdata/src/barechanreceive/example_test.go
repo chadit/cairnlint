@@ -2135,3 +2135,103 @@ func TestReportedRangeKeepsLoopEntryChannel(t *testing.T) {
 		pass++
 	}
 }
+
+// Flagged: first skips the receive from held on the first pass, and Go checks
+// the condition again before the next pass, so the test waits on held with
+// the first pass's worker result unread on done.
+func TestReportedConditionWaitAfterFirstPass(t *testing.T) {
+	held := make(chan bool)
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	for first := true; first || <-held; first = false { // want `receive`
+		go func() {
+			done <- fetch(srv)
+		}()
+	}
+}
+
+// Not flagged: each pass reads its worker's result before Go checks the
+// condition again, so the wait on held never leaves a result unread.
+func TestPassesConditionWaitAfterResultRead(t *testing.T) {
+	held := make(chan bool, resultSlots)
+	srv := newFakeServer(func() { held <- false })
+	done := make(chan error, resultSlots)
+	for first := true; first || <-held; first = false {
+		go func() {
+			done <- fetch(srv)
+		}()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Not flagged: the return right after done = nil ends the test, so the
+// assignment reaches no later worker and the range still reads each result.
+func TestPassesRangeAssignmentBeforeReturn(t *testing.T) {
+	held := make(chan struct{}, resultSlots)
+	srv := newFakeServer(func() { held <- struct{}{} })
+	done := make(chan error, resultSlots)
+	done <- nil
+	var pass int
+	for range done {
+		if pass > 0 {
+			<-held
+			done = nil
+			return
+		}
+		go func() {
+			done <- fetch(srv)
+		}()
+		pass++
+	}
+}
+
+// Not flagged: the break right after done = nil ends the range, so the
+// assignment reaches no later worker and the range still reads each result.
+func TestPassesRangeAssignmentBeforeBreak(t *testing.T) {
+	held := make(chan struct{}, resultSlots)
+	srv := newFakeServer(func() { held <- struct{}{} })
+	done := make(chan error, resultSlots)
+	done <- nil
+	var pass int
+	for range done {
+		if pass > 0 {
+			<-held
+			done = nil
+			break
+		}
+		go func() {
+			done <- fetch(srv)
+		}()
+		pass++
+	}
+}
+
+// Flagged: the continue between the assignment and the return starts another
+// pass, and Go evaluates the range expression once, so the second pass reads
+// the other buffered value and waits on held with the worker's result unread
+// on the replacement.
+func TestReportedRangeContinueSkipsReturnAfterAssignment(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots+1)
+	done <- nil
+	done <- nil
+	var pass int
+	for range done {
+		if pass > 0 {
+			<-held // want `receive`
+			return
+		}
+		done = make(chan error, resultSlots)
+		go func(out chan<- error) {
+			out <- fetch(srv)
+		}(done)
+		pass++
+		if pass > 0 {
+			continue
+		}
+		return
+	}
+}

@@ -140,6 +140,7 @@ type bareReceiveFacts struct {
 	labeledBodies map[types.Object]*ast.BlockStmt
 	reassigned    map[types.Object][]reassignment
 	posts         map[*ast.BlockStmt]ast.Stmt
+	conds         map[*ast.BlockStmt]ast.Expr
 	passStarts    map[*ast.BlockStmt]token.Pos
 	mayNotRun     map[*ast.BlockStmt]bool
 	info          *types.Info
@@ -149,6 +150,7 @@ type bareReceiveFacts struct {
 	breakables    []*ast.BlockStmt
 	continues     []*ast.BranchStmt
 	breaks        []*ast.BranchStmt
+	branches      []*ast.BranchStmt
 	receives      []chanOp
 	bodyFires     []chanFire
 }
@@ -166,6 +168,7 @@ func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 		labeledBodies: map[types.Object]*ast.BlockStmt{},
 		reassigned:    map[types.Object][]reassignment{},
 		posts:         map[*ast.BlockStmt]ast.Stmt{},
+		conds:         map[*ast.BlockStmt]ast.Expr{},
 		passStarts:    map[*ast.BlockStmt]token.Pos{},
 		mayNotRun:     map[*ast.BlockStmt]bool{},
 		info:          info,
@@ -243,9 +246,11 @@ func (bf *bareReceiveFacts) record(node ast.Node) {
 	}
 }
 
-// recordBranch notes a continue or a break, the branches that can cut a
-// loop's pass short.
+// recordBranch notes every branch, and apart from those each continue and
+// break, the branches that can cut a loop's pass short.
 func (bf *bareReceiveFacts) recordBranch(branch *ast.BranchStmt) {
+	bf.branches = append(bf.branches, branch)
+
 	if branch.Tok == token.CONTINUE {
 		bf.continues = append(bf.continues, branch)
 	}
@@ -255,12 +260,16 @@ func (bf *bareReceiveFacts) recordBranch(branch *ast.BranchStmt) {
 	}
 }
 
-// recordFor notes the loop's body, where a later pass starts, and whether the
-// loop can end before its first pass, and moves each receive in its post
-// statement to after the body.
+// recordFor notes the loop's body, its condition, where a later pass starts,
+// and whether the loop can end before its first pass, and moves each receive
+// in its post statement to after the body.
 func (bf *bareReceiveFacts) recordFor(stmt *ast.ForStmt) {
 	bf.loopBodies = append(bf.loopBodies, stmt.Body)
 	bf.mayNotRun[stmt.Body] = !firstCheckHolds(stmt, bf.info)
+
+	if stmt.Cond != nil {
+		bf.conds[stmt.Body] = stmt.Cond
+	}
 
 	// The init statement runs once, so a later pass starts with the condition.
 	bf.passStarts[stmt.Body] = stmt.For
@@ -530,15 +539,24 @@ func (bf *bareReceiveFacts) unreadSamePass(result pendingResult, wait pathGoal) 
 	return !bf.receivedBetween(result, result.launch.End(), pathGoal{events: covered, until: wait.until})
 }
 
-// unreadNextPass reports whether some loop holding both the go statement and
-// wait.until lets the goroutine leave its result unread on a later pass. Each
-// loop is checked, since a break can end an inner loop's passes while an
-// outer one starts the launch again.
+// unreadNextPass reports whether some loop holding the go statement, with
+// wait.until in its body or condition, lets the goroutine leave its result
+// unread on a later pass. Each loop is checked, since a break can end an inner
+// loop's passes while an outer one starts the launch again.
 func (bf *bareReceiveFacts) unreadNextPass(result pendingResult, wait pathGoal) bool {
 	return slices.ContainsFunc(bf.loopBodies, func(loop *ast.BlockStmt) bool {
-		return spans(loop, result.launch.Pos()) && spans(loop, wait.until.pos) &&
+		return spans(loop, result.launch.Pos()) && bf.runsEachPass(loop, wait.until.pos) &&
 			bf.unreadLaterPass(result, loop, wait)
 	})
+}
+
+// runsEachPass reports whether pos sits in loop's body or in the condition of
+// the for statement with that body, since Go checks the condition before each
+// pass, after the previous pass ends.
+func (bf *bareReceiveFacts) runsEachPass(loop *ast.BlockStmt, pos token.Pos) bool {
+	cond := bf.conds[loop]
+
+	return spans(loop, pos) || (cond != nil && spans(cond, pos))
 }
 
 // unreadLaterPass reports whether a goroutine started on one pass of loop
@@ -728,7 +746,7 @@ func (bf *bareReceiveFacts) passLimit(goStmt *ast.GoStmt, loop *ast.BlockStmt) t
 // goStmt ends loop's pass, or the end of loop when none does.
 func (bf *bareReceiveFacts) firstLeave(goStmt *ast.GoStmt, body, loop *ast.BlockStmt) token.Pos {
 	for _, stmt := range body.List {
-		if stmt.Pos() > goStmt.End() && bf.leavesLoop(stmt, body, loop) {
+		if stmt.Pos() > goStmt.End() && bf.leavesLoop(stmt, loop) {
 			return stmt.Pos()
 		}
 	}
@@ -840,15 +858,73 @@ func (bf *bareReceiveFacts) readsBefore(result pendingResult, from token.Pos, un
 // rangeMisses reports whether recv, a channel range's implicit receive,
 // misses result. Go evaluates the range expression once, so once the body
 // assigns the channel, a goroutine started in the body reports on a channel
-// the range does not read.
+// the range does not read. An assignment that every path follows by leaving
+// the range reaches no later launch, so it does not count.
 func (bf *bareReceiveFacts) rangeMisses(recv chanOp, result pendingResult) bool {
 	if recv.ranged == nil || !spans(recv.ranged, result.launch.Pos()) {
 		return false
 	}
 
 	return slices.ContainsFunc(bf.reassigned[recv.obj], func(change reassignment) bool {
-		return spans(recv.ranged, change.start)
+		return spans(recv.ranged, change.start) && !bf.leavesAfter(recv.ranged, change.start)
 	})
+}
+
+// leavesAfter reports whether some statement list in loop, a loop body, holds
+// pos and later a statement that ends the function or breaks out of loop,
+// with no branch in between that could jump past it.
+func (bf *bareReceiveFacts) leavesAfter(loop *ast.BlockStmt, pos token.Pos) bool {
+	var leaves bool
+
+	ast.Inspect(loop, func(node ast.Node) bool {
+		if _, isLit := node.(*ast.FuncLit); isLit || leaves {
+			return false
+		}
+
+		leaves = bf.listLeavesAfter(stmtList(node), loop, pos)
+
+		return true
+	})
+
+	return leaves
+}
+
+// listLeavesAfter reports whether list runs, after the statement holding pos,
+// a statement that ends the function or breaks out of loop, and no branch
+// sits between pos and that statement.
+func (bf *bareReceiveFacts) listLeavesAfter(list []ast.Stmt, loop *ast.BlockStmt, pos token.Pos) bool {
+	holder := slices.IndexFunc(list, func(stmt ast.Stmt) bool { return spans(stmt, pos) })
+	if holder < 0 {
+		return false
+	}
+
+	exit := slices.IndexFunc(list[holder+1:], func(stmt ast.Stmt) bool {
+		return bf.stmtEndsFunction(stmt) || bf.leavesLoop(stmt, loop)
+	})
+	if exit < 0 {
+		return false
+	}
+
+	exitPos := list[holder+1+exit].Pos()
+
+	return !slices.ContainsFunc(bf.branches, func(branch *ast.BranchStmt) bool {
+		return branch.Pos() > pos && branch.Pos() < exitPos
+	})
+}
+
+// stmtList returns the statements node holds directly when it is a block or
+// a switch or select case, or nil.
+func stmtList(node ast.Node) []ast.Stmt {
+	switch typed := node.(type) {
+	case *ast.BlockStmt:
+		return typed.List
+	case *ast.CaseClause:
+		return typed.Body
+	case *ast.CommClause:
+		return typed.Body
+	}
+
+	return nil
 }
 
 // anyOnEveryPath reports whether one of goal.events, sitting before
@@ -929,24 +1005,26 @@ func (bf *bareReceiveFacts) leavesBefore(comm *ast.CommClause, until token.Pos) 
 	return bf.endsFunction(comm)
 }
 
-// endsFunction reports whether comm ends in a return, a panic, or a testing
+// endsFunction reports whether comm ends in a statement that ends the
+// function.
+func (bf *bareReceiveFacts) endsFunction(comm *ast.CommClause) bool {
+	return len(comm.Body) > 0 && bf.stmtEndsFunction(comm.Body[len(comm.Body)-1])
+}
+
+// stmtEndsFunction reports whether stmt is a return, a panic, or a testing
 // call that stops the test goroutine, so nothing after it in the function
 // runs.
-func (bf *bareReceiveFacts) endsFunction(comm *ast.CommClause) bool {
-	if len(comm.Body) == 0 {
-		return false
-	}
-
-	switch last := comm.Body[len(comm.Body)-1].(type) {
+func (bf *bareReceiveFacts) stmtEndsFunction(stmt ast.Stmt) bool {
+	switch typed := stmt.(type) {
 	case *ast.BranchStmt:
 		return false
 	case *ast.ExprStmt:
-		if call, isCall := last.X.(*ast.CallExpr); isCall && isTestingMethodCall(call, bf.info, haltingFailMethods) {
+		if call, isCall := typed.X.(*ast.CallExpr); isCall && isTestingMethodCall(call, bf.info, haltingFailMethods) {
 			return true
 		}
 	}
 
-	return lastStmtTerminates(&ast.BlockStmt{List: comm.Body})
+	return lastStmtTerminates(&ast.BlockStmt{List: []ast.Stmt{stmt}})
 }
 
 // branchedBody returns the body of the statement whose current pass branch
@@ -965,11 +1043,11 @@ func (bf *bareReceiveFacts) branchedBody(branch *ast.BranchStmt) *ast.BlockStmt 
 	return innermostSpanning(bf.loopBodies, branch.Pos())
 }
 
-// leavesLoop reports whether stmt, sitting directly in body, a loop body
-// inside or equal to loop, ends loop's pass whenever it runs: a return, a
-// break of body when body is loop, or a labeled break of loop or a statement
-// holding it. A break of an inner loop goes on in loop.
-func (bf *bareReceiveFacts) leavesLoop(stmt ast.Stmt, body, loop *ast.BlockStmt) bool {
+// leavesLoop reports whether stmt, sitting inside loop, ends loop's pass
+// whenever it runs: a return, a break whose innermost breakable statement is
+// loop, or a labeled break of loop or a statement holding it. A break of an
+// inner loop, switch, or select goes on in loop.
+func (bf *bareReceiveFacts) leavesLoop(stmt ast.Stmt, loop *ast.BlockStmt) bool {
 	switch typed := stmt.(type) {
 	case *ast.ReturnStmt:
 		return true
@@ -979,7 +1057,7 @@ func (bf *bareReceiveFacts) leavesLoop(stmt ast.Stmt, body, loop *ast.BlockStmt)
 		}
 
 		if typed.Label == nil {
-			return body == loop
+			return innermostSpanning(bf.breakables, typed.Pos()) == loop
 		}
 
 		target := bf.branchedBody(typed)
