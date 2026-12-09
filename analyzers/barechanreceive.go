@@ -1024,14 +1024,16 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	}
 
 	// A copy the literal declares holds its source at pos unless a write to the
-	// copy runs first, so reached can follow a parameter the copy took. A copy
-	// from outside waits for firesBetween, which knows the wait.
+	// copy runs first, so reached can follow a parameter the copy took. A save
+	// of a captured variable resolves to it, so the captured-worker checks
+	// cover the send. A copy from outside waits for firesBetween, which knows
+	// the wait.
 	ownCopy := func(channel types.Object, pos token.Pos) types.Object {
 		if channel == nil || !spans(lit, channel.Pos()) {
 			return channel
 		}
 
-		return cmp.Or(savedArg(channel), bf.original(own.heldSource(channel, writesAhead(channel, pos)), token.NoPos))
+		return cmp.Or(savedArg(channel), bf.capturedSave(lit, channel, pos, writesAhead), bf.original(own.heldSource(channel, writesAhead(channel, pos)), token.NoPos))
 	}
 
 	markFired := func(channel types.Object, pos, bound token.Pos, viaArg bool) {
@@ -1066,6 +1068,20 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	})
 
 	bf.goroutines = append(bf.goroutines, started)
+}
+
+// capturedSave returns the variable from outside lit that alias, a save lit
+// declares, took, when aheadOf finds no write to it in lit running before the
+// send or close at pos. That send lands where a direct send on the variable
+// would, so the captured-worker checks for later writes in the test body apply
+// to it. Otherwise capturedSave returns nil.
+func (bf *bareReceiveFacts) capturedSave(lit *ast.FuncLit, alias types.Object, pos token.Pos, aheadOf func(types.Object, token.Pos) []token.Pos) types.Object {
+	source, isSave := bf.saves[alias]
+	if !isSave || spans(lit, source.Pos()) || len(aheadOf(source, pos)) > 0 {
+		return nil
+	}
+
+	return bf.original(source, token.NoPos)
 }
 
 // tookArg reports whether a goroutine's send or close took its channel from a
@@ -1349,11 +1365,19 @@ func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, wait pathGoal)
 // savesResult reports whether recv and the worker share a channel through a
 // save: one side's save of the other's variable, or two saves of one
 // variable. A write between a save recv reads and the launch splits them, as
-// can a write before recv for a captured worker. A write to recv.obj after the
-// worker's save does too.
+// can one before recv for a captured worker. A write to recv.obj between the
+// worker's save and recv's read does too.
 func (bf *bareReceiveFacts) savesResult(recv chanOp, result pendingResult) bool {
 	if source, isSave := bf.saves[result.obj]; isSave && source == recv.obj {
-		return bf.keepsValue(source, result.obj.Pos(), recv.heldUntil())
+		// Go evaluates a range expression once, so a range entered after the
+		// launch receives from the channel recv.obj held there, whatever its
+		// body writes.
+		until := recv.heldUntil()
+		if recv.ranged != nil && result.launch.End() <= recv.at {
+			until = recv.at
+		}
+
+		return bf.keepsValue(source, result.obj.Pos(), until)
 	}
 
 	// Nothing writes a save, so two saves of one source split only when the

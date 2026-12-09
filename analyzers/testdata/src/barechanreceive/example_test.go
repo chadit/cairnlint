@@ -3600,6 +3600,42 @@ func TestPassesReceiveFromSourceOfSavedCapturedChannel(t *testing.T) {
 	}
 }
 
+// Flagged: the worker saves done and sends on the save, and nothing changes
+// done, so the send lands on done while the test waits on held.
+func TestReportedWorkerSaveOfCapturedChannel(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	var done chan error
+	done = make(chan error, resultSlots)
+	go func() {
+		out := done
+		out <- fetch(srv)
+	}()
+	<-held // want `bare receive from held can block until the test times out if the goroutine that sends on done ends first`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: Go evaluates done once before the range's first pass, so the
+// loop reads the channel result saved even though the body then clears done.
+// The test reads the worker's result before it waits on held.
+func TestPassesRangeOverSourceOfSavedChannelClearedInBody(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	var done chan error
+	done = make(chan error, resultSlots)
+	result := done
+	go func() {
+		result <- fetch(srv)
+	}()
+	for range done {
+		done = nil
+		break
+	}
+	<-held
+}
+
 // Flagged: done takes a new channel after the launch, so the worker sends on
 // the channel result saved while the receive waits on the new one.
 func TestReportedReceiveFromSourceReplacedAfterSave(t *testing.T) {
