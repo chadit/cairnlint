@@ -132,6 +132,23 @@ func zeroReadyNow() bool {
 	return zero[string](dispatchWorkers) == "dispatch-ready" // want `string literal "dispatch-ready" duplicates constant dispatchReady`
 }
 
+// first returns name, so only the arguments that fill A decide its result.
+func first[A, B any](name A, workers B) A {
+	return name
+}
+
+// firstReadyNow reports: dispatchWorkers differs by build, yet it only fills
+// B, and the result takes A from name alone.
+func firstReadyNow(name string) bool {
+	return first(name, dispatchWorkers) == "dispatch-ready" // want `string literal "dispatch-ready" duplicates constant dispatchReady`
+}
+
+// firstLabelReady keeps its literal: label fills A, the result type, and is a
+// Phase outside linux, which labelReady cannot match.
+func firstLabelReady() bool {
+	return first(label, dispatchWorkers) == "label-ready"
+}
+
 // echo returns its value, so B, which the call infers, is the result type.
 func echo[A, B any](value B) B {
 	return value

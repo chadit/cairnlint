@@ -37,3 +37,6 @@ var platformValue any
 
 // labelRef points at a plain string in linux builds.
 type labelRef *string
+
+// labelRow holds one plain string in linux builds.
+type labelRow [1]string

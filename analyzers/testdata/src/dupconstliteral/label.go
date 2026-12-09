@@ -301,3 +301,14 @@ var stringRefs []*string
 func referencedReadyNow() bool {
 	return *stringRefs[0] == "label-ready" // want `string literal "label-ready" duplicates constant labelReady`
 }
+
+// rowReady keeps its literal: row[0] reads through row to a [1]Phase outside
+// linux, so the element is a Phase, which labelReady cannot match.
+func rowReady(row *labelRow) bool {
+	return row[0] == "label-ready"
+}
+
+// rowReadyNow reports: row points at a [1]string in every build.
+func rowReadyNow(row *[1]string) bool {
+	return row[0] == "label-ready" // want `string literal "label-ready" duplicates constant labelReady`
+}
