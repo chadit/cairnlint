@@ -32,3 +32,26 @@ func pendingWord() dep.Word {
 func emitWordPending() {
 	dep.Emit("word-pending") // want `string literal "word-pending" duplicates constant wordPending`
 }
+
+// lastWordName, rowWordName, and emitWordName keep their literals: dep declares
+// Last, Row, and Emit in linux-named files, and outside linux they take a
+// dep.Word, which wordName cannot fill.
+func lastWordName() bool {
+	return dep.Last == "word-name"
+}
+
+func rowWordName() dep.Row {
+	return dep.Row{Label: "word-name"}
+}
+
+func emitWordName() {
+	dep.Emit("word-name")
+}
+
+func lastWordPending() bool {
+	return dep.Last == "word-pending" // want `string literal "word-pending" duplicates constant wordPending`
+}
+
+func rowWordPending() dep.Row {
+	return dep.Row{Label: "word-pending"} // want `string literal "word-pending" duplicates constant wordPending`
+}

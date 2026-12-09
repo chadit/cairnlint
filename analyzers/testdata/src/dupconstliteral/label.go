@@ -1,5 +1,10 @@
 package dupconstliteral
 
+import (
+	"fmt"
+	"slices"
+)
+
 // labelReady is a string in every build.
 const labelReady string = "label-ready"
 
@@ -226,4 +231,16 @@ func mixedTitled() titled {
 // label is.
 func convertedReady() bool {
 	return string(label) == "label-ready" // want `string literal "label-ready" duplicates constant labelReady`
+}
+
+// sprintedReady reports: fmt.Sprint returns a string in every build, whatever
+// label is.
+func sprintedReady() bool {
+	return fmt.Sprint(label) == "label-ready" // want `string literal "label-ready" duplicates constant labelReady`
+}
+
+// maxReady keeps its literal: slices.Max is generic and returns labelList's
+// element type, a Phase outside linux.
+func maxReady() bool {
+	return slices.Max(labelList) == "label-ready"
 }
