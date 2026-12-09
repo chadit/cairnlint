@@ -44,7 +44,7 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 		constraints:    constraintKeys(pass),
 		initializers:   make(map[*types.Const]ast.Expr),
 		typeDefs:       make(map[*types.TypeName]ast.Expr),
-		inferred:       make(map[*types.Var]ast.Expr),
+		inferred:       make(map[*types.Var]inferredSource),
 		fixedConsts:    make(map[*types.Const]bool),
 		elidedNarrower: make(map[*ast.CompositeLit]bool),
 	}
@@ -112,6 +112,15 @@ func inTestFile(fset *token.FileSet, pos token.Pos) bool {
 	return strings.HasSuffix(fset.PositionFor(pos, false).Filename, "_test.go")
 }
 
+// inferredSource distinguishes results of the same call because different
+// arguments can determine their types. Range variables depend on the types
+// yielded by iteration, which can vary even when the container name stays fixed.
+type inferredSource struct {
+	value  ast.Expr
+	result int
+	ranged bool
+}
+
 // dupConstChecker holds the package's string constants for one pass.
 type dupConstChecker struct {
 	pass         *analysis.Pass
@@ -119,7 +128,7 @@ type dupConstChecker struct {
 	constraints  map[*token.File]string
 	initializers map[*types.Const]ast.Expr
 	typeDefs     map[*types.TypeName]ast.Expr
-	inferred     map[*types.Var]ast.Expr
+	inferred     map[*types.Var]inferredSource
 	fixedConsts  map[*types.Const]bool
 	// elidedNarrower marks each inner literal that omits its type, such as
 	// {"a"} in Rows{{"a"}} or Keys{{"a"}: 1}, inside a literal narrowerValues
@@ -183,10 +192,8 @@ func (dc *dupConstChecker) collectTypeDefinitions(insp *inspector.Inspector) {
 	})
 }
 
-// collectInferred records the expression each variable declared without a
-// type takes that type from: a :=, a var spec with no type, or a range
-// clause. picked := pick() is a string where pick returns one and a Phase
-// where another build's pick returns that, so picked varies with pick.
+// collectInferred tracks why a variable's type can vary across builds.
+// For example, pick may return a string on one platform and a Phase on another.
 func (dc *dupConstChecker) collectInferred(insp *inspector.Inspector) {
 	nodeFilter := []ast.Node{(*ast.AssignStmt)(nil), (*ast.ValueSpec)(nil), (*ast.RangeStmt)(nil)}
 
@@ -194,30 +201,34 @@ func (dc *dupConstChecker) collectInferred(insp *inspector.Inspector) {
 		switch typed := node.(type) {
 		case *ast.AssignStmt:
 			if typed.Tok == token.DEFINE {
-				dc.recordInferred(typed.Lhs, typed.Rhs)
+				dc.recordInferred(typed.Lhs, typed.Rhs, false)
 			}
 		case *ast.ValueSpec:
 			if typed.Type == nil {
-				dc.recordInferred(typed.Names, typed.Values)
+				dc.recordInferred(typed.Names, typed.Values, false)
 			}
 		case *ast.RangeStmt:
 			if typed.Tok == token.DEFINE {
-				dc.recordInferred([]ast.Expr{typed.Key, typed.Value}, []ast.Expr{typed.X})
+				dc.recordInferred([]ast.Expr{typed.Key, typed.Value}, []ast.Expr{typed.X}, true)
 			}
 		}
 	})
 }
 
-// recordInferred maps each variable targets declare to the value it takes its
-// type from. A single call, comma-ok read, or range expression fills every
-// target, so the index stops at the last value. A target := redeclares is
-// left out, since it keeps the type of its first declaration.
-func (dc *dupConstChecker) recordInferred[Target ast.Expr](targets []Target, values []ast.Expr) {
+// recordInferred uses Defs because a redeclared variable keeps its original
+// type. When one expression supplies several variables, the target position
+// selects the result that determines each variable's type.
+func (dc *dupConstChecker) recordInferred[Target ast.Expr](targets []Target, values []ast.Expr, ranged bool) {
 	for index, target := range targets {
 		ident, _ := ast.Expr(target).(*ast.Ident)
-		if variable, isVar := dc.pass.TypesInfo.Defs[ident].(*types.Var); isVar {
-			dc.inferred[variable] = values[min(index, len(values)-1)]
+
+		variable, isVar := dc.pass.TypesInfo.Defs[ident].(*types.Var)
+		if !isVar {
+			continue
 		}
+
+		valueIndex := min(index, len(values)-1)
+		dc.inferred[variable] = inferredSource{value: values[valueIndex], result: index - valueIndex, ranged: ranged}
 	}
 }
 
@@ -1962,19 +1973,14 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 				return false
 			}
 
-			// The callee alone can decide the result type, so string(label)
-			// and fmt.Sprint(label) are strings whatever label is in a given
-			// build. The arguments are left unread then, all but those a
-			// generic result infers its type from.
-			deciders, decided := resultDeciders(dc.pass.TypesInfo, typed)
+			// A call nested in an expression can spread every result into
+			// another call's arguments, as f(g()) does.
+			callShared, decided := dc.callSharedWith(typed, everyResult, use, traced)
 			if !decided {
 				return shared
 			}
 
-			shared = shared && dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(typed), use) &&
-				!slices.ContainsFunc(deciders, func(decider ast.Expr) bool {
-					return !dc.namesSharedWith(decider, use, traced)
-				})
+			shared = shared && callShared
 
 			return false
 		case *ast.IndexExpr, *ast.SliceExpr, *ast.StarExpr, *ast.UnaryExpr:
@@ -1992,6 +1998,25 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 	})
 
 	return shared
+}
+
+// callSharedWith reports whether call's result layout, and the names that
+// decide the chosen result's type, build with use. The callee alone decides
+// most calls, so string(label) is a string whatever label is, and a generic
+// result adds only the arguments it infers from. The second result is false
+// when a builtin like min takes the type from every argument.
+func (dc *dupConstChecker) callSharedWith(call *ast.CallExpr, result int, use token.Pos, traced map[*types.Var]bool) (bool, bool) {
+	deciders, decided := resultDeciders(dc.pass.TypesInfo, call, result)
+	if !decided {
+		return false, false
+	}
+
+	shared := dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(call), use) &&
+		!slices.ContainsFunc(deciders, func(decider ast.Expr) bool {
+			return !dc.namesSharedWith(decider, use, traced)
+		})
+
+	return shared, true
 }
 
 // decidingOperand returns the operand whose type alone decides an index,
@@ -2021,10 +2046,11 @@ func decidingOperand(info *types.Info, node ast.Node) ast.Expr {
 	return nil
 }
 
-// operandSharedWith reports whether operand, which decidingOperand found,
-// has a layout and names that build with use. An index or slice reads
-// through a pointer to an array, so with row *labelRow, row[0] takes its type
-// from labelRow, and what operand points to must build with use as well.
+// operandSharedWith reports whether operand, which decidingOperand found or a
+// range clause ranges over, has a layout and names that build with use. An
+// index, slice, or range reads through a pointer to an array, so with row
+// *labelRow, row[0] and range row take their type from labelRow, and what
+// operand points to must build with use as well.
 func (dc *dupConstChecker) operandSharedWith(operand ast.Expr, use token.Pos, traced map[*types.Var]bool) bool {
 	operandType := dc.pass.TypesInfo.TypeOf(operand)
 
@@ -2046,12 +2072,16 @@ func writtenType(node ast.Node) ast.Expr {
 	return nil
 }
 
+// everyResult asks resultDeciders for the parts that decide any of a call's
+// results, as a call spread into another call's arguments needs.
+const everyResult = -1
+
 // resultDeciders returns the parts of call whose types decide its result type,
 // or false when a builtin like min takes it from every argument. The callee
-// alone decides it when calleeDecidesType holds. A generic result adds the
-// arguments go/types unifies to infer each group its results name, so
+// decides it when calleeDecidesType holds. A generic result adds the
+// arguments go/types unifies to infer each group the chosen result names, so
 // first(name, dispatchWorkers) on first[A, B any](A, B) A reads name alone.
-func resultDeciders(info *types.Info, call *ast.CallExpr) ([]ast.Expr, bool) {
+func resultDeciders(info *types.Info, call *ast.CallExpr, result int) ([]ast.Expr, bool) {
 	if calleeDecidesType(info, call) {
 		return []ast.Expr{call.Fun}, true
 	}
@@ -2066,9 +2096,14 @@ func resultDeciders(info *types.Info, call *ast.CallExpr) ([]ast.Expr, bool) {
 	origin := generic.Origin().Signature()
 	groups, groupArgs := callGroups(info, call, origin)
 
+	resultTypes := varTypes(origin.Results().Variables())
+	if result != everyResult {
+		resultTypes = resultTypes[result : result+1]
+	}
+
 	var resultGroups []int
-	for _, result := range varTypes(origin.Results().Variables()) {
-		resultGroups = append(resultGroups, groupsNamed(result, groups)...)
+	for _, resultType := range resultTypes {
+		resultGroups = append(resultGroups, groupsNamed(resultType, groups)...)
 	}
 
 	slices.Sort(resultGroups)
@@ -2081,12 +2116,10 @@ func resultDeciders(info *types.Info, call *ast.CallExpr) ([]ast.Expr, bool) {
 	return deciders, true
 }
 
-// calleeDecidesType reports whether call's result type comes from its callee
-// alone: a conversion's from the named type, a function's from its signature,
-// a generic one's too when its results name no type parameter the call
-// infers, as text[T any](v T) string's and zero[string](v)'s do. A builtin
-// like min takes its type from the arguments, and a generic result like
-// slices.Max's from those resultDeciders finds.
+// calleeDecidesType reports whether the callee alone determines the result
+// type. A generic function can return a fixed type such as string even when
+// the call infers a type parameter from its arguments. Builtins such as min
+// require a separate check because their arguments can determine the type.
 func calleeDecidesType(info *types.Info, call *ast.CallExpr) bool {
 	fun := info.Types[call.Fun]
 	if fun.IsType() {
@@ -2199,14 +2232,33 @@ func (dc *dupConstChecker) nameSharedWith(ident *ast.Ident, use token.Pos, trace
 
 	variable, _ := object.(*types.Var)
 
-	initializer, inferred := dc.inferred[variable]
+	source, inferred := dc.inferred[variable]
 	if !inferred || traced[variable] {
 		return true
 	}
 
 	traced[variable] = true
 
-	return dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(initializer), use) && dc.namesSharedWith(initializer, use, traced)
+	return dc.initializerSharedWith(source, use, traced)
+}
+
+// initializerSharedWith reports whether the source a variable takes its type
+// from builds with use. A range variable takes its element type from what the
+// ranged value reads through, and a variable a multi-value call fills takes
+// only its own result, so _, picked := both(name, label, identity, identity)
+// reads label alone.
+func (dc *dupConstChecker) initializerSharedWith(source inferredSource, use token.Pos, traced map[*types.Var]bool) bool {
+	if source.ranged {
+		return dc.operandSharedWith(source.value, use, traced)
+	}
+
+	if call, isCall := ast.Unparen(source.value).(*ast.CallExpr); isCall {
+		if shared, decided := dc.callSharedWith(call, source.result, use, traced); decided {
+			return shared
+		}
+	}
+
+	return dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(source.value), use) && dc.namesSharedWith(source.value, use, traced)
 }
 
 // innermostFit returns the candidate whose type fits, whose file builds with
