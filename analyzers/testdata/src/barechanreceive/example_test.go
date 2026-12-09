@@ -1893,3 +1893,84 @@ func TestPassesPostReceiveAfterContinue(t *testing.T) {
 		return
 	}
 }
+
+// Flagged: the break ends the loop before Go runs the post statement, so the
+// post never reads done and the test waits on held with the worker's result
+// unread.
+func TestReportedBreakSkipsPostReceive(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	for ; ; <-done {
+		break
+	}
+	<-held // want `receive`
+}
+
+// Flagged: the break ends the loop before Go runs the post statement, so the
+// post never sends on held and the test blocks on it with the worker's result
+// unread on done.
+func TestReportedBreakSkipsPostSend(t *testing.T) {
+	held := make(chan bool, resultSlots)
+	srv := newFakeServer(func() {})
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	for ; ; held <- true {
+		break
+	}
+	<-held // want `receive`
+}
+
+// Not flagged: with no break, the loop ends only when its condition fails,
+// which Go checks after the post statement reads done, so the test waits on
+// held after receiving the worker's result.
+func TestPassesPostReceiveBeforeLoopExit(t *testing.T) {
+	held := make(chan struct{}, resultSlots)
+	srv := newFakeServer(func() { held <- struct{}{} })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	for pass := 0; pass < 1; pass, _ = pass+1, <-done {
+	}
+	<-held
+}
+
+// Not flagged: Go runs the post statement after the body, so the test reads
+// the worker's result from the original done before the post gives done a new
+// value.
+func TestPassesPostReassignmentAfterRead(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		out <- fetch(srv)
+	}(done)
+	for ; ; done = nil {
+		<-done
+		<-held
+		break
+	}
+}
+
+// Not flagged: Go evaluates the condition before each pass, so the second pass
+// waits on held only after the condition reads the first pass's worker result.
+func TestPassesConditionReceiveBeforeNextPass(t *testing.T) {
+	held := make(chan struct{}, resultSlots)
+	srv := newFakeServer(func() { held <- struct{}{} })
+	done := make(chan bool, resultSlots)
+	done <- true
+	for pass := 0; <-done; pass++ {
+		if pass > 0 {
+			<-held
+		}
+		go func() {
+			done <- fetch(srv) == nil
+		}()
+	}
+}

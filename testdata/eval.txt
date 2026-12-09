@@ -106,6 +106,8 @@ flag barechanreceive/example_test.go:178 barechanreceive
 flag barechanreceive/example_test.go:1782 barechanreceive
 flag barechanreceive/example_test.go:1796 barechanreceive
 flag barechanreceive/example_test.go:1838 barechanreceive
+flag barechanreceive/example_test.go:1910 barechanreceive
+flag barechanreceive/example_test.go:1926 barechanreceive
 flag barechanreceive/example_test.go:261 barechanreceive
 flag barechanreceive/example_test.go:307 barechanreceive
 flag barechanreceive/example_test.go:334 barechanreceive

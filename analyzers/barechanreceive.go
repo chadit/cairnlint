@@ -137,11 +137,14 @@ type bareReceiveFacts struct {
 	labeledBodies map[types.Object]*ast.BlockStmt
 	reassigned    map[types.Object][]reassignment
 	posts         map[*ast.BlockStmt]ast.Stmt
+	passStarts    map[*ast.BlockStmt]token.Pos
 	info          *types.Info
 	goroutines    []startedGoroutine
 	selects       []*ast.SelectStmt
 	loopBodies    []*ast.BlockStmt
+	breakables    []*ast.BlockStmt
 	continues     []*ast.BranchStmt
+	breaks        []*ast.BranchStmt
 	receives      []chanOp
 	bodyFires     []chanFire
 }
@@ -159,6 +162,7 @@ func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 		labeledBodies: map[types.Object]*ast.BlockStmt{},
 		reassigned:    map[types.Object][]reassignment{},
 		posts:         map[*ast.BlockStmt]ast.Stmt{},
+		passStarts:    map[*ast.BlockStmt]token.Pos{},
 		info:          info,
 	}
 
@@ -176,9 +180,14 @@ func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 }
 
 // record adds node to bf when it declares, assigns, sends on, closes,
-// receives from, or starts a goroutine over a channel, or when it is a loop, a
-// continue, or a labeled statement a branch can cut short.
+// receives from, or starts a goroutine over a channel, or when it is a
+// statement a break can end, a continue or break, or a labeled statement a
+// branch can cut short.
 func (bf *bareReceiveFacts) record(node ast.Node) {
+	if body := breakableBody(node); body != nil {
+		bf.breakables = append(bf.breakables, body)
+	}
+
 	switch typed := node.(type) {
 	case *ast.Ident:
 		if obj := bf.info.Defs[typed]; obj != nil {
@@ -195,11 +204,9 @@ func (bf *bareReceiveFacts) record(node ast.Node) {
 			bf.labeledBodies[bf.info.Defs[typed.Label]] = body
 		}
 	case *ast.BranchStmt:
-		if typed.Tok == token.CONTINUE {
-			bf.continues = append(bf.continues, typed)
-		}
+		bf.recordBranch(typed)
 	case *ast.AssignStmt:
-		bf.recordReassignment(typed, typed.End())
+		bf.recordReassignment(typed, bf.effectAt(typed))
 	case *ast.ForStmt:
 		bf.recordFor(typed)
 	case *ast.RangeStmt:
@@ -223,15 +230,33 @@ func (bf *bareReceiveFacts) record(node ast.Node) {
 		}
 
 		if obj := closedChan(typed, bf.info); obj != nil {
-			bf.bodyFires = append(bf.bodyFires, chanFire{obj: obj, pos: typed.Pos(), from: bf.firedFrom(typed)})
+			bf.bodyFires = append(bf.bodyFires, chanFire{obj: obj, pos: typed.Pos(), from: bf.effectAt(typed)})
 		}
 	}
 }
 
-// recordFor notes the loop's body and moves each receive in its post
-// statement to after the body.
+// recordBranch notes a continue or a break, the branches that can cut a
+// loop's pass short.
+func (bf *bareReceiveFacts) recordBranch(branch *ast.BranchStmt) {
+	if branch.Tok == token.CONTINUE {
+		bf.continues = append(bf.continues, branch)
+	}
+
+	if branch.Tok == token.BREAK {
+		bf.breaks = append(bf.breaks, branch)
+	}
+}
+
+// recordFor notes the loop's body and where a later pass starts, and moves
+// each receive in its post statement to after the body.
 func (bf *bareReceiveFacts) recordFor(stmt *ast.ForStmt) {
 	bf.loopBodies = append(bf.loopBodies, stmt.Body)
+
+	// The init statement runs once, so a later pass starts with the condition.
+	bf.passStarts[stmt.Body] = stmt.For
+	if stmt.Init != nil {
+		bf.passStarts[stmt.Body] = stmt.Init.End()
+	}
 
 	// Go runs the post statement after each pass, so a receive written there
 	// runs after the body it precedes in the source.
@@ -250,13 +275,13 @@ func (bf *bareReceiveFacts) sendFire(obj types.Object, send *ast.SendStmt) chanF
 		return chanFire{obj: obj, pos: clause.Colon, from: clause.Colon}
 	}
 
-	return chanFire{obj: obj, pos: send.Pos(), from: bf.firedFrom(send)}
+	return chanFire{obj: obj, pos: send.Pos(), from: bf.effectAt(send)}
 }
 
-// firedFrom returns where a send or close at node counts as made: after the
-// body for one in a for loop's post statement, since Go runs that statement
-// after each pass, or else right after node.
-func (bf *bareReceiveFacts) firedFrom(node ast.Node) token.Pos {
+// effectAt returns where a send, close, or assignment at node takes effect:
+// after the body for one in a for loop's post statement, since Go runs that
+// statement after each pass, or else right after node.
+func (bf *bareReceiveFacts) effectAt(node ast.Node) token.Pos {
 	// At most one post statement can hold node, so map order does not matter.
 	for body, post := range bf.posts {
 		if spans(post, node.Pos()) {
@@ -409,7 +434,8 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 }
 
 // firesBetween returns where the body sends on or closes obj, or starts a
-// goroutine that does so before returning, after from and ahead of until.
+// goroutine that does so before returning, after from and ahead of until. A
+// fire in a loop's post statement that a break can skip is left out.
 func (bf *bareReceiveFacts) firesBetween(obj types.Object, from, until token.Pos) []token.Pos {
 	var fires []token.Pos
 
@@ -420,7 +446,7 @@ func (bf *bareReceiveFacts) firesBetween(obj types.Object, from, until token.Pos
 	}
 
 	for _, fire := range bf.bodyFires {
-		if fire.obj == obj && fire.from > from && fire.from < until {
+		if fire.obj == obj && fire.from > from && fire.from < until && !bf.skippedByBreak(fire.pos, until) {
 			fires = append(fires, fire.pos)
 		}
 	}
@@ -574,16 +600,22 @@ func (bf *bareReceiveFacts) postEvents(body *ast.BlockStmt, readObj, fireObj typ
 	return events
 }
 
-// readOnNextPass reports whether every path from the top of loop to
-// wait.until receives result.obj or runs one of wait.events, after a pass that
-// ended at point. A pass that gave a bound result's channel a new value left
-// the goroutine on the old one, so only wait.events count then.
+// readOnNextPass reports whether every path from the start of a new pass of
+// loop, a for loop's condition included, to wait.until receives result.obj or
+// runs one of wait.events, after a pass that ended at point. A pass that gave a
+// bound result's channel a new value left the goroutine on the old one, so only
+// wait.events count then.
 func (bf *bareReceiveFacts) readOnNextPass(result pendingResult, loop *ast.BlockStmt, point token.Pos, wait pathGoal) bool {
 	if bf.replacedBefore(result, point) {
 		return bf.anyOnEveryPath(wait)
 	}
 
-	return bf.receivedBetween(result, loop.Lbrace, wait)
+	start, isFor := bf.passStarts[loop]
+	if !isFor {
+		start = loop.Lbrace
+	}
+
+	return bf.receivedBetween(result, start, wait)
 }
 
 // replacedBefore reports whether some path from result.launch to point
@@ -686,19 +718,44 @@ func (bf *bareReceiveFacts) firstLeave(goStmt *ast.GoStmt, body, loop *ast.Block
 	return loop.End()
 }
 
-// innermostLoop returns the body of the innermost loop holding pos, or nil.
-func (bf *bareReceiveFacts) innermostLoop(pos token.Pos) *ast.BlockStmt {
+// innermostSpanning returns the last of bodies holding pos, or nil. Bodies are
+// recorded outermost first, so that one is the innermost.
+func innermostSpanning(bodies []*ast.BlockStmt, pos token.Pos) *ast.BlockStmt {
 	var innermost *ast.BlockStmt
 
-	// Loops are recorded outermost first, so the last one holding pos is the
-	// innermost.
-	for _, body := range bf.loopBodies {
+	for _, body := range bodies {
 		if spans(body, pos) {
 			innermost = body
 		}
 	}
 
 	return innermost
+}
+
+// skippedByBreak reports whether pos sits in the post statement of a loop that
+// a break can end, with until after that loop, so a path out through the break
+// reaches until without running pos.
+func (bf *bareReceiveFacts) skippedByBreak(pos, until token.Pos) bool {
+	// At most one post statement can hold pos, so map order does not matter.
+	for body, post := range bf.posts {
+		if spans(post, pos) && until > body.End() && bf.canBreak(body) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// canBreak reports whether some break, labeled or not, ends the statement
+// with body. One inside an if counts, since it can run.
+func (bf *bareReceiveFacts) canBreak(body *ast.BlockStmt) bool {
+	return slices.ContainsFunc(bf.breaks, func(branch *ast.BranchStmt) bool {
+		if branch.Label != nil {
+			return bf.branchedBody(branch) == body
+		}
+
+		return innermostSpanning(bf.breakables, branch.Pos()) == body
+	})
 }
 
 // pendingResult is a channel a started goroutine sends its result on. bound
@@ -738,12 +795,13 @@ func (bf *bareReceiveFacts) receivedBetween(result pendingResult, from token.Pos
 }
 
 // readsBefore returns where the body receives from obj after from and before
-// until runs.
+// until runs. A receive in a loop's post statement that a break can skip is
+// left out.
 func (bf *bareReceiveFacts) readsBefore(obj types.Object, from token.Pos, until chanOp) []token.Pos {
 	var reads []token.Pos
 
 	for _, recv := range bf.receives {
-		if recv.obj == obj && recv.at > from && recv.runsBefore(until) {
+		if recv.obj == obj && recv.at > from && recv.runsBefore(until) && !bf.skippedByBreak(recv.pos, until.at) {
 			reads = append(reads, recv.pos)
 		}
 	}
@@ -862,7 +920,7 @@ func (bf *bareReceiveFacts) branchedBody(branch *ast.BranchStmt) *ast.BlockStmt 
 		return nil
 	}
 
-	return bf.innermostLoop(branch.Pos())
+	return innermostSpanning(bf.loopBodies, branch.Pos())
 }
 
 // leavesLoop reports whether stmt, sitting directly in body, a loop body
@@ -890,10 +948,10 @@ func (bf *bareReceiveFacts) leavesLoop(stmt ast.Stmt, body, loop *ast.BlockStmt)
 	return false
 }
 
-// breakableBody returns the body of stmt when a labeled break can end it, as
-// a loop, a switch, or a select, or nil.
-func breakableBody(stmt ast.Stmt) *ast.BlockStmt {
-	switch typed := stmt.(type) {
+// breakableBody returns the body of node when a break can end it, as a loop,
+// a switch, or a select, or nil.
+func breakableBody(node ast.Node) *ast.BlockStmt {
+	switch typed := node.(type) {
 	case *ast.ForStmt:
 		return typed.Body
 	case *ast.RangeStmt:
