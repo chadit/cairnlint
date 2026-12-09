@@ -3900,3 +3900,87 @@ func TestReportedCapturedReplacementFromPreviousPass(t *testing.T) {
 		go func() { result <- serve() }()
 	}
 }
+
+// Flagged: the worker points its parameter at a new channel through p before
+// closing it, so the close never reaches started and the wait hangs.
+func TestReportedParameterReplacedThroughPointer(t *testing.T) {
+	started := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(ready chan<- struct{}) {
+		p := &ready
+		*p = make(chan struct{})
+		close(ready)
+		done <- serve()
+	}(started)
+	<-started // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: signal still holds started when the test waits on it, so the
+// worker's close through signal reaches started. Clearing signal afterward
+// comes too late to matter.
+func TestPassesCopyClearedAfterWait(t *testing.T) {
+	started := make(chan struct{})
+	done := make(chan error, resultSlots)
+	signal := started
+	go func() {
+		close(signal)
+		done <- serve()
+	}()
+	<-started
+	signal = nil
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: signal takes a new channel before the wait, so the worker can
+// close that one and leave started open.
+func TestReportedCopyReplacedBeforeWait(t *testing.T) {
+	started := make(chan struct{})
+	done := make(chan error, resultSlots)
+	signal := started
+	go func() {
+		close(signal)
+		done <- serve()
+	}()
+	signal = make(chan struct{})
+	<-started // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the worker closes started through c, a copy of its parameter,
+// so the close reaches started before anything can return.
+func TestPassesParameterCopyClosed(t *testing.T) {
+	started := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(ready chan<- struct{}) {
+		c := ready
+		close(c)
+		done <- serve()
+	}(started)
+	<-started
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the worker sends its result through c, a copy of its parameter,
+// so the result reaches done and sits unread while the test waits on held.
+func TestReportedParameterCopySend(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		c := out
+		c <- fetch(srv)
+	}(done)
+	<-held // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

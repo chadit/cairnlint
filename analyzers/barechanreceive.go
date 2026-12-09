@@ -100,6 +100,13 @@ type chanFire struct {
 	from token.Pos
 }
 
+// goroutineFire is a send on or close of named, the channel variable as the
+// go statement launch writes it, before any copy resolves to its source.
+type goroutineFire struct {
+	named  types.Object
+	launch *ast.GoStmt
+}
+
 // runPoint is where a receive in a select case or a for loop's post statement
 // runs when that differs from where it is written, as the seq-th such receive
 // in source order.
@@ -152,7 +159,7 @@ type bareReceiveFacts struct {
 	copies        map[types.Object]channelCopy
 	saves         map[types.Object]types.Object
 	pointers      map[types.Object]channelCopy
-	fired         map[types.Object][]*ast.GoStmt
+	fired         []goroutineFire
 	selectRecv    map[*ast.UnaryExpr]bool
 	runsAt        map[*ast.UnaryExpr]runPoint
 	caseSends     map[*ast.SendStmt]*ast.CommClause
@@ -188,7 +195,6 @@ func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 		copies:        aliases.copies,
 		saves:         aliases.saves,
 		pointers:      aliases.pointers,
-		fired:         map[types.Object][]*ast.GoStmt{},
 		selectRecv:    map[*ast.UnaryExpr]bool{},
 		runsAt:        map[*ast.UnaryExpr]runPoint{},
 		caseSends:     map[*ast.SendStmt]*ast.CommClause{},
@@ -875,9 +881,20 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 		return bf.passedReach(channel, bf.original(arg, stmt.Pos()), paramSend{selects: selects, exits: selectExits, ahead: ahead, pos: pos})
 	}
 
+	// A copy the literal declares keeps one value for the whole run or goes
+	// untracked, so resolving it first lets reached follow a parameter it
+	// copies. A copy from outside waits for firesBetween, which knows the wait.
+	ownCopy := func(channel types.Object) types.Object {
+		if channel == nil || !spans(lit, channel.Pos()) {
+			return channel
+		}
+
+		return bf.original(channel, token.NoPos)
+	}
+
 	markFired := func(channel types.Object, pos, bound token.Pos) {
 		if pos < bound {
-			bf.fired[channel] = append(bf.fired[channel], stmt)
+			bf.fired = append(bf.fired, goroutineFire{named: channel, launch: stmt})
 		}
 	}
 
@@ -887,14 +904,15 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 			return
 		}
 
-		if sent := bf.original(sentChan(node, bf.info), token.NoPos); sent != nil {
-			fires, result := reached(sent, node.Pos())
+		if sent := ownCopy(sentChan(node, bf.info)); sent != nil {
+			fires, reachedResult := reached(sent, node.Pos())
+			result := bf.original(reachedResult, token.NoPos)
 			started.sends = append(started.sends, result)
-			started.bound[result] = started.bound[result] || result != sent
+			started.bound[result] = started.bound[result] || reachedResult != sent
 			markFired(fires, node.Pos(), bound)
 		}
 
-		if ch, _ := reached(bf.original(closedChan(node, bf.info), token.NoPos), node.Pos()); ch != nil {
+		if ch, _ := reached(ownCopy(closedChan(node, bf.info)), node.Pos()); ch != nil {
 			markFired(ch, node.Pos(), bound)
 		}
 	})
@@ -1008,9 +1026,9 @@ func (bf *bareReceiveFacts) caseGoesOn(sel *ast.SelectStmt, index int, send para
 func (bf *bareReceiveFacts) firesBetween(obj types.Object, span fireSpan) []token.Pos {
 	var fires []token.Pos
 
-	for _, stmt := range bf.fired[obj] {
-		if stmt.Pos() > span.from && stmt.End() < span.until {
-			fires = append(fires, stmt.Pos())
+	for _, fire := range bf.fired {
+		if bf.firedChan(fire, span.until) == obj && fire.launch.Pos() > span.from && fire.launch.End() < span.until {
+			fires = append(fires, fire.launch.Pos())
 		}
 	}
 
@@ -1022,6 +1040,19 @@ func (bf *bareReceiveFacts) firesBetween(obj types.Object, span fireSpan) []toke
 	}
 
 	return fires
+}
+
+// firedChan returns the channel fire reaches by until. A copy still holding
+// its source at until has held it since its declaration, so a launch ahead of
+// until reaches the source. A copy declared in a loop is new each pass, and a
+// launch on an earlier pass may hold another channel, so it resolves only
+// when nothing writes it.
+func (bf *bareReceiveFacts) firedChan(fire goroutineFire, until token.Pos) types.Object {
+	if slices.ContainsFunc(bf.loopBodies, func(loop *ast.BlockStmt) bool { return spans(loop, fire.named.Pos()) }) {
+		return bf.original(fire.named, token.NoPos)
+	}
+
+	return bf.original(fire.named, until)
 }
 
 // unreadAtWait returns a started goroutine and its result channel that some
@@ -2015,23 +2046,71 @@ func passedArgs(stmt *ast.GoStmt, lit *ast.FuncLit, info *types.Info) map[types.
 }
 
 // writesIn returns where body writes each object, through an assignment or a
-// range that assigns its key or value to existing variables. A write in a for
+// range that assigns its key or value to existing variables. A write through
+// *p counts against the variable p last took the address of. A write in a for
 // loop's post statement, found in posts from postEnds, takes effect after the
 // body, since Go runs that statement after each pass.
 func writesIn(body *ast.BlockStmt, posts map[ast.Stmt]token.Pos, info *types.Info) map[types.Object][]token.Pos {
 	writes := map[types.Object][]token.Pos{}
+	pointees := map[types.Object]types.Object{}
 
+	// ast.Inspect visits in source order, and Go declares a pointer before any
+	// write through it, so pointees is filled before a lookup needs it.
 	ast.Inspect(body, func(node ast.Node) bool {
 		for _, target := range assignedExprs(node) {
-			if obj, _ := identObject(ast.Unparen(target), info); obj != nil {
+			if obj := writtenThrough(ast.Unparen(target), pointees, info); obj != nil {
 				writes[obj] = append(writes[obj], effectIn(posts, node.Pos()))
 			}
 		}
+
+		notePointees(node, pointees, info)
 
 		return true
 	})
 
 	return writes
+}
+
+// writtenThrough returns the variable an assignment to target writes: the
+// named variable, or for *p, the one p last took the address of.
+func writtenThrough(target ast.Expr, pointees map[types.Object]types.Object, info *types.Info) types.Object {
+	if star, isStar := target.(*ast.StarExpr); isStar {
+		pointer, _ := identObject(ast.Unparen(star.X), info)
+
+		return pointees[pointer]
+	}
+
+	obj, _ := identObject(target, info)
+
+	return obj
+}
+
+// notePointees maps each pointer node assigns to the variable whose address it
+// takes. Any other value clears the mapping, so a retargeted pointer no longer
+// counts as writing the old variable.
+func notePointees(node ast.Node, pointees map[types.Object]types.Object, info *types.Info) {
+	targets, values := assignedValues(node)
+	if len(targets) != len(values) {
+		return
+	}
+
+	for index, target := range targets {
+		if pointer, _ := identObject(ast.Unparen(target), info); pointer != nil {
+			pointees[pointer] = addressedVar(values[index], info)
+		}
+	}
+}
+
+// addressedVar returns the variable value takes the address of as &x, or nil.
+func addressedVar(value ast.Expr, info *types.Info) types.Object {
+	addr, isUnary := ast.Unparen(value).(*ast.UnaryExpr)
+	if !isUnary || addr.Op != token.AND {
+		return nil
+	}
+
+	obj, _ := identObject(ast.Unparen(addr.X), info)
+
+	return obj
 }
 
 // deferredCall is the body of a function literal a defer statement calls and
