@@ -801,7 +801,9 @@ func (bf *bareReceiveFacts) pointee(pointer types.Object, at token.Pos) types.Ob
 }
 
 // recordMakes notes where an assignment or var declaration gives a variable a
-// new channel from make, which a fire on the earlier channel does not reach.
+// new channel from make, directly or through a tracked pointer, which a fire on
+// the earlier channel does not reach. An identifier target resolves through
+// identObject, since := and var record the variables they declare only in Defs.
 func (bf *bareReceiveFacts) recordMakes(node ast.Node) {
 	targets, values := assignedValues(node)
 	if len(targets) != len(values) {
@@ -812,6 +814,10 @@ func (bf *bareReceiveFacts) recordMakes(node ast.Node) {
 
 	for index, target := range targets {
 		obj, _ := identObject(ast.Unparen(target), bf.info)
+		if star, isStar := ast.Unparen(target).(*ast.StarExpr); isStar {
+			obj = bf.writtenVar(star)
+		}
+
 		call, isCall := ast.Unparen(values[index]).(*ast.CallExpr)
 
 		if obj != nil && isCall && isBuiltinCall(call, bf.info, "make") {
@@ -1140,10 +1146,10 @@ func (bf *bareReceiveFacts) caseGoesOn(sel *ast.SelectStmt, index int, send para
 }
 
 // firesBetween returns where the body sends on or closes obj, or starts a
-// goroutine that does so before returning, after span.from and ahead of
-// span.until. When obj is a save, a fire on its source counts while the
-// source keeps the saved channel. A fire in a loop's post statement that a
-// path starting at span.from and running span.ran can skip is left out.
+// goroutine that does so before returning, between span.from and span.until.
+// A fire through a save or its source counts when the source holds the saved
+// channel where each side reads it. Loop post-statement fires that a path from
+// span.from running span.ran can skip are left out.
 func (bf *bareReceiveFacts) firesBetween(obj types.Object, span fireSpan) []token.Pos {
 	var fires []token.Pos
 
@@ -1154,7 +1160,8 @@ func (bf *bareReceiveFacts) firesBetween(obj types.Object, span fireSpan) []toke
 	}
 
 	for _, fire := range bf.bodyFires {
-		reaches := fire.obj == obj || bf.saveReaches(obj, fire.obj, fire.pos, span.until)
+		reaches := fire.obj == obj || bf.saveReaches(obj, fire.obj, fire.pos, fire.pos) ||
+			bf.saveReaches(fire.obj, obj, span.until, span.until)
 		if reaches && fire.from > span.from && fire.from < span.until &&
 			!bf.postSkipped(fire.pos, span.until, span.from, span.ran) {
 			fires = append(fires, fire.pos)
@@ -1178,14 +1185,16 @@ func (bf *bareReceiveFacts) firesOn(fire goroutineFire, obj types.Object, until 
 	return fired == obj || bf.saveReaches(obj, fired, fire.launch.Pos(), until)
 }
 
-// saveReaches reports whether a fire on target that starts at from reaches
-// save, a receive's variable. Nothing writes a save, so it shares target's
-// channel when target is its source and keeps one value from the earlier of
-// from and the save's declaration through until.
-func (bf *bareReceiveFacts) saveReaches(save, target types.Object, from, until token.Pos) bool {
+// saveReaches reports whether save and target share a channel when the side
+// naming target reads it between from and to. Nothing writes a save, so they
+// share one when target is the save's source and the source keeps one value
+// from the earlier of from and the save's declaration through the later of to
+// and that declaration.
+func (bf *bareReceiveFacts) saveReaches(save, target types.Object, from, to token.Pos) bool {
 	source, isSave := bf.saves[save]
 
-	return isSave && bf.original(source, until) == target && bf.keepsValue(source, min(from, save.Pos()), until)
+	return isSave && bf.original(source, to) == target &&
+		bf.keepsValue(source, min(from, save.Pos()), max(to, save.Pos()))
 }
 
 // firedChan returns the channel fire reaches by until. Nothing writes a save,

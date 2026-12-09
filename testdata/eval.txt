@@ -193,9 +193,12 @@ flag barechanreceive/example_test.go:4441 barechanreceive
 flag barechanreceive/example_test.go:4493 barechanreceive
 flag barechanreceive/example_test.go:4538 barechanreceive
 flag barechanreceive/example_test.go:4557 barechanreceive
-flag barechanreceive/example_test.go:4615 barechanreceive
+flag barechanreceive/example_test.go:4584 barechanreceive
 flag barechanreceive/example_test.go:462 barechanreceive
-flag barechanreceive/example_test.go:4630 barechanreceive
+flag barechanreceive/example_test.go:4671 barechanreceive
+flag barechanreceive/example_test.go:4687 barechanreceive
+flag barechanreceive/example_test.go:4705 barechanreceive
+flag barechanreceive/example_test.go:4720 barechanreceive
 flag barechanreceive/example_test.go:478 barechanreceive
 flag barechanreceive/example_test.go:530 barechanreceive
 flag barechanreceive/example_test.go:550 barechanreceive

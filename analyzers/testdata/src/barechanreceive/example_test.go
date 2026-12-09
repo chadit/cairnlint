@@ -4568,6 +4568,33 @@ func TestReportedNextPassRemakesSavedHeld(t *testing.T) {
 	}
 }
 
+// Flagged: each pass makes held again through ptr before signal saves it, so
+// a later pass waits on a new channel the earlier worker never closes.
+func TestReportedNextPassRemakesSavedHeldThroughPointer(t *testing.T) {
+	start := make(chan struct{}, resultSlots)
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	var held chan struct{}
+	ptr := &held
+	for range resultSlots + 1 {
+		*ptr = make(chan struct{})
+		signal := held
+		select {
+		default:
+			<-signal // want `receive`
+		case <-start:
+			go func() {
+				close(signal)
+				done <- serve()
+			}()
+			continue
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Not flagged: signal saves started and started keeps that channel through
 // the wait, so the worker's close of started releases the receive on signal.
 func TestPassesReceiveOnSaveTheWorkerClosesSource(t *testing.T) {
@@ -4595,6 +4622,69 @@ func TestPassesReceiveOnSaveTheBodyFills(t *testing.T) {
 	go func() { done <- serve() }()
 	started <- struct{}{}
 	<-signal
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the body fills buffered signal, and started still holds the
+// channel signal saved when the test waits on started.
+func TestPassesReceiveOnSourceTheBodyFillsThroughSave(t *testing.T) {
+	var started chan struct{}
+	started = make(chan struct{}, resultSlots)
+	signal := started
+	done := make(chan error, resultSlots)
+	go func() { done <- serve() }()
+	signal <- struct{}{}
+	<-started
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the body fills started while it still holds the channel signal
+// saved, so clearing started afterward leaves the receive on signal released.
+func TestPassesReceiveOnSaveAfterSourceClearedPastFill(t *testing.T) {
+	var started chan struct{}
+	started = make(chan struct{}, resultSlots)
+	signal := started
+	done := make(chan error, resultSlots)
+	go func() { done <- serve() }()
+	started <- struct{}{}
+	started = nil
+	<-signal
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the body fills the channel signal saved, then started gets a new
+// channel that nothing fills before the test waits on it.
+func TestReportedReceiveOnSourceRemadeAfterFillThroughSave(t *testing.T) {
+	var started chan struct{}
+	started = make(chan struct{}, resultSlots)
+	signal := started
+	done := make(chan error, resultSlots)
+	go func() { done <- serve() }()
+	signal <- struct{}{}
+	started = make(chan struct{}, resultSlots)
+	<-started // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: started gets a new channel after signal saves it, so the body's
+// fill of started never reaches the channel the test waits on.
+func TestReportedReceiveOnSaveSourceRemadeBeforeFill(t *testing.T) {
+	var started chan struct{}
+	started = make(chan struct{}, resultSlots)
+	signal := started
+	started = make(chan struct{}, resultSlots)
+	done := make(chan error, resultSlots)
+	go func() { done <- serve() }()
+	started <- struct{}{}
+	<-signal // want `receive both in one select`
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
