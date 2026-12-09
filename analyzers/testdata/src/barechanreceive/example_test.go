@@ -4388,6 +4388,25 @@ func TestPassesTwoSavesOfOneChannel(t *testing.T) {
 	}
 }
 
+// Not flagged: send and read save one channel before the loop, so the second
+// pass reads from read what the first pass's worker sent on send.
+func TestPassesTwoSavesOfOneChannelAcrossPasses(t *testing.T) {
+	done := make(chan error, resultSlots)
+	send, read := done, done
+	done = nil
+	for pass := range resultSlots + 1 {
+		if pass > 0 {
+			if err := <-read; err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+		go func() {
+			send <- serve()
+		}()
+	}
+}
+
 // Flagged: done changes between the two saves, so send holds the first channel
 // and read the second, and the receive from read never gets the worker's send.
 func TestReportedTwoSavesSplitByWrite(t *testing.T) {
@@ -4437,6 +4456,23 @@ func TestPassesSaveOfChannelMadeAfterDeclaration(t *testing.T) {
 		done <- serve()
 	}()
 	<-started
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the worker closes signal and the test waits on signal itself,
+// so the receive proceeds once the worker starts, whatever started holds.
+func TestPassesReceiveOnSaveTheWorkerCloses(t *testing.T) {
+	var started chan struct{}
+	started = make(chan struct{})
+	signal := started
+	done := make(chan error, resultSlots)
+	go func() {
+		close(signal)
+		done <- serve()
+	}()
+	<-signal
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}

@@ -1147,7 +1147,7 @@ func (bf *bareReceiveFacts) firesBetween(obj types.Object, span fireSpan) []toke
 	var fires []token.Pos
 
 	for _, fire := range bf.fired {
-		if bf.firedChan(fire, span.until) == obj && fire.launch.Pos() > span.from && fire.launch.End() < span.until {
+		if bf.firesOn(fire, obj, span.until) && fire.launch.Pos() > span.from && fire.launch.End() < span.until {
 			fires = append(fires, fire.launch.Pos())
 		}
 	}
@@ -1160,6 +1160,17 @@ func (bf *bareReceiveFacts) firesBetween(obj types.Object, span fireSpan) []toke
 	}
 
 	return fires
+}
+
+// firesOn reports whether fire reaches obj by until. Nothing writes a save, so
+// a fire on a save always reaches a receive that names that same save.
+// firedChan resolves a save to its source, so it alone misses that match.
+func (bf *bareReceiveFacts) firesOn(fire goroutineFire, obj types.Object, until token.Pos) bool {
+	if _, isSave := bf.saves[fire.named]; isSave && fire.named == obj {
+		return true
+	}
+
+	return bf.firedChan(fire, until) == obj
 }
 
 // firedChan returns the channel fire reaches by until. Nothing writes a save,
@@ -1443,8 +1454,9 @@ func (bf *bareReceiveFacts) postEvents(body *ast.BlockStmt, result pendingResult
 }
 
 // readOnNextPass reports whether every path to the next pass's wait reads the
-// pending result or runs a wait event. If the loop replaces the channel, a
-// receive on its new value leaves the earlier worker's result unread.
+// pending result, directly or through a save sharing its channel, or runs a
+// wait event. If the loop replaces the channel, a receive on its new value
+// leaves the earlier worker's result unread.
 func (bf *bareReceiveFacts) readOnNextPass(result pendingResult, point nextPassPoint, wait pathGoal) bool {
 	if bf.replacedOnNextPass(result, point) {
 		return bf.anyOnEveryPath(wait)
@@ -1457,7 +1469,9 @@ func (bf *bareReceiveFacts) readOnNextPass(result pendingResult, point nextPassP
 		result.obj = bf.original(result.obj, point.pos)
 	}
 
-	if bf.readBy(result, *wait.until) {
+	// A save made before the loop survives every pass, so it still shares the
+	// earlier worker's channel. One declared in the loop is new each pass.
+	if bf.readBy(result, *wait.until) || (!result.priorBinding && bf.savesResult(*wait.until, result)) {
 		return true
 	}
 
