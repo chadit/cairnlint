@@ -50,3 +50,8 @@ func pickCounted() (int, string) {
 func boxedLabel() (pickBox, string) {
 	return pickBox{}, label
 }
+
+// Value returns a plain string in linux builds.
+func (labelSource) Value() string {
+	return label
+}

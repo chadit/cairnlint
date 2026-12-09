@@ -51,3 +51,8 @@ func pickCounted() (int, Phase) {
 func boxedLabel() (pickBox, Phase) {
 	return pickBox{}, label
 }
+
+// Value returns a Phase outside linux.
+func (labelSource) Value() Phase {
+	return label
+}
