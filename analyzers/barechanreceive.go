@@ -492,14 +492,32 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	writes := writesIn(lit.Body, posts, bf.info)
 	deferred := deferredBodies(lit.Body)
 
+	// writeRunsFirst reports whether a write taking effect at writtenAt runs
+	// before code at firesAt. Go runs a deferred literal as its function
+	// returns, and runs the literals one function defers in the reverse order
+	// it deferred them, so a write inside one counts only for code inside it or
+	// in a literal deferred ahead of it.
+	writeRunsFirst := func(writtenAt, firesAt token.Pos) bool {
+		holder := innermostDeferred(deferred, writtenAt)
+		if holder != nil && !spans(holder.body, firesAt) {
+			return deferredAhead(deferred, holder, firesAt)
+		}
+
+		runsAt := effectIn(posts, firesAt)
+		if call := outermostDeferredIn(deferred, holder, firesAt); call != nil {
+			runsAt = effectIn(posts, call.runAt)
+		}
+
+		return writtenAt <= runsAt
+	}
+
 	// A send or close on a parameter reaches the channel the go statement passed
-	// for it unless a write to the parameter runs first, and writeRunsFirst
-	// orders the two by when Go runs them rather than where they sit.
+	// for it unless a write to the parameter runs first.
 	reached := func(channel types.Object, pos token.Pos) types.Object {
 		arg, isParam := passed[channel]
 
 		writtenFirst := slices.ContainsFunc(writes[channel], func(at token.Pos) bool {
-			return writeRunsFirst(deferred, posts, at, pos)
+			return writeRunsFirst(at, pos)
 		})
 
 		if !isParam || writtenFirst {
@@ -1465,22 +1483,14 @@ func deferredBodies(body *ast.BlockStmt) []deferredCall {
 	return calls
 }
 
-// writeRunsFirst reports whether a write taking effect at writtenAt runs
-// before code at firesAt in the same goroutine. A write inside a deferred
-// literal counts only for code inside it. Code in a literal that the write's
-// own function defers runs as that function returns, after every write in it.
-func writeRunsFirst(deferred []deferredCall, posts map[ast.Stmt]token.Pos, writtenAt, firesAt token.Pos) bool {
-	holder := innermostDeferred(deferred, writtenAt)
-	if holder != nil && !spans(holder.body, firesAt) {
-		return false
-	}
-
-	runsAt := effectIn(posts, firesAt)
-	if call := outermostDeferredIn(deferred, holder, firesAt); call != nil {
-		runsAt = effectIn(posts, call.runAt)
-	}
-
-	return writtenAt <= runsAt
+// deferredAhead reports whether pos sits in a literal that the function
+// deferring later deferred ahead of it, so Go runs that literal after later
+// returns. A shared runAt marks the same deferring function, and source order
+// stands for the order the defer statements ran.
+func deferredAhead(deferred []deferredCall, later *deferredCall, pos token.Pos) bool {
+	return slices.ContainsFunc(deferred, func(call deferredCall) bool {
+		return call.runAt == later.runAt && call.body.Pos() < later.body.Pos() && spans(call.body, pos)
+	})
 }
 
 // innermostDeferred returns the last of deferred whose body holds pos, or nil.

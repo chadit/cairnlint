@@ -3014,3 +3014,38 @@ func TestPassesDeferredReassignmentBeforeSend(t *testing.T) {
 	}(done)
 	<-held
 }
+
+// Flagged: Go runs deferred calls in the reverse order they were deferred, so
+// the later defer gives ch a new channel before the earlier one closes it, and
+// the test waits on held with done unread.
+func TestReportedDeferredReassignmentAfterDeferredClose(t *testing.T) {
+	held := make(chan struct{})
+	spare := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(ch chan<- struct{}) {
+		defer func() { close(ch) }()
+		defer func() { ch = spare }()
+		done <- serve()
+	}(held)
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the close was deferred last, so Go runs it first and closes
+// held before the other deferred call gives ch a new channel.
+func TestPassesDeferredCloseAfterDeferredReassignment(t *testing.T) {
+	held := make(chan struct{})
+	spare := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(ch chan<- struct{}) {
+		defer func() { ch = spare }()
+		defer func() { close(ch) }()
+		done <- serve()
+	}(held)
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
