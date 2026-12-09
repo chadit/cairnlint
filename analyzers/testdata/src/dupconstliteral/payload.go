@@ -1,0 +1,19 @@
+package dupconstliteral
+
+// textRow and phaseRow both declare Value, so payloadRow reaches a Value
+// through payload whichever struct a build picks.
+type textRow struct{ Value string }
+
+type phaseRow struct{ Value Phase }
+
+type payloadRow struct{ payload }
+
+// payloadValue keeps its literal: outside linux, row.Value is a phaseRow's
+// Phase, which labelReady cannot fill.
+func payloadValue() payloadRow {
+	var row payloadRow
+
+	row.Value = "label-ready"
+
+	return row
+}

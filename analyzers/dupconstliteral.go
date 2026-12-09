@@ -292,7 +292,7 @@ func (dc *dupConstChecker) fixedNode(node ast.Node, declared token.Pos) bool {
 
 	if wordSized(dc.pass.TypesInfo.TypeOf(expr)) || arrayLength(dc.pass.TypesInfo, expr) ||
 		dc.importedComplement(expr) || dc.importedFloatOrComplex(expr) || dc.importedInexactInteger(expr) ||
-		dc.importedQuotient(expr) || dc.importedSum(expr) || dc.importedMinMax(expr) {
+		dc.importedQuotient(expr) || dc.importedSum(expr) || dc.importedMinMax(expr) || dc.importedRuneConversion(expr) {
 		return false
 	}
 
@@ -375,6 +375,33 @@ func (dc *dupConstChecker) importedMinMax(expr ast.Expr) bool {
 // operands share one type that also types the result.
 func isBuiltinMinMax(info *types.Info, call *ast.CallExpr) bool {
 	return info.Types[call.Fun].IsBuiltin() && (isIdentNamed(call.Fun, "min") || isIdentNamed(call.Fun, "max"))
+}
+
+// importedRuneConversion reports whether expr converts an integer, such as a
+// rune, to a string type that another package defines. Another build can make
+// that type an integer, so dep.Letter('Q') is "Q" for a string Letter and 81
+// for an int32 one, which []byte cannot convert.
+func (dc *dupConstChecker) importedRuneConversion(expr ast.Expr) bool {
+	call, isCall := expr.(*ast.CallExpr)
+	if !isCall || len(call.Args) != 1 || !dc.pass.TypesInfo.Types[call.Fun].IsType() {
+		return false
+	}
+
+	target := dc.pass.TypesInfo.TypeOf(call)
+
+	return basicInfo(target)&types.IsString != 0 && basicInfo(dc.pass.TypesInfo.TypeOf(call.Args[0]))&types.IsInteger != 0 &&
+		dc.importedDefinition(target)
+}
+
+// basicInfo returns the properties of typ's underlying basic type, or none
+// when typ is not basic at heart.
+func basicInfo(typ types.Type) types.BasicInfo {
+	basic, isBasic := underlyingOf(typ).(*types.Basic)
+	if !isBasic {
+		return 0
+	}
+
+	return basic.Info()
 }
 
 // importedFloatOrComplex reports whether expr has a floating-point or complex
@@ -1568,6 +1595,8 @@ func (dc *dupConstChecker) sharedWith(expr ast.Expr, use token.Pos) bool {
 	return dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(expr), use) && dc.namesSharedWith(expr, use, make(map[*types.Var]bool))
 }
 
+// namesSharedWith walks expr for sharedWith, and a selector there also needs
+// each embedded field it passes through to have a layout that builds with use.
 func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced map[*types.Var]bool) bool {
 	shared := true
 
@@ -1593,7 +1622,18 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 			shared = shared && dc.namesSharedWith(typed.Type, use, traced)
 
 			return false
+		case *ast.SelectorExpr:
+			shared = shared && dc.embeddedPathSharedWith(typed, use)
 		case *ast.CallExpr:
+			// make and new take their result type from the type their first
+			// argument names, so a size such as dispatchWorkers in
+			// make(map[string]int, dispatchWorkers) cannot change it.
+			if allocated := allocatedType(dc.pass.TypesInfo, typed); allocated != nil {
+				shared = shared && dc.namesSharedWith(allocated, use, traced)
+
+				return false
+			}
+
 			// The callee alone can decide the result type, so string(label)
 			// and fmt.Sprint(label) are strings whatever label is in a given
 			// build. The arguments are left unread then.
@@ -1639,6 +1679,54 @@ func calleeDecidesType(info *types.Info, call *ast.CallExpr) bool {
 	_, generic := info.Instances[ident]
 
 	return !info.Types[call.Fun].IsBuiltin() && !generic
+}
+
+// allocatedType returns the type argument of a builtin make or new call, the
+// only builtins whose first argument is a type, and nil for any other call.
+func allocatedType(info *types.Info, call *ast.CallExpr) ast.Expr {
+	if len(call.Args) == 0 || !info.Types[call.Fun].IsBuiltin() || !info.Types[call.Args[0]].IsType() {
+		return nil
+	}
+
+	return call.Args[0]
+}
+
+// embeddedPathSharedWith reports whether each embedded field sel passes
+// through to reach its field or method has a layout that builds with use.
+// row.Value reaches Value through payload, which another build can alias to a
+// struct whose Value has another type.
+func (dc *dupConstChecker) embeddedPathSharedWith(sel *ast.SelectorExpr, use token.Pos) bool {
+	selection := dc.pass.TypesInfo.Selections[sel]
+	if selection == nil {
+		return true
+	}
+
+	holder := selection.Recv()
+	path := selection.Index()
+
+	for _, index := range path[:len(path)-1] {
+		fields, isStruct := underlyingOf(pointee(holder)).(*types.Struct)
+		if !isStruct {
+			return true
+		}
+
+		holder = pointee(fields.Field(index).Type())
+		if !dc.layoutBuildsWith(holder, use) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// pointee returns what typ points to when it is a pointer, which a selector
+// reads through, and typ itself otherwise.
+func pointee(typ types.Type) types.Type {
+	if pointer, isPointer := underlyingOf(typ).(*types.Pointer); isPointer {
+		return pointer.Elem()
+	}
+
+	return typ
 }
 
 // nameSharedWith reports whether ident's declaration, and its type's layout,

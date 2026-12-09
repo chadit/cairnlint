@@ -617,18 +617,20 @@ cannot hold exactly, since another build may make it a float, a `/` on a value
 of another package's type, since integer division truncates and float division
 does not, a `+` on a value of another package's type, since another build can
 make that type a string, where `+` joins instead of adds, a `min` or `max` over
-another package's type, since strings order byte by byte, or the `len` or `cap`
-of an array.
+another package's type, since strings order byte by byte, a conversion of a
+rune or other integer to another package's string type, since another build can
+make that type an integer, or the `len` or `cap` of an array.
 
 Only untyped constants qualify when the type of the literal or its destination
 can change between builds. This includes parameter types, composite-literal
 elements and fields, promoted fields a key selects included, and map index
 keys. For assignments and `==` or `!=` comparisons, the analyzer also checks
-names used by the target or the other operand. It checks an explicit
-conversion only by the type it converts to, and a call to a non-generic
-function only by its callee and result type. It follows declared types,
-including the source type of a defined type. It treats imported aliases as
-build-dependent because it sees only one build of the dependency. Another
+names used by the target or the other operand, and the embedded fields a
+selector there passes through. It checks an explicit conversion only by the type
+it converts to, a `make` or `new` call only by its type argument, and a call to
+a non-generic function only by its callee and result type. It follows declared
+types, including the source type of a defined type. It treats imported aliases
+as build-dependent because it sees only one build of the dependency. Another
 package's functions, variables, and struct fields are build-dependent when
 declared in a file whose name carries a platform suffix. One limited only by a
 `//go:build` line stays with the reviewer. A constant whose declared type or
