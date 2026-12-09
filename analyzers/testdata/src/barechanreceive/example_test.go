@@ -4722,3 +4722,125 @@ func TestReportedBodyFillsSourceReplacedBeforeSave(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Flagged: the case variable held is local to the test like any other, and
+// the worker can end before anything fires the channel it holds.
+func TestReportedTypeSwitchCaseVariable(t *testing.T) {
+	var event any = make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func() { done <- serve() }()
+	switch held := event.(type) {
+	case chan struct{}:
+		<-held // want `receive both in one select`
+	case chan error:
+		<-held // want `receive both in one select`
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: a goroutine started in the case closes the case variable the
+// test waits on.
+func TestPassesTypeSwitchCaseVariableClosedByWorker(t *testing.T) {
+	var event any = make(chan struct{})
+	done := make(chan error, resultSlots)
+	switch held := event.(type) {
+	case chan struct{}:
+		go func() {
+			close(held)
+			done <- serve()
+		}()
+		<-held
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the go statement passes started as ready while started still
+// holds the channel signal saved, so the worker's close of ready reaches signal
+// even though started changes before the wait.
+func TestPassesReceiveOnSaveTheWorkerClosesPassedSource(t *testing.T) {
+	var started chan struct{}
+	started = make(chan struct{})
+	signal := started
+	done := make(chan error, resultSlots)
+	go func(ready chan<- struct{}) {
+		close(ready)
+		done <- serve()
+	}(started)
+	started = nil
+	<-signal
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: started gets a new channel after signal saves it and before the go
+// statement passes it, so the worker closes a channel signal never held.
+func TestReportedWorkerClosesPassedSourceReplacedAfterSave(t *testing.T) {
+	var started chan struct{}
+	started = make(chan struct{})
+	signal := started
+	started = make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(ready chan<- struct{}) {
+		close(ready)
+		done <- serve()
+	}(started)
+	<-signal // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: send and read save ch while it holds one channel, so the body's
+// send on buffered send fills the channel the test waits on through read.
+func TestPassesReceiveOnSaveTheBodyFillsThroughSiblingSave(t *testing.T) {
+	var ch chan struct{}
+	ch = make(chan struct{}, resultSlots)
+	send, read := ch, ch
+	ch = nil
+	done := make(chan error, resultSlots)
+	go func() { done <- serve() }()
+	send <- struct{}{}
+	<-read
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the worker closes send, which saved the same channel as read.
+func TestPassesReceiveOnSaveTheWorkerClosesSiblingSave(t *testing.T) {
+	var ch chan struct{}
+	ch = make(chan struct{})
+	send, read := ch, ch
+	ch = nil
+	done := make(chan error, resultSlots)
+	go func() {
+		close(send)
+		done <- serve()
+	}()
+	<-read
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: ch gets a new channel between the two saves, so the body fills the
+// channel send holds while read holds the other one.
+func TestReportedBodyFillsSiblingSaveOfReplacedSource(t *testing.T) {
+	var ch chan struct{}
+	ch = make(chan struct{}, resultSlots)
+	send := ch
+	ch = make(chan struct{}, resultSlots)
+	read := ch
+	done := make(chan error, resultSlots)
+	go func() { done <- serve() }()
+	send <- struct{}{}
+	<-read // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

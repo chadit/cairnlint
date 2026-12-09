@@ -114,9 +114,12 @@ type chanFire struct {
 
 // goroutineFire is a send on or close of named, the channel variable as the
 // go statement launch writes it, before any copy resolves to its source.
+// viaArg marks a fire that reached named through a parameter, since Go
+// evaluates the argument when launch runs and later writes to named miss it.
 type goroutineFire struct {
 	named  types.Object
 	launch *ast.GoStmt
+	viaArg bool
 }
 
 // runPoint is where a receive in a select case or a for loop's post statement
@@ -628,10 +631,8 @@ func (bf *bareReceiveFacts) record(node ast.Node) {
 	}
 
 	switch typed := node.(type) {
-	case *ast.Ident:
-		if obj := bf.info.Defs[typed]; obj != nil {
-			bf.locals[obj] = true
-		}
+	case *ast.Ident, *ast.CaseClause:
+		bf.recordLocal(typed)
 	case *ast.GoStmt:
 		bf.recordGoroutine(typed)
 	case *ast.SelectStmt:
@@ -669,6 +670,24 @@ func (bf *bareReceiveFacts) record(node ast.Node) {
 		if obj := bf.original(closedChan(typed, bf.info), typed.Pos()); obj != nil {
 			bf.bodyFires = append(bf.bodyFires, chanFire{obj: obj, pos: typed.Pos(), from: bf.effectAt(typed)})
 		}
+	}
+}
+
+// recordLocal notes a variable node declares. A type switch declares its
+// variable once per case clause in Implicits, with no Defs entry, so each
+// clause adds its own.
+func (bf *bareReceiveFacts) recordLocal(node ast.Node) {
+	var obj types.Object
+
+	switch typed := node.(type) {
+	case *ast.Ident:
+		obj = bf.info.Defs[typed]
+	case *ast.CaseClause:
+		obj = bf.info.Implicits[typed]
+	}
+
+	if obj != nil {
+		bf.locals[obj] = true
 	}
 }
 
@@ -1015,9 +1034,9 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 		return cmp.Or(savedArg(channel), bf.original(own.heldSource(channel, writesAhead(channel, pos)), token.NoPos))
 	}
 
-	markFired := func(channel types.Object, pos, bound token.Pos) {
+	markFired := func(channel types.Object, pos, bound token.Pos, viaArg bool) {
 		if pos < bound {
-			bf.fired = append(bf.fired, goroutineFire{named: channel, launch: stmt})
+			bf.fired = append(bf.fired, goroutineFire{named: channel, launch: stmt, viaArg: viaArg})
 		}
 	}
 
@@ -1032,17 +1051,28 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 			fires, reachedResult := reached(sent, node.Pos())
 			result := bf.original(reachedResult, token.NoPos)
 			started.sends = append(started.sends, result)
+			saved := savedArg(named)
 			// A save's channel came through a parameter even though reached sees none.
-			started.bound[result] = started.bound[result] || reachedResult != sent || savedArg(named) != nil
-			markFired(fires, node.Pos(), bound)
+			started.bound[result] = started.bound[result] || tookArg(reachedResult, sent, saved)
+			markFired(fires, node.Pos(), bound, tookArg(fires, sent, saved))
 		}
 
-		if ch, _ := reached(ownCopy(closedChan(node, bf.info), node.Pos()), node.Pos()); ch != nil {
-			markFired(ch, node.Pos(), bound)
+		closed := closedChan(node, bf.info)
+
+		ownClosed := ownCopy(closed, node.Pos())
+		if ch, _ := reached(ownClosed, node.Pos()); ch != nil {
+			markFired(ch, node.Pos(), bound, tookArg(ch, ownClosed, savedArg(closed)))
 		}
 	})
 
 	bf.goroutines = append(bf.goroutines, started)
+}
+
+// tookArg reports whether a goroutine's send or close took its channel from a
+// go statement argument: reached resolved held, a parameter, to the argument
+// resolved, or saved is the argument a save of that parameter took.
+func tookArg(resolved, held, saved types.Object) bool {
+	return resolved != held || saved != nil
 }
 
 // paramSend is a send or close at pos on a goroutine parameter, with the
@@ -1172,29 +1202,45 @@ func (bf *bareReceiveFacts) firesBetween(obj types.Object, span fireSpan) []toke
 }
 
 // firesOn reports whether fire reaches obj by until, directly or through the
-// source obj saves. Nothing writes a save, so a fire on a save always reaches
-// a receive that names that same save. firedChan resolves a save to its
-// source, so it alone misses that match.
+// source obj saves. Nothing writes a save, so a fire on one reaches a receive
+// naming it, which firedChan misses by resolving the save. A fire through an
+// argument took its channel at the launch, so the source has to hold it only
+// there.
 func (bf *bareReceiveFacts) firesOn(fire goroutineFire, obj types.Object, until token.Pos) bool {
 	if _, isSave := bf.saves[fire.named]; isSave && fire.named == obj {
 		return true
 	}
 
+	from, through := fire.launch.Pos(), until
+	if fire.viaArg {
+		from, through = fire.launch.End(), fire.launch.End()
+	}
+
 	fired := bf.firedChan(fire, until)
 
-	return fired == obj || bf.saveReaches(obj, fired, fire.launch.Pos(), until)
+	return fired == obj || bf.saveReaches(obj, fired, from, through)
 }
 
-// saveReaches reports whether save and target share a channel when the side
-// naming target reads it between from and to. Nothing writes a save, so they
-// share one when target is the save's source and the source keeps one value
-// from the earlier of from and the save's declaration through the later of to
-// and that declaration.
-func (bf *bareReceiveFacts) saveReaches(save, target types.Object, from, to token.Pos) bool {
+// saveReaches reports whether save and target share a channel when target's
+// side reads it between from and until. Nothing writes a save, so it keeps
+// the channel its source held at its declaration.
+func (bf *bareReceiveFacts) saveReaches(save, target types.Object, from, until token.Pos) bool {
 	source, isSave := bf.saves[save]
+	if !isSave {
+		return false
+	}
 
-	return isSave && bf.original(source, to) == target &&
-		bf.keepsValue(source, min(from, save.Pos()), max(to, save.Pos()))
+	// Another save of the same source took the same channel when the source kept
+	// its value between the two declarations, whenever either side reads it.
+	if targetSource, targetIsSave := bf.saves[target]; targetIsSave && targetSource == source {
+		return bf.keepsValue(source, min(save.Pos(), target.Pos()), max(save.Pos(), target.Pos()))
+	}
+
+	// The source itself shares the channel while it keeps one value from the
+	// earlier of from and the save's declaration through the later of until and
+	// that declaration.
+	return bf.original(source, until) == target &&
+		bf.keepsValue(source, min(from, save.Pos()), max(until, save.Pos()))
 }
 
 // firedChan returns the channel fire reaches by until. Nothing writes a save,
