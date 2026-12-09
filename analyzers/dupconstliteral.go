@@ -1955,7 +1955,7 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 				dc.namesSharedWith(typed.Fun, use, traced)
 
 			return false
-		case *ast.IndexExpr, *ast.SliceExpr, *ast.UnaryExpr:
+		case *ast.IndexExpr, *ast.SliceExpr, *ast.StarExpr, *ast.UnaryExpr:
 			operand := decidingOperand(dc.pass.TypesInfo, typed)
 			if operand == nil {
 				return shared
@@ -1974,10 +1974,11 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 }
 
 // decidingOperand returns the operand whose type alone decides an index,
-// slice, or receive expression's, or nil for a type index, which instantiates
-// a generic and does decide it. A value index, slice bound, or receive cannot
-// change the type, so only the operand's layout matters. Any other unary
-// operator is nil, since its walk reads its operand.
+// slice, dereference, or receive expression's, or nil for a type index, which
+// instantiates a generic and does decide it. A value index, slice bound,
+// dereference, or receive cannot change the type, so only the operand's
+// layout matters. Any other unary operator is nil, since its walk reads its
+// operand.
 func decidingOperand(info *types.Info, node ast.Node) ast.Expr {
 	switch typed := node.(type) {
 	case *ast.IndexExpr:
@@ -1987,6 +1988,8 @@ func decidingOperand(info *types.Info, node ast.Node) ast.Expr {
 
 		return typed.X
 	case *ast.SliceExpr:
+		return typed.X
+	case *ast.StarExpr:
 		return typed.X
 	case *ast.UnaryExpr:
 		if typed.Op == token.ARROW {
@@ -2013,9 +2016,10 @@ func writtenType(node ast.Node) ast.Expr {
 
 // calleeDecidesType reports whether call's result type comes from its callee
 // alone: a conversion's from the named type, a function's from its signature,
-// a generic one's too when its declared results name no type parameter, as
-// text[T any](v T) string's do. A builtin like min or append, or a generic
-// result like slices.Max's, takes its type from the arguments.
+// a generic one's too when its results name no type parameter the call
+// infers, as text[T any](v T) string's and zero[string](v)'s do. A builtin
+// like min, or a generic result like slices.Max's, takes its type from the
+// arguments.
 func calleeDecidesType(info *types.Info, call *ast.CallExpr) bool {
 	fun := info.Types[call.Fun]
 	if fun.IsType() {
@@ -2026,9 +2030,10 @@ func calleeDecidesType(info *types.Info, call *ast.CallExpr) bool {
 }
 
 // genericResult reports whether call instantiates a generic function whose
-// declared results name a type parameter, which the type arguments then fill,
-// as slices.Max's E is. A call that writes every type argument out fixes its
-// result in the callee, so convert[int, string](v) is a string whatever v is.
+// declared results name a type parameter the call infers, as slices.Max's E
+// is. A type argument the call writes out is fixed in the callee, so
+// zero[string](v) is a string whatever v is. A generic method's receiver
+// type parameters are fixed by the receiver, so only the callee's own count.
 func genericResult(info *types.Info, call *ast.CallExpr) bool {
 	ident, explicit := calleeIdent(call.Fun)
 	if _, generic := info.Instances[ident]; !generic {
@@ -2041,12 +2046,12 @@ func genericResult(info *types.Info, call *ast.CallExpr) bool {
 	}
 
 	signature := declared.Origin().Signature()
-	if explicit == signature.TypeParams().Len() {
-		return false
+	inferred := func(typeParam *types.TypeParam) bool {
+		return typeParam.Index() >= explicit && ownTypeParam(signature, typeParam)
 	}
 
 	return slices.ContainsFunc(varTypes(signature.Results().Variables()), func(result types.Type) bool {
-		return len(typeParamsIn(result)) > 0
+		return slices.ContainsFunc(typeParamsIn(result), inferred)
 	})
 }
 

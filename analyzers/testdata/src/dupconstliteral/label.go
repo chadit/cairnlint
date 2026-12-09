@@ -284,3 +284,20 @@ var readyInputs []chan string
 func receivedReadyNow() bool {
 	return <-readyInputs[0] == "label-ready" // want `string literal "label-ready" duplicates constant labelReady`
 }
+
+// labelRefs holds one labelRef per input.
+var labelRefs []labelRef
+
+// referencedReady keeps its literal: outside linux, labelRefs[0] points at a
+// Phase, which labelReady cannot match.
+func referencedReady() bool {
+	return *labelRefs[0] == "label-ready"
+}
+
+// stringRefs points at plain strings in every build.
+var stringRefs []*string
+
+// referencedReadyNow reports: stringRefs[0] points at a string in every build.
+func referencedReadyNow() bool {
+	return *stringRefs[0] == "label-ready" // want `string literal "label-ready" duplicates constant labelReady`
+}

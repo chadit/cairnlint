@@ -627,11 +627,13 @@ elements and fields, promoted fields a key selects included, and map index
 keys. For assignments and `==` or `!=` comparisons, the analyzer also checks
 names used by the target or the other operand. For a selector there, it checks
 the receiver's type, even through a pointer, and the embedded fields the
-selector passes through. It checks an explicit conversion only by the type
-it converts to, a `make` or `new` call only by its type argument, and a call to
-a non-generic function only by its callee and result type. It follows declared
-types, including the source type of a defined type. It treats imported aliases
-as build-dependent because it sees only one build of the dependency. Another
+selector passes through. It checks an explicit conversion or a type assertion
+only by the type it names, and a `make` or `new` call only by its type
+argument. It checks any other call only by its callee and result type when the
+callee fixes that type: a non-generic function, or a generic one whose results
+name no type parameter the call leaves Go to infer. It follows declared types,
+including the source type of a defined type. It treats imported aliases as
+build-dependent because it sees only one build of the dependency. Another
 package's functions, variables, and struct fields are build-dependent when
 declared in a file whose name carries a platform suffix. One limited only by a
 `//go:build` line stays with the reviewer. A constant whose declared type or
