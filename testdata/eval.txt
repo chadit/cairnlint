@@ -242,6 +242,7 @@ flag dupconstliteral/label.go:182 dupconstliteral
 flag dupconstliteral/label.go:195 dupconstliteral
 flag dupconstliteral/label.go:207 dupconstliteral
 flag dupconstliteral/label.go:21 dupconstliteral
+flag dupconstliteral/label.go:221 dupconstliteral
 flag dupconstliteral/label.go:37 dupconstliteral
 flag dupconstliteral/label.go:50 dupconstliteral
 flag dupconstliteral/label.go:68 dupconstliteral
@@ -271,6 +272,7 @@ flag dupconstliteral/phase.go:20 agentstubbody
 flag dupconstliteral/phase.go:29 agentstubbody
 flag dupconstliteral/phase.go:37 dupconstliteral
 flag dupconstliteral/phase.go:8 agentstubbody
+flag dupconstliteral/real.go:35 dupconstliteral
 flag dupconstliteral/spool.go:10 agentstubbody
 flag dupconstliteral/spool.go:11 dupconstliteral
 flag dupconstliteral/spoolfile.go:10 dupconstliteral
@@ -751,6 +753,9 @@ quiet dupconstliteral/cgouse.go:5 dupconstliteral
 quiet dupconstliteral/wordsize.go:14 dupconstliteral
 quiet dupconstliteral/mask.go:20 dupconstliteral
 quiet dupconstliteral/mask.go:24 dupconstliteral
+quiet dupconstliteral/real.go:23 dupconstliteral
+quiet dupconstliteral/real.go:27 dupconstliteral
+quiet dupconstliteral/real.go:31 dupconstliteral
 quiet dupconstliteral/slotdigit.go:9 dupconstliteral
 quiet dupconstliteral/shadow.go:15 dupconstliteral
 quiet dupconstliteral/conversion.go:54 dupconstliteral

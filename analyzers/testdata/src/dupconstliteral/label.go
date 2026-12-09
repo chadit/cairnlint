@@ -206,3 +206,18 @@ func readyNames() names {
 func pendingNames() names {
 	return names{"label-pending"} // want `string literal "label-pending" duplicates constant labelPending`
 }
+
+// titled embeds labelRec beside a Title of its own. Its Name is a Phase
+// outside linux, so mixedTitled keeps that literal, while Title is a string
+// in every build and takes labelReady.
+type titled struct {
+	labelRec
+	Title string
+}
+
+func mixedTitled() titled {
+	return titled{
+		Name:  "label-ready",
+		Title: "label-ready", // want `string literal "label-ready" duplicates constant labelReady`
+	}
+}

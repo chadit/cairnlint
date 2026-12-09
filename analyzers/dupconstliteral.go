@@ -77,14 +77,14 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 
 		conversion := conversionTarget(pass.TypesInfo, node)
 		untypedOnly := inferredInterfaceArgs(pass.TypesInfo, node)
-		narrower := checker.narrowerLiteral(node)
+		narrower := checker.narrowerValues(node)
 		sources := typeSources(pass.TypesInfo, node, stack)
 		deciders := typeDeciders(pass.TypesInfo, node)
 		slots := slotTypes(pass.TypesInfo, node)
 
 		for _, expr := range valueOperands(node) {
 			narrowerSlot := !checker.typeBuildsWith(slots[expr], expr.Pos())
-			checker.report(expr, sources[expr], deciders[expr], conversion, untypedOnly[expr] || narrower || narrowerSlot)
+			checker.report(expr, sources[expr], deciders[expr], conversion, untypedOnly[expr] || narrower[expr] || narrowerSlot)
 		}
 
 		return true
@@ -284,7 +284,8 @@ func (dc *dupConstChecker) fixedNode(node ast.Node) bool {
 		return true
 	}
 
-	if wordSized(dc.pass.TypesInfo.TypeOf(expr)) || arrayLength(dc.pass.TypesInfo, expr) || dc.importedComplement(expr) {
+	if wordSized(dc.pass.TypesInfo.TypeOf(expr)) || arrayLength(dc.pass.TypesInfo, expr) ||
+		dc.importedComplement(expr) || dc.importedFloat(expr) {
 		return false
 	}
 
@@ -306,16 +307,30 @@ func (dc *dupConstChecker) fixedNode(node ast.Node) bool {
 }
 
 // importedComplement reports whether expr is ^x on a type that another
-// package defines, directly or through this package's aliases and
-// definitions. ^ sets every bit the type has, and the pass sees one build's
-// width, so ^dep.Mask(0) is 0xFF for a uint8 Mask and 0xFFFF for a uint16.
+// package defines. ^ sets every bit the type has, so ^dep.Mask(0) is 0xFF for
+// a uint8 Mask and 0xFFFF for a uint16.
 func (dc *dupConstChecker) importedComplement(expr ast.Expr) bool {
 	unary, isUnary := expr.(*ast.UnaryExpr)
-	if !isUnary || unary.Op != token.XOR {
-		return false
-	}
 
-	for typ := dc.pass.TypesInfo.TypeOf(unary.X); typ != nil; typ = dc.definedFrom(typ) {
+	return isUnary && unary.Op == token.XOR && dc.importedDefinition(dc.pass.TypesInfo.TypeOf(unary.X))
+}
+
+// importedFloat reports whether expr has a floating-point type that another
+// package defines. Go rounds a typed float constant to its type's precision,
+// so dep.Real(16777217) is 16777216 for a float32 Real and 16777217 for a
+// float64 one.
+func (dc *dupConstChecker) importedFloat(expr ast.Expr) bool {
+	typ := dc.pass.TypesInfo.TypeOf(expr)
+	basic, isBasic := underlyingOf(typ).(*types.Basic)
+
+	return isBasic && basic.Info()&types.IsFloat != 0 && dc.importedDefinition(typ)
+}
+
+// importedDefinition reports whether typ is a type another package defines,
+// directly or through this package's aliases and definitions. The pass sees
+// one build of that package, so the underlying type may differ in another.
+func (dc *dupConstChecker) importedDefinition(typ types.Type) bool {
+	for ; typ != nil; typ = dc.definedFrom(typ) {
 		named, hasName := typ.(interface{ Obj() *types.TypeName })
 		if !hasName {
 			return false
@@ -870,43 +885,51 @@ func inferredTypeArgs(info *types.Info, call *ast.CallExpr) map[ast.Expr]types.T
 	return typeArgs
 }
 
-// narrowerLiteral reports whether node is a composite literal whose type or
-// struct fields this package declares in a file some build of the literal
-// leaves out. That build can change the element types, so only an untyped
-// constant is sure to fit them. A defined type keeps its source struct's
-// fields, as type record labelRec does.
-func (dc *dupConstChecker) narrowerLiteral(node ast.Node) bool {
+// narrowerValues maps each element value of composite literal node to whether
+// this package declares the literal's type, or the field the value fills, in a
+// file some build of the literal leaves out. That build can change the value's
+// type, so only an untyped constant surely fits. A defined type keeps its
+// source struct's fields, as type record labelRec does.
+func (dc *dupConstChecker) narrowerValues(node ast.Node) map[ast.Expr]bool {
 	lit, isLit := node.(*ast.CompositeLit)
 	if !isLit {
-		return false
+		return nil
 	}
 
 	litType := compositeType(dc.pass.TypesInfo, lit)
 
 	// One struct declares all its own fields in one place, so the first
 	// field's file stands for every field set by position. A key can select a
-	// promoted field, which the embedded type declares, so keys are checked too.
+	// promoted field, which the embedded type declares, so each key is checked
+	// for its own value.
 	fields, isStruct := commonUnder(litType).(*types.Struct)
 	fieldsElsewhere := isStruct && fields.NumFields() > 0 && !dc.buildsWith(fields.Field(0).Pos(), lit.Pos())
+	wholeLiteral := fieldsElsewhere || !dc.typeBuildsWith(litType, lit.Pos())
+	narrower := make(map[ast.Expr]bool, len(lit.Elts))
 
-	return fieldsElsewhere || dc.keyedFieldElsewhere(lit) || !dc.typeBuildsWith(litType, lit.Pos())
-}
-
-// keyedFieldElsewhere reports whether a key of lit selects a struct field
-// declared in a file some build of lit leaves out, as wrapper{Name: ...}
-// does when Name is promoted from an embedded type another file declares.
-func (dc *dupConstChecker) keyedFieldElsewhere(lit *ast.CompositeLit) bool {
-	return slices.ContainsFunc(lit.Elts, func(elt ast.Expr) bool {
+	for _, elt := range lit.Elts {
 		keyValue, isKeyed := elt.(*ast.KeyValueExpr)
 		if !isKeyed {
-			return false
+			narrower[elt] = wholeLiteral
+
+			continue
 		}
 
-		key, _ := keyValue.Key.(*ast.Ident)
-		field, isField := dc.pass.TypesInfo.ObjectOf(key).(*types.Var)
+		narrower[keyValue.Value] = wholeLiteral || dc.keyedFieldElsewhere(keyValue, lit.Pos())
+	}
 
-		return isField && field.IsField() && !dc.buildsWith(field.Pos(), lit.Pos())
-	})
+	return narrower
+}
+
+// keyedFieldElsewhere reports whether keyValue's key selects a struct field
+// declared in a file some build of use leaves out, as wrapper{Name: ...} does
+// when Name is promoted from an embedded type another file declares. A map
+// literal's key names no field, so it never does.
+func (dc *dupConstChecker) keyedFieldElsewhere(keyValue *ast.KeyValueExpr, use token.Pos) bool {
+	key, _ := keyValue.Key.(*ast.Ident)
+	field, isField := dc.pass.TypesInfo.ObjectOf(key).(*types.Var)
+
+	return isField && field.IsField() && !dc.buildsWith(field.Pos(), use)
 }
 
 // compositeType returns the type lit builds. An elided &T{} records *T, so a
