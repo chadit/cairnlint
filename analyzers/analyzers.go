@@ -62,6 +62,7 @@ func Categories() []Category {
 				preferCutLastAnalyzer(),
 				urlCloneAnalyzer(),
 				literalSizeAnalyzer(),
+				dupConstLiteralAnalyzer(),
 			},
 		},
 		{
