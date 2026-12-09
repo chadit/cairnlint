@@ -12,6 +12,7 @@ import (
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/inspect"
 	"golang.org/x/tools/go/ast/inspector"
+	"golang.org/x/tools/go/types/typeutil"
 )
 
 // testingPkgPath is the import path for the standard testing package,
@@ -250,10 +251,13 @@ func isCallTo(call *ast.CallExpr, info *types.Info, target callMatcher) bool {
 }
 
 // isInsideSynctestClosure reports whether the node on top of stack sits in a
-// function literal passed to synctest.Test.
+// function literal passed to synctest.Test. It matches the called function
+// itself, so a dot-imported Test with no package qualifier counts too.
 func isInsideSynctestClosure(stack []ast.Node, info *types.Info) bool {
 	return isInsideClosureArgOf(stack, func(call *ast.CallExpr) bool {
-		return isCallTo(call, info, callMatcher{pkgPath: synctestPkgPath, funcName: "Test"})
+		callee := typeutil.StaticCallee(info, call)
+
+		return callee != nil && callee.Pkg() != nil && callee.Pkg().Path() == synctestPkgPath && callee.Name() == "Test"
 	})
 }
 

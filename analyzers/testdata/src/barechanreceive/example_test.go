@@ -2715,3 +2715,118 @@ func TestPassesBuiltinPanicInDefault(t *testing.T) {
 	}
 	<-held
 }
+
+// Flagged: a reset token from the first pass gives held a new channel on the
+// second pass, so the worker closes the old one and that pass waits on the new
+// one with done unread.
+func TestReportedNextPassResetsHeld(t *testing.T) {
+	held := make(chan struct{})
+	start := make(chan struct{}, resultSlots)
+	reset := make(chan struct{}, resultSlots)
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	for range resultSlots + 1 {
+		select {
+		case <-reset:
+			held = make(chan struct{})
+		default:
+		}
+		select {
+		default:
+			<-held // want `receive`
+		case <-start:
+			go func(out chan<- struct{}) {
+				close(out)
+				done <- serve()
+			}(held)
+			reset <- struct{}{}
+			continue
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the case that gives held a new channel closes it too, and the
+// default case keeps the channel the worker closes.
+func TestPassesNextPassResetClosesHeld(t *testing.T) {
+	held := make(chan struct{})
+	start := make(chan struct{}, resultSlots)
+	reset := make(chan struct{}, resultSlots)
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	for range resultSlots + 1 {
+		select {
+		case <-reset:
+			held = make(chan struct{})
+			close(held)
+		default:
+		}
+		select {
+		default:
+			<-held
+		case <-start:
+			go func(out chan<- struct{}) {
+				close(out)
+				done <- serve()
+			}(held)
+			reset <- struct{}{}
+			continue
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: each pass declares its own done, so the second pass closes and
+// reads a new channel and waits on held with the first worker's result unread.
+func TestReportedResultDeclaredEachPass(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	for pass := range resultSlots + 1 {
+		done := make(chan error, resultSlots)
+		if pass > 0 {
+			close(done)
+			<-done
+			<-held // want `receive`
+			break
+		}
+		go func(out chan<- error) {
+			out <- fetch(srv)
+		}(done)
+	}
+}
+
+// Not flagged: t.Fatal stops the test right after starting the goroutine, so
+// no later pass receives from jobs with done unread.
+func TestPassesFatalAfterLaunch(t *testing.T) {
+	jobs := make(chan *fakeServer, resultSlots)
+	enqueue := func(job *fakeServer) { jobs <- job }
+	enqueue(newFakeServer(ping))
+	done := make(chan error, resultSlots)
+	for {
+		job := <-jobs
+		go func() {
+			done <- fetch(job)
+		}()
+		t.Fatal("stop")
+	}
+}
+
+// Not flagged: the break leaves the loop right after starting the goroutine,
+// so Go never runs the post statement that waits on held.
+func TestPassesBreakSkipsPostReceive(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+	for ; ; <-held {
+		go func() {
+			done <- serve()
+		}()
+		break
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

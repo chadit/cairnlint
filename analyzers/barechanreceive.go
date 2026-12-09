@@ -609,13 +609,29 @@ func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, wait pathGoal)
 // unreadSamePass reports whether a path that starts the goroutine goes on to
 // wait.until without receiving the result or running any of wait.events.
 func (bf *bareReceiveFacts) unreadSamePass(result pendingResult, wait pathGoal) bool {
-	if result.launch.End() >= wait.until.at {
+	if result.launch.End() >= wait.until.at || bf.postUnreached(result.launch, wait.until.pos) {
 		return false
 	}
 
 	covered := append(bf.casesSkipping(result.launch.Pos()), wait.events...)
 
 	return !bf.receivedBetween(result, result.launch.End(), pathGoal{events: covered, until: wait.until})
+}
+
+// postUnreached reports whether pos sits in the post statement of a loop whose
+// body holds launch, while every path from launch leaves that loop before its
+// pass ends, since Go runs the post only when a pass ends or continues.
+func (bf *bareReceiveFacts) postUnreached(launch *ast.GoStmt, pos token.Pos) bool {
+	// At most one post statement can hold pos, so map order does not matter.
+	for body, post := range bf.posts {
+		if spans(post, pos) && spans(body, launch.Pos()) {
+			return !slices.ContainsFunc(bf.nextPassPoints(launch, body), func(point nextPassPoint) bool {
+				return point.body == body
+			})
+		}
+	}
+
+	return false
 }
 
 // unreadNextPass reports whether some loop holding the go statement, with
@@ -648,10 +664,10 @@ func (bf *bareReceiveFacts) unreadLaterPass(result pendingResult, loop *ast.Bloc
 	skipped := bf.casesSkipping(goStmt.Pos())
 
 	// A fire on the pass, by any goroutine or the body, leaves the channel
-	// made for the next pass unless an assignment after it, or a make on the
-	// next pass, starts the channel over. The post statement runs after any
-	// assignment in the pass, so its fires count, while its reads miss a bound
-	// result whose channel the pass replaced.
+	// made for the next pass unless a later assignment, or a make on the next
+	// pass, starts the channel over. The post statement runs after the pass's
+	// assignments, so its fires count, while its reads miss a bound result
+	// whose channel the pass replaced.
 	passLeavesUnread := func(point nextPassPoint) bool {
 		passEnd := &chanOp{pos: point.pos, at: point.pos}
 
@@ -661,7 +677,7 @@ func (bf *bareReceiveFacts) unreadLaterPass(result pendingResult, loop *ast.Bloc
 		}
 
 		fireObj := wait.until.obj
-		if bf.remadeOnNextPass(loop, point, *wait.until) {
+		if bf.remadeOnNextPass(loop, point, wait) {
 			fireObj = nil
 		}
 
@@ -679,22 +695,23 @@ func (bf *bareReceiveFacts) unreadLaterPass(result pendingResult, loop *ast.Bloc
 	})
 }
 
-// remadeOnNextPass reports whether the pass after point makes wait's channel
-// again with make before the wait, in the post statement Go runs first or on
-// every select path through loop's body, so a fire on the earlier pass reaches
-// only the old channel.
-func (bf *bareReceiveFacts) remadeOnNextPass(loop *ast.BlockStmt, point nextPassPoint, wait chanOp) bool {
+// remadeOnNextPass reports whether the pass after point makes the channel
+// wait.until reads again with make before the wait, in the post statement Go
+// runs first or on every select path through loop's body that wait.events
+// leave uncovered, so a fire on the earlier pass reaches only the old channel.
+func (bf *bareReceiveFacts) remadeOnNextPass(loop *ast.BlockStmt, point nextPassPoint, wait pathGoal) bool {
 	post := bf.posts[point.body]
 
-	return slices.ContainsFunc(bf.made[wait.obj], func(change reassignment) bool {
+	return slices.ContainsFunc(bf.made[wait.until.obj], func(change reassignment) bool {
 		if post != nil && spans(post, change.start) {
 			return true
 		}
 
 		made := chanOp{pos: change.start, at: change.at}
+		events := slices.Concat([]token.Pos{change.start}, wait.events)
 
-		return spans(loop, change.start) && made.runsBefore(wait) &&
-			bf.anyOnEveryPath(pathGoal{events: []token.Pos{change.start}, until: &wait})
+		return spans(loop, change.start) && made.runsBefore(*wait.until) &&
+			bf.anyOnEveryPath(pathGoal{events: events, until: wait.until})
 	})
 }
 
@@ -725,11 +742,11 @@ func (bf *bareReceiveFacts) postEvents(body *ast.BlockStmt, readObj, fireObj typ
 
 // readOnNextPass reports whether, after the pass ending at point, every path
 // from the next pass's start (a for condition or channel range included) to
-// wait.until receives result.obj or runs one of wait.events. A bound result
-// whose channel the pass or post statement replaced leaves the goroutine on
-// the old channel, so only wait.events count.
+// wait.until receives result.obj or runs one of wait.events. A result channel
+// the pass, the post statement, or a make declared in loop replaced leaves the
+// goroutine on the old channel, so only wait.events count.
 func (bf *bareReceiveFacts) readOnNextPass(result pendingResult, loop *ast.BlockStmt, point nextPassPoint, wait pathGoal) bool {
-	if bf.replacedBefore(result, point.pos) || bf.replacedByPost(result, point.body) {
+	if bf.replacedBefore(result, point.pos) || bf.replacedByPost(result, point.body) || bf.madeEachPass(result.obj, loop) {
 		return bf.anyOnEveryPath(wait)
 	}
 
@@ -741,6 +758,15 @@ func (bf *bareReceiveFacts) readOnNextPass(result pendingResult, loop *ast.Block
 	}
 
 	return bf.receivedBetween(result, start, wait)
+}
+
+// madeEachPass reports whether obj is declared inside loop with a channel from
+// make, so each pass reads a new variable holding a new channel that no
+// goroutine an earlier pass started sends on.
+func (bf *bareReceiveFacts) madeEachPass(obj types.Object, loop *ast.BlockStmt) bool {
+	return spans(loop, obj.Pos()) && slices.ContainsFunc(bf.made[obj], func(change reassignment) bool {
+		return change.start <= obj.Pos() && obj.Pos() < change.at
+	})
 }
 
 // replacedBefore reports whether some path from result.launch to point
@@ -849,7 +875,7 @@ func (bf *bareReceiveFacts) passLimit(goStmt *ast.GoStmt, loop *ast.BlockStmt) t
 // goStmt ends loop's pass, or the end of loop when none does.
 func (bf *bareReceiveFacts) firstLeave(goStmt *ast.GoStmt, body, loop *ast.BlockStmt) token.Pos {
 	for _, stmt := range body.List {
-		if stmt.Pos() > goStmt.End() && bf.leavesLoop(stmt, loop) {
+		if stmt.Pos() > goStmt.End() && (bf.stmtEndsFunction(stmt) || bf.leavesLoop(stmt, loop)) {
 			return stmt.Pos()
 		}
 	}
@@ -1095,11 +1121,8 @@ func (bf *bareReceiveFacts) caseHolds(stmt *ast.SelectStmt, index int, goal path
 	})
 }
 
-// leavesBefore reports whether comm, a case of stmt, never reaches until: it
-// ends the function, ends in a continue of a loop with no condition, or ends
-// in a continue or labeled break of a statement whose body holds until. A
-// break anywhere in comm that ends the select, or a break or continue of an
-// enclosing statement not holding until, goes on toward until.
+// leavesBefore reports whether every path through comm, a case of stmt, ends
+// the function or branches away from until.
 func (bf *bareReceiveFacts) leavesBefore(stmt *ast.SelectStmt, comm *ast.CommClause, until token.Pos) bool {
 	if len(comm.Body) == 0 || bf.jumpsToward(stmt, comm, until, comm.End()) {
 		return false
