@@ -737,7 +737,7 @@ func TestPassesParenthesizedRange(t *testing.T) {
 	go func() {
 		done <- fetch(srv)
 	}()
-	for err := range (done) {
+	for err := range done {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1852,7 +1852,7 @@ func TestReportedWaitOnReplacedResultChannel(t *testing.T) {
 	}(done)
 	done = make(chan error)
 	<-done // want `save that channel in another variable before replacing done and receive from it`
-	<-held // want `save that channel in another variable before replacing done and receive from it and held in one select`
+	<-held // want `save the channel done held at launch and select on it and held`
 }
 
 // Not flagged: saved keeps the channel the go statement passed, so the
@@ -1880,7 +1880,7 @@ func TestReportedWaitOnSaveAfterReplacement(t *testing.T) {
 	}(done)
 	done = make(chan error)
 	saved := done
-	<-saved // want `before replacing done`
+	<-saved // want `save the channel done held at launch and select on it and saved`
 }
 
 // Not flagged: the test reads the worker's result from the original done
@@ -3582,14 +3582,16 @@ func TestReportedResultReplacedBetweenSaveAndLaunch(t *testing.T) {
 	<-saved // want `receive both in one select`
 }
 
-// A write through a pointer can change the channel before the snapshot.
+// The worker took the channel done held at launch, and the write through ptr
+// replaces it before the snapshot, so a select on done or saved still waits on
+// the replacement.
 func TestReportedResultSavedAfterIndirectWrite(t *testing.T) {
 	done := make(chan error, resultSlots)
 	go func(out chan<- error) { out <- serve() }(done)
 	ptr := &done
 	*ptr = make(chan error)
 	saved := done
-	<-saved // want `receive`
+	<-saved // want `save the channel done held at launch and select on it and saved`
 }
 
 // The replacement has its own sender. Selecting it would read the wrong result.
@@ -3599,7 +3601,7 @@ func TestReportedWaitWithReadyReplacement(t *testing.T) {
 	go func(out chan<- error) { out <- serve() }(done)
 	done = make(chan error, resultSlots)
 	done <- nil
-	<-held // want `before replacing done and receive from it and held in one select`
+	<-held // want `save the channel done held at launch and select on it and held`
 }
 
 // The inner break reaches return. Only the labeled break reaches the send,
@@ -3624,4 +3626,68 @@ func TestPassesInnerBreakReturnsBeforeSend(t *testing.T) {
 		out <- serve()
 	}(done)
 	<-held
+}
+
+// Not flagged: result still holds done when the receive runs, and only the
+// later write gives it another value.
+func TestPassesReceiveThroughCopyWrittenAfterRead(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	result := done
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	result = nil
+}
+
+// Flagged: the second pass launches another worker on done while the receive
+// waits on spare, which the first pass's write left in result.
+func TestReportedReceiveThroughCopyWrittenLaterInLoop(t *testing.T) {
+	done := make(chan error, resultSlots)
+	spare := make(chan error, resultSlots)
+	result := done
+	for range 2 {
+		go func() { done <- serve() }()
+		if err := <-result; err != nil { // want `bare receive from result can block until the test times out if the goroutine that sends on done ends first`
+			t.Fatal(err)
+		}
+		result = spare
+	}
+}
+
+// A single pass cannot revisit the receive after result changes.
+func TestPassesReceiveBeforeCopyWriteInSinglePass(t *testing.T) {
+	done := make(chan error, resultSlots)
+	result := done
+	for range 1 {
+		go func() { done <- serve() }()
+		<-result
+		result = nil
+	}
+}
+
+// The initializer reads result before the assignment and runs only once.
+func TestPassesReceiveBeforeCopyWriteInForInit(t *testing.T) {
+	done := make(chan error, resultSlots)
+	result := done
+	go func() { done <- serve() }()
+	var err error
+	for result, err = nil, <-result; err != nil; {
+		t.Fatal(err)
+	}
+}
+
+// The jump reaches the same receive with result holding an empty channel.
+func TestReportedReceiveAfterBackwardJump(t *testing.T) {
+	done := make(chan error, resultSlots)
+	result := done
+wait:
+	go func() { done <- serve() }()
+	<-result // want `bare receive from result`
+	result = make(chan error)
+	goto wait
 }
