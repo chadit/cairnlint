@@ -211,6 +211,8 @@ flag dupconstliteral/dispatch.go:21 dupconstliteral
 flag dupconstliteral/dispatch.go:30 agentstubbody
 flag dupconstliteral/dispatch.go:44 dupconstliteral
 flag dupconstliteral/dispatch.go:52 dupconstliteral
+flag dupconstliteral/dispatch.go:58 agentstubbody
+flag dupconstliteral/dispatch.go:63 dupconstliteral
 flag dupconstliteral/dispatch.go:7 agentstubbody
 flag dupconstliteral/emit.go:16 dupconstliteral
 flag dupconstliteral/emit.go:30 dupconstliteral

@@ -9,6 +9,7 @@ import (
 	"go/token"
 	"go/types"
 	"io"
+	"iter"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -885,7 +886,7 @@ func collectionSources(info *types.Info, call *ast.CallExpr) map[ast.Expr]ast.Ex
 // decide its own: the callee, which sets the parameter types, and every
 // operand of min or max, which share one type. An argument filling a type
 // parameter the call infers adds the arguments inference reads (see
-// typeParamArgs). duplicateOf checks them once a typed constant could match.
+// inferenceInputs). duplicateOf checks them once a typed constant could match.
 func typeDeciders(info *types.Info, node ast.Node) map[ast.Expr][]ast.Expr {
 	call, isCall := node.(*ast.CallExpr)
 	if !isCall {
@@ -894,19 +895,18 @@ func typeDeciders(info *types.Info, node ast.Node) map[ast.Expr][]ast.Expr {
 
 	callee := []ast.Expr{call.Fun}
 	everyOperand := append([]ast.Expr{call.Fun}, call.Args...)
-	inferenceInputs := append([]ast.Expr{call.Fun}, typeParamArgs(info, call)...)
 	jointlyTyped := isBuiltinMinMax(info, call)
-	inferred := inferredTypeArgs(info, call)
+	inferenceArgs := inferenceInputs(info, call)
 	deciders := make(map[ast.Expr][]ast.Expr, len(call.Args))
 
 	for _, arg := range call.Args {
-		_, fillsInferred := inferred[arg]
+		inputs, fillsInferred := inferenceArgs[arg]
 
 		switch {
 		case jointlyTyped:
 			deciders[arg] = everyOperand
 		case fillsInferred:
-			deciders[arg] = inferenceInputs
+			deciders[arg] = append([]ast.Expr{call.Fun}, inputs...)
 		default:
 			deciders[arg] = callee
 		}
@@ -915,31 +915,185 @@ func typeDeciders(info *types.Info, node ast.Node) map[ast.Expr][]ast.Expr {
 	return deciders
 }
 
-// typeParamArgs returns the arguments of call whose parameter type names a
-// type parameter of the callee, the only ones go/types unifies when it infers
-// type arguments. Instantiation rewrites exactly those parameter types, so
-// they are the ones whose declared and instantiated types differ.
-func typeParamArgs(info *types.Info, call *ast.CallExpr) []ast.Expr {
+// inferenceInputs maps each argument of call that fills an inferred type
+// parameter to the arguments whose parameter type names a type parameter in
+// its group (see typeParamGroups). Go infers each group from its own
+// arguments, so emitPair("dispatch-ready", dispatchWorkers) on
+// emitPair[A, B any] takes A from the literal alone.
+func inferenceInputs(info *types.Info, call *ast.CallExpr) map[ast.Expr][]ast.Expr {
 	ident, _ := calleeIdent(call.Fun)
 	generic, isFunc := info.Uses[ident].(*types.Func)
-	instantiated, isInstance := info.Instances[ident].Type.(*types.Signature)
+	inferred := inferredTypeArgs(info, call)
 
-	if !isFunc || !isInstance {
+	if !isFunc || len(inferred) == 0 {
 		return nil
 	}
 
 	origin := generic.Origin().Signature()
+	groups := typeParamGroups(origin.TypeParams())
 	spread := call.Ellipsis.IsValid()
+	args := signatureArgs(info, call)
+	groupArgs := argsByGroup(origin, groups, args, spread)
+	inputs := make(map[ast.Expr][]ast.Expr, len(inferred))
 
-	var args []ast.Expr
+	for index, arg := range args {
+		if _, fillsInferred := inferred[arg]; !fillsInferred {
+			continue
+		}
 
-	for index, arg := range signatureArgs(info, call) {
-		if !types.Identical(paramType(origin, index, spread), paramType(instantiated, index, spread)) {
-			args = append(args, arg)
+		typeParam, _ := paramType(origin, index, spread).(*types.TypeParam)
+		inputs[arg] = groupArgs[groups[typeParam]]
+	}
+
+	return inputs
+}
+
+// argsByGroup maps each group of type parameters to the arguments whose
+// parameter type names one of its members, the arguments go/types unifies
+// when it infers that group.
+func argsByGroup(signature *types.Signature, groups map[*types.TypeParam]int, args []ast.Expr, spread bool) map[int][]ast.Expr {
+	byGroup := make(map[int][]ast.Expr)
+
+	for index, arg := range args {
+		for _, group := range groupsNamed(paramType(signature, index, spread), groups) {
+			byGroup[group] = append(byGroup[group], arg)
 		}
 	}
 
-	return args
+	return byGroup
+}
+
+// groupsNamed returns each group in groups that typ names a member of, once.
+func groupsNamed(typ types.Type, groups map[*types.TypeParam]int) []int {
+	var named []int
+
+	for _, typeParam := range typeParamsIn(typ) {
+		group, isOwn := groups[typeParam]
+		if isOwn && !slices.Contains(named, group) {
+			named = append(named, group)
+		}
+	}
+
+	return named
+}
+
+// typeParamGroups labels each type parameter in own with a group, joining two
+// when either one's constraint names the other. In [S ~[]E, E any], S's core
+// type carries E, so the arguments for either decide both. A type parameter
+// outside own, such as a generic method's receiver one, is fixed by the
+// receiver and joins nothing.
+func typeParamGroups(own *types.TypeParamList) map[*types.TypeParam]int {
+	groups := make(map[*types.TypeParam]int, own.Len())
+	for typeParam := range own.TypeParams() {
+		groups[typeParam] = typeParam.Index()
+	}
+
+	for typeParam := range own.TypeParams() {
+		for _, named := range typeParamsIn(typeParam.Constraint()) {
+			joinGroup(groups, groups[typeParam], named)
+		}
+	}
+
+	return groups
+}
+
+// joinGroup relabels every member of member's group to group, leaving groups
+// unchanged when member is not one of its keys.
+func joinGroup(groups map[*types.TypeParam]int, group int, member *types.TypeParam) {
+	previous, isOwn := groups[member]
+	if !isOwn {
+		return
+	}
+
+	for typeParam, label := range groups {
+		if label == previous {
+			groups[typeParam] = group
+		}
+	}
+}
+
+// typeParamsIn returns every type parameter typ names at any depth. It stops
+// at a type parameter rather than reading its constraint, which
+// typeParamGroups follows on its own.
+func typeParamsIn(typ types.Type) []*types.TypeParam {
+	var found []*types.TypeParam
+
+	pending := []types.Type{typ}
+	for len(pending) > 0 {
+		next := types.Unalias(pending[len(pending)-1])
+		pending = pending[:len(pending)-1]
+
+		if typeParam, isTypeParam := next.(*types.TypeParam); isTypeParam {
+			found = append(found, typeParam)
+
+			continue
+		}
+
+		pending = append(pending, componentTypes(next)...)
+	}
+
+	return found
+}
+
+// componentTypes returns the types typ is built from. A named type gives its
+// type arguments and never its underlying type, which cannot name a callee's
+// type parameters and can refer back to itself.
+func componentTypes(typ types.Type) []types.Type {
+	switch typed := typ.(type) {
+	case *types.Pointer:
+		return []types.Type{typed.Elem()}
+	case *types.Slice:
+		return []types.Type{typed.Elem()}
+	case *types.Array:
+		return []types.Type{typed.Elem()}
+	case *types.Chan:
+		return []types.Type{typed.Elem()}
+	case *types.Map:
+		return []types.Type{typed.Key(), typed.Elem()}
+	case *types.Named:
+		return slices.Collect(typed.TypeArgs().Types())
+	case *types.Signature:
+		return append(varTypes(typed.Params().Variables()), varTypes(typed.Results().Variables())...)
+	case *types.Struct:
+		return varTypes(typed.Fields())
+	case *types.Interface:
+		return interfaceComponents(typed)
+	case *types.Union:
+		return termTypes(typed)
+	}
+
+	return nil
+}
+
+// interfaceComponents returns the types iface embeds and the signatures of
+// the methods it declares.
+func interfaceComponents(iface *types.Interface) []types.Type {
+	components := slices.Collect(iface.EmbeddedTypes())
+	for method := range iface.ExplicitMethods() {
+		components = append(components, method.Type())
+	}
+
+	return components
+}
+
+// termTypes returns the type of each term in union.
+func termTypes(union *types.Union) []types.Type {
+	terms := make([]types.Type, 0, union.Len())
+	for term := range union.Terms() {
+		terms = append(terms, term.Type())
+	}
+
+	return terms
+}
+
+// varTypes returns the type of each variable in vars.
+func varTypes(vars iter.Seq[*types.Var]) []types.Type {
+	var typesOf []types.Type
+	for variable := range vars {
+		typesOf = append(typesOf, variable.Type())
+	}
+
+	return typesOf
 }
 
 // caseValues returns the values every case clause of switchStmt lists.
@@ -1596,7 +1750,8 @@ func (dc *dupConstChecker) sharedWith(expr ast.Expr, use token.Pos) bool {
 }
 
 // namesSharedWith walks expr for sharedWith, and a selector there also needs
-// each embedded field it passes through to have a layout that builds with use.
+// its receiver, and each embedded field it passes through, to have a layout
+// that builds with use.
 func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced map[*types.Var]bool) bool {
 	shared := true
 
@@ -1691,10 +1846,11 @@ func allocatedType(info *types.Info, call *ast.CallExpr) ast.Expr {
 	return call.Args[0]
 }
 
-// embeddedPathSharedWith reports whether each embedded field sel passes
-// through to reach its field or method has a layout that builds with use.
-// row.Value reaches Value through payload, which another build can alias to a
-// struct whose Value has another type.
+// embeddedPathSharedWith reports whether sel's receiver, and each embedded
+// field sel passes through to reach its field or method, has a layout that
+// builds with use. row.Value reaches Value through payload, which another
+// build can alias to a struct whose Value has another type. The receiver is
+// checked at what it points to, since layoutBuildsWith stops at a pointer.
 func (dc *dupConstChecker) embeddedPathSharedWith(sel *ast.SelectorExpr, use token.Pos) bool {
 	selection := dc.pass.TypesInfo.Selections[sel]
 	if selection == nil {
@@ -1703,6 +1859,10 @@ func (dc *dupConstChecker) embeddedPathSharedWith(sel *ast.SelectorExpr, use tok
 
 	holder := selection.Recv()
 	path := selection.Index()
+
+	if !dc.layoutBuildsWith(pointee(holder), use) {
+		return false
+	}
 
 	for _, index := range path[:len(path)-1] {
 		fields, isStruct := underlyingOf(pointee(holder)).(*types.Struct)
