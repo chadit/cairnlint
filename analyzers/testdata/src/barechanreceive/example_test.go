@@ -3484,6 +3484,77 @@ func TestPassesReceiveThroughLocalCopy(t *testing.T) {
 	}
 }
 
+// Not flagged: the captured worker reads done when it sends, and nothing
+// assigns done between the copy and the receive, so result holds that channel.
+func TestPassesReceiveThroughSavedCapturedChannel(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	var done chan error
+	done = make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	result := done
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: done takes a new channel after the copy, so the captured worker
+// can send there while the receive waits on result.
+func TestReportedReceiveThroughSaveBeforeCapturedReplacement(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	var done chan error
+	done = make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	result := done
+	done = make(chan error, resultSlots)
+	if err := <-result; err != nil { // want `bare receive from result can block until the test times out if the goroutine that sends on done ends first`
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: done changes only after the receive, which returns once the
+// worker's send has landed on the channel result holds.
+func TestPassesReceiveThroughSaveBeforeLaterReplacement(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	var done chan error
+	done = make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	result := done
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	done = nil
+}
+
+// Flagged: the loop replaces done after each receive, so the captured worker's
+// second send can land on the new channel while the next pass waits on result.
+func TestReportedReceiveThroughSaveBeforeReplacementInLoop(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	var done chan error
+	done = make(chan error, resultSlots)
+	go func() {
+		for range 2 {
+			done <- fetch(srv)
+		}
+	}()
+	result := done
+	for range 2 {
+		if err := <-result; err != nil { // want `bare receive from result can block until the test times out if the goroutine that sends on done ends first`
+			t.Fatal(err)
+		}
+		done = make(chan error, resultSlots)
+	}
+}
+
 // Not flagged: the test reads the result through a copy of done before it
 // waits on held, which fetch closes before it returns.
 func TestPassesReceiveThroughTypedCopyBeforeWait(t *testing.T) {

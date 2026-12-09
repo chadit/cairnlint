@@ -91,6 +91,17 @@ func (op chanOp) runsBefore(other chanOp) bool {
 	return op.seq < other.seq
 }
 
+// heldUntil returns how long the channel variable op reads has to keep its
+// value for op to read it: through op, or through the body of a range, which
+// receives again before each pass.
+func (op chanOp) heldUntil() token.Pos {
+	if op.ranged != nil {
+		return op.ranged.End()
+	}
+
+	return op.at
+}
+
 // chanFire is a send on or close of a channel named by an identifier,
 // sitting at pos. A receive that runs after from, on a path through it, finds
 // it made.
@@ -462,11 +473,11 @@ func (scan *aliasScan) loopStart(obj types.Object, effect token.Pos) token.Pos {
 	return effect
 }
 
-// recordAlias notes target as a copy when it declares a variable whose value
-// names a channel variable in scope, as a pointer when the value is that
-// variable's address, or as a pointer copy when the value names any pointer
-// variable. aliases learns which pointer copies reach a channel, so a copy of
-// a copy can wait for its source to be placed.
+// recordAlias notes a variable target declares, by its value: a copy when it
+// names a channel variable in scope, a pointer when it is that variable's
+// address, and a pointer copy when it names any pointer variable. aliases
+// learns which pointer copies reach a channel, so a copy of a copy can wait for
+// its source to be placed.
 func (scan *aliasScan) recordAlias(target, value ast.Expr) {
 	targetIdent, isTargetIdent := ast.Unparen(target).(*ast.Ident)
 	if !isTargetIdent || scan.info.Defs[targetIdent] == nil {
@@ -1223,7 +1234,7 @@ func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, wait pathGoal)
 		}
 
 		result := pendingResult{launch: started.stmt, obj: obj, bound: started.bound[obj]}
-		readsResult := (bf.readBy(result, *wait.until) && !bf.replacedBefore(result, wait.until.at)) || bf.savesResult(wait.until.obj, result)
+		readsResult := (bf.readBy(result, *wait.until) && !bf.replacedBefore(result, wait.until.at)) || bf.savesResult(*wait.until, result)
 
 		if (!readsResult && bf.unreadSamePass(result, wait)) || bf.unreadNextPass(result, wait) {
 			return obj
@@ -1233,17 +1244,21 @@ func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, wait pathGoal)
 	return nil
 }
 
-// savesResult reports whether the copy and the launch took the same channel
-// from result.obj. A write between them can give the worker and reader
-// different channels, whichever took its copy first.
-func (bf *bareReceiveFacts) savesResult(obj types.Object, result pendingResult) bool {
-	source, isSave := bf.saves[obj]
+// savesResult reports whether the copy recv reads and the worker took the same
+// channel from result.obj. A write between the copy and the launch can split
+// them. A captured worker reads result.obj when it sends, so a write before
+// recv can also move that send off the copy.
+func (bf *bareReceiveFacts) savesResult(recv chanOp, result pendingResult) bool {
+	source, isSave := bf.saves[recv.obj]
 
-	if !isSave || !result.bound || source != result.obj {
+	if !isSave || source != result.obj {
 		return false
 	}
 
-	from, until := min(obj.Pos(), result.launch.End()), max(obj.Pos(), result.launch.End())
+	from, until := min(recv.obj.Pos(), result.launch.End()), max(recv.obj.Pos(), result.launch.End())
+	if !result.bound {
+		until = max(until, recv.heldUntil())
+	}
 
 	// A loop entered between the two snapshots may have run an earlier pass.
 	return !bf.assignedBetween(source, from, until) && !slices.ContainsFunc(bf.loopBodies, func(loop *ast.BlockStmt) bool {
@@ -1604,14 +1619,7 @@ func (bf *bareReceiveFacts) readBy(result pendingResult, recv chanOp) bool {
 		return false
 	}
 
-	// A range receives again before each pass, so the copy has to hold
-	// through its body.
-	at := recv.at
-	if recv.ranged != nil {
-		at = recv.ranged.End()
-	}
-
-	return recv.named == result.obj || bf.original(result.obj, at) == recv.obj
+	return recv.named == result.obj || bf.original(result.obj, recv.heldUntil()) == recv.obj
 }
 
 // receivedBetween reports whether every select path to goal.until receives
@@ -1620,7 +1628,7 @@ func (bf *bareReceiveFacts) readBy(result pendingResult, recv chanOp) bool {
 // path through an assignment to a bound channel needs the receive before it
 // or one from a variable that saved the channel.
 func (bf *bareReceiveFacts) receivedBetween(result pendingResult, from token.Pos, goal pathGoal) bool {
-	onSave := func(recv chanOp) bool { return bf.savesResult(recv.obj, result) }
+	onSave := func(recv chanOp) bool { return bf.savesResult(recv, result) }
 	onResult := func(recv chanOp) bool { return bf.readBy(result, recv) }
 	saved := bf.readsBefore(result, from, *goal.until, onSave)
 
