@@ -3617,6 +3617,24 @@ func TestReportedWorkerSaveOfCapturedChannel(t *testing.T) {
 	}
 }
 
+// Flagged: the worker copies its save of done and sends on the copy, which
+// holds the same channel, so the send lands on done while the test waits on held.
+func TestReportedWorkerCopyOfSaveOfCapturedChannel(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	var done chan error
+	done = make(chan error, resultSlots)
+	go func() {
+		out := done
+		sink := out
+		sink <- fetch(srv)
+	}()
+	<-held // want `bare receive from held can block until the test times out if the goroutine that sends on done ends first`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Not flagged: Go evaluates done once before the range's first pass, so the
 // loop reads the channel result saved even though the body then clears done.
 // The test reads the worker's result before it waits on held.
@@ -3630,6 +3648,25 @@ func TestPassesRangeOverSourceOfSavedChannelClearedInBody(t *testing.T) {
 		result <- fetch(srv)
 	}()
 	for range done {
+		done = nil
+		break
+	}
+	<-held
+}
+
+// Not flagged: the worker sends on done, and the range's first receive from
+// result, which saved done, runs before the body clears done, so the loop
+// reads the worker's result before the test waits on held.
+func TestPassesRangeOverSaveOfCapturedChannelClearedInBody(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	var done chan error
+	done = make(chan error, resultSlots)
+	result := done
+	go func() {
+		done <- fetch(srv)
+	}()
+	for range result {
 		done = nil
 		break
 	}

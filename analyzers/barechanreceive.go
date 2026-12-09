@@ -103,6 +103,18 @@ func (op chanOp) heldUntil() token.Pos {
 	return op.at
 }
 
+// heldForResult returns how long the channel variable op reads has to keep its
+// value for op to read the result of the goroutine launch starts. Go evaluates
+// a range expression once and receives before the first pass, so a range
+// entered after launch reads that result before its body writes anything.
+func (op chanOp) heldForResult(launch *ast.GoStmt) token.Pos {
+	if op.ranged != nil && launch.End() <= op.at {
+		return op.at
+	}
+
+	return op.heldUntil()
+}
+
 // chanFire is a send on or close of a channel named by an identifier,
 // sitting at pos. A receive that runs after from, on a path through it, finds
 // it made.
@@ -1025,15 +1037,17 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 
 	// A copy the literal declares holds its source at pos unless a write to the
 	// copy runs first, so reached can follow a parameter the copy took. A save
-	// of a captured variable resolves to it, so the captured-worker checks
-	// cover the send. A copy from outside waits for firesBetween, which knows
-	// the wait.
+	// of a captured variable, or a copy holding one, resolves to that variable,
+	// so the captured-worker checks cover the send. A copy from outside waits
+	// for firesBetween, which knows the wait.
 	ownCopy := func(channel types.Object, pos token.Pos) types.Object {
 		if channel == nil || !spans(lit, channel.Pos()) {
 			return channel
 		}
 
-		return cmp.Or(savedArg(channel), bf.capturedSave(lit, channel, pos, writesAhead), bf.original(own.heldSource(channel, writesAhead(channel, pos)), token.NoPos))
+		held := own.heldSource(channel, writesAhead(channel, pos))
+
+		return cmp.Or(savedArg(channel), bf.capturedSave(lit, held, pos, writesAhead), bf.original(held, token.NoPos))
 	}
 
 	markFired := func(channel types.Object, pos, bound token.Pos, viaArg bool) {
@@ -1369,15 +1383,7 @@ func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, wait pathGoal)
 // worker's save and recv's read does too.
 func (bf *bareReceiveFacts) savesResult(recv chanOp, result pendingResult) bool {
 	if source, isSave := bf.saves[result.obj]; isSave && source == recv.obj {
-		// Go evaluates a range expression once, so a range entered after the
-		// launch receives from the channel recv.obj held there, whatever its
-		// body writes.
-		until := recv.heldUntil()
-		if recv.ranged != nil && result.launch.End() <= recv.at {
-			until = recv.at
-		}
-
-		return bf.keepsValue(source, result.obj.Pos(), until)
+		return bf.keepsValue(source, result.obj.Pos(), recv.heldForResult(result.launch))
 	}
 
 	// Nothing writes a save, so two saves of one source split only when the
@@ -1395,7 +1401,7 @@ func (bf *bareReceiveFacts) savesResult(recv chanOp, result pendingResult) bool 
 
 	from, until := min(recv.obj.Pos(), result.launch.End()), max(recv.obj.Pos(), result.launch.End())
 	if !result.bound {
-		until = max(until, recv.heldUntil())
+		until = max(until, recv.heldForResult(result.launch))
 	}
 
 	return bf.keepsValue(source, from, until)
