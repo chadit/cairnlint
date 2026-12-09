@@ -206,6 +206,7 @@ flag dupconstliteral/count.go:30 dupconstliteral
 flag dupconstliteral/derived.go:20 dupconstliteral
 flag dupconstliteral/derived.go:24 dupconstliteral
 flag dupconstliteral/derived.go:28 dupconstliteral
+flag dupconstliteral/dispatch.go:101 dupconstliteral
 flag dupconstliteral/dispatch.go:12 dupconstliteral
 flag dupconstliteral/dispatch.go:21 dupconstliteral
 flag dupconstliteral/dispatch.go:30 agentstubbody

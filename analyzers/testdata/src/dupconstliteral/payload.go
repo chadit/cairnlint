@@ -23,3 +23,14 @@ func payloadValue() payloadRow {
 func payloadPointer(row *payload) {
 	row.Value = "label-ready"
 }
+
+// payloadLiteral keeps its literal for the reason payloadValue does: the key
+// Value is promoted through payload, whose Value is a Phase outside linux.
+func payloadLiteral() payloadRow {
+	return payloadRow{Value: "label-ready"}
+}
+
+// The constraint promotes Value through the same build-specific alias.
+func genericPayloadLiteral[T ~struct{ payload }]() T {
+	return T{Value: "label-ready"}
+}

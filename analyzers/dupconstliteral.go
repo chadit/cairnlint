@@ -489,13 +489,9 @@ func (dc *dupConstChecker) constraintBuildsWith(bound types.Type, use token.Pos,
 	seen[bound] = true
 
 	if union, isUnion := bound.(*types.Union); isUnion {
-		for term := range union.Terms() {
-			if !dc.constraintBuildsWith(term.Type(), use, seen) {
-				return false
-			}
-		}
-
-		return true
+		return !slices.ContainsFunc(termTypes(union), func(term types.Type) bool {
+			return !dc.constraintBuildsWith(term, use, seen)
+		})
 	}
 
 	if !dc.layoutBuildsWith(bound, use) {
@@ -949,16 +945,16 @@ func inferenceInputs(info *types.Info, call *ast.CallExpr) map[ast.Expr][]ast.Ex
 		}
 
 		typeParam, _ := paramType(origin, index, spread).(*types.TypeParam)
-		inputs[arg] = groupArgs[groups[typeParam]]
+		inputs[arg] = groupArgs[groups[inferredParam{param: typeParam, owner: calleeOwner}]]
 	}
 
 	return inputs
 }
 
 // argsByGroup maps each group of type parameters to the arguments whose
-// parameter type names one of its members, the arguments go/types unifies
-// when it infers that group.
-func argsByGroup(signature *types.Signature, groups map[*types.TypeParam]int, args []ast.Expr, spread bool) map[int][]ast.Expr {
+// parameter type names one of the callee's members, the arguments go/types
+// unifies when it infers that group.
+func argsByGroup(signature *types.Signature, groups map[inferredParam]int, args []ast.Expr, spread bool) map[int][]ast.Expr {
 	byGroup := make(map[int][]ast.Expr)
 
 	for index, arg := range args {
@@ -970,12 +966,13 @@ func argsByGroup(signature *types.Signature, groups map[*types.TypeParam]int, ar
 	return byGroup
 }
 
-// groupsNamed returns each group in groups that typ names a member of, once.
-func groupsNamed(typ types.Type, groups map[*types.TypeParam]int) []int {
+// groupsNamed returns each group that typ names a member of, once. Typ is a
+// callee parameter type, so the type parameters it names are the callee's.
+func groupsNamed(typ types.Type, groups map[inferredParam]int) []int {
 	var named []int
 
 	for _, typeParam := range typeParamsIn(typ) {
-		group, isOwn := groups[typeParam]
+		group, isOwn := groups[inferredParam{param: typeParam, owner: calleeOwner}]
 		if isOwn && !slices.Contains(named, group) {
 			named = append(named, group)
 		}
@@ -984,34 +981,57 @@ func groupsNamed(typ types.Type, groups map[*types.TypeParam]int) []int {
 	return named
 }
 
+// inferredParam is a type parameter the call infers, keyed by who declares it
+// for this call: the callee, or the generic function argument at index owner.
+// Go gives each such argument its own copy of its type parameters, so
+// identity passed twice binds two separate Ts.
+type inferredParam struct {
+	param *types.TypeParam
+	owner int
+}
+
+// calleeOwner marks an inferredParam the callee itself declares.
+const calleeOwner = -1
+
+// ownedBy tags each of typeParams with owner.
+func ownedBy(owner int, typeParams []*types.TypeParam) []inferredParam {
+	owned := make([]inferredParam, 0, len(typeParams))
+	for _, typeParam := range typeParams {
+		owned = append(owned, inferredParam{param: typeParam, owner: owner})
+	}
+
+	return owned
+}
+
 // typeParamGroups labels each type parameter the call binds with a group:
 // signature's own, then those of each generic function argument Go infers
-// alongside them. Two join when one's constraint names the other, as in
-// [S ~[]E, E any], or when unification matches them. A type parameter bound
-// elsewhere, such as a generic method's receiver one, joins nothing.
-func typeParamGroups(info *types.Info, signature *types.Signature, args []ast.Expr, spread bool) map[*types.TypeParam]int {
-	bound := slices.Collect(signature.TypeParams().TypeParams())
+// alongside them, each argument's apart from the others'. Two join when one's
+// constraint names the other, as in [S ~[]E, E any], or when unification
+// matches them. A type parameter bound elsewhere, such as a generic method's
+// receiver one, joins nothing.
+func typeParamGroups(info *types.Info, signature *types.Signature, args []ast.Expr, spread bool) map[inferredParam]int {
+	bound := ownedBy(calleeOwner, slices.Collect(signature.TypeParams().TypeParams()))
 
-	for _, arg := range args {
+	for index, arg := range args {
 		_, inferred := genericArgParams(info, arg)
-		bound = append(bound, inferred...)
+		bound = append(bound, ownedBy(index, inferred)...)
 	}
 
-	groups := make(map[*types.TypeParam]int, len(bound))
-	for position, typeParam := range bound {
-		groups[typeParam] = position
+	groups := make(map[inferredParam]int, len(bound))
+	for position, member := range bound {
+		groups[member] = position
 	}
 
-	for _, typeParam := range bound {
-		for _, named := range typeParamsIn(typeParam.Constraint()) {
-			joinGroup(groups, groups[typeParam], named)
+	for _, member := range bound {
+		for _, named := range typeParamsIn(member.param.Constraint()) {
+			joinGroup(groups, groups[member], inferredParam{param: named, owner: member.owner})
 		}
 	}
 
 	for index, arg := range args {
 		argSignature, inferred := genericArgParams(info, arg)
 		if len(inferred) > 0 {
-			unifyGroups(groups, paramType(signature, index, spread), argSignature)
+			unifyGroups(groups, paramType(signature, index, spread), argSignature, index)
 		}
 	}
 
@@ -1039,23 +1059,24 @@ func genericArgParams(info *types.Info, arg ast.Expr) (*types.Signature, []*type
 	return signature, typeParams[explicit:]
 }
 
-// unifyGroups joins the groups of type parameters that unifying left with
-// right would match. Matching shapes pair up component by component, so
-// func(A) B against convert's func(T) U ties A to T and B to U only. Past a
-// type parameter or a shape mismatch, every type parameter on either side
-// joins one group.
-func unifyGroups(groups map[*types.TypeParam]int, left, right types.Type) {
+// unifyGroups joins the groups of type parameters that unifying left, a
+// callee parameter type, with right, the generic signature of the argument at
+// index rightOwner, would match. Matching shapes pair up component by
+// component, so func(A) B against convert's func(T) U ties A to T and B to U
+// only. Past a type parameter or a shape mismatch, every type parameter on
+// either side joins one group.
+func unifyGroups(groups map[inferredParam]int, left, right types.Type, rightOwner int) {
 	left, right = types.Unalias(left), types.Unalias(right)
 	leftParts, rightParts := componentTypes(left), componentTypes(right)
 
 	if !sameShape(left, right) || len(leftParts) != len(rightParts) {
-		joinAll(groups, append(typeParamsIn(left), typeParamsIn(right)...))
+		joinAll(groups, append(ownedBy(calleeOwner, typeParamsIn(left)), ownedBy(rightOwner, typeParamsIn(right))...))
 
 		return
 	}
 
 	for index := range leftParts {
-		unifyGroups(groups, leftParts[index], rightParts[index])
+		unifyGroups(groups, leftParts[index], rightParts[index], rightOwner)
 	}
 }
 
@@ -1088,8 +1109,8 @@ func setMatched(typ types.Type) bool {
 
 // joinAll joins the groups of every member groups holds into one, skipping
 // members bound elsewhere, such as explicitly instantiated ones.
-func joinAll(groups map[*types.TypeParam]int, members []*types.TypeParam) {
-	first := slices.IndexFunc(members, func(member *types.TypeParam) bool {
+func joinAll(groups map[inferredParam]int, members []inferredParam) {
+	first := slices.IndexFunc(members, func(member inferredParam) bool {
 		_, isBound := groups[member]
 
 		return isBound
@@ -1105,15 +1126,15 @@ func joinAll(groups map[*types.TypeParam]int, members []*types.TypeParam) {
 
 // joinGroup relabels every member of member's group to group, leaving groups
 // unchanged when member is not one of its keys.
-func joinGroup(groups map[*types.TypeParam]int, group int, member *types.TypeParam) {
+func joinGroup(groups map[inferredParam]int, group int, member inferredParam) {
 	previous, isOwn := groups[member]
 	if !isOwn {
 		return
 	}
 
-	for typeParam, label := range groups {
+	for other, label := range groups {
 		if label == previous {
-			groups[typeParam] = group
+			groups[other] = group
 		}
 	}
 }
@@ -1354,7 +1375,8 @@ func (dc *dupConstChecker) narrowerValues(node ast.Node) map[ast.Expr]bool {
 	// One struct declares all its own fields in one place, and a defined type
 	// keeps its source struct's fields, so the first field's file stands for
 	// every field set by position. A key can select a promoted field, which the
-	// embedded type declares, so each key is checked for its own value.
+	// embedded type declares and reaches through embedded fields another build
+	// can lay out differently, so each key is checked for its own value.
 	fields, isStruct := commonUnder(litType).(*types.Struct)
 	fieldsElsewhere := isStruct && fields.NumFields() > 0 && !dc.buildsWith(fields.Field(0).Pos(), lit.Pos())
 	wholeLiteral := dc.elidedNarrower[lit] || fieldsElsewhere || !dc.layoutBuildsWith(litType, lit.Pos())
@@ -1368,7 +1390,7 @@ func (dc *dupConstChecker) narrowerValues(node ast.Node) map[ast.Expr]bool {
 			continue
 		}
 
-		narrower[keyValue.Value] = wholeLiteral || dc.keyedFieldElsewhere(keyValue, lit.Pos())
+		narrower[keyValue.Value] = wholeLiteral || dc.keyedFieldElsewhere(keyValue, fields, lit.Pos())
 	}
 
 	for value, isNarrower := range narrower {
@@ -1380,15 +1402,18 @@ func (dc *dupConstChecker) narrowerValues(node ast.Node) map[ast.Expr]bool {
 	return narrower
 }
 
-// keyedFieldElsewhere reports whether keyValue's key selects a struct field
-// declared in a file some build of use leaves out, as wrapper{Name: ...} does
-// when Name is promoted from an embedded type another file declares. A map
-// literal's key names no field, so it never does.
-func (dc *dupConstChecker) keyedFieldElsewhere(keyValue *ast.KeyValueExpr, use token.Pos) bool {
-	key, _ := keyValue.Key.(*ast.Ident)
-	field, isField := dc.pass.TypesInfo.ObjectOf(key).(*types.Var)
+// keyedFieldElsewhere looks up a literal key on its underlying struct, which
+// also covers literals of a type parameter. Another build can change the
+// field itself or an embedded type through which the key reaches it.
+func (dc *dupConstChecker) keyedFieldElsewhere(keyValue *ast.KeyValueExpr, fields *types.Struct, use token.Pos) bool {
+	key, isIdent := keyValue.Key.(*ast.Ident)
+	if fields == nil || !isIdent {
+		return false
+	}
 
-	return isField && field.IsField() && !dc.buildsWith(field.Pos(), use)
+	selection, found := types.LookupSelection(fields, false, dc.pass.Pkg, key.Name)
+
+	return found && (!dc.buildsWith(selection.Obj().Pos(), use) || !dc.embeddedFieldsBuildWith(fields, selection.Index(), use))
 }
 
 // compositeType returns the type lit builds. An elided &T{} records *T, so a
@@ -1506,8 +1531,10 @@ func unionSet(union *types.Union, memo map[types.Type]typeSet) typeSet {
 func includeTerm(terms []typeTerm, member typeTerm) []typeTerm {
 	overlaps := func(existing typeTerm) bool { return termsOverlap(existing, member) }
 	if member.tilde {
-		terms = slices.DeleteFunc(terms, overlaps)
-	} else if slices.ContainsFunc(terms, overlaps) {
+		return append(slices.DeleteFunc(terms, overlaps), member)
+	}
+
+	if slices.ContainsFunc(terms, overlaps) {
 		return terms
 	}
 
@@ -1980,6 +2007,13 @@ func (dc *dupConstChecker) embeddedPathSharedWith(sel *ast.SelectorExpr, use tok
 		return false
 	}
 
+	return dc.embeddedFieldsBuildWith(holder, path, use)
+}
+
+// embeddedFieldsBuildWith reports whether each embedded field that index path
+// passes through from holder has a layout that builds with use. The last index
+// names the field or method reached, which the caller judges, so it is skipped.
+func (dc *dupConstChecker) embeddedFieldsBuildWith(holder types.Type, path []int, use token.Pos) bool {
 	for _, index := range path[:len(path)-1] {
 		fields, isStruct := underlyingOf(pointee(holder)).(*types.Struct)
 		if !isStruct {
