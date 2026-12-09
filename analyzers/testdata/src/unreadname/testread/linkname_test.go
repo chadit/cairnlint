@@ -15,6 +15,17 @@ func linkedHook() {}
 // links without a directive here.
 func pulledOnlyHook() {}
 
+// Quiet: linkname_x_test.go pulls pulledStdHook with //go:linknamestd, which
+// the compiler records as it does //go:linkname. Outside the standard library
+// the linker lets any package pull it.
+func pulledStdHook() {}
+
+// Quiet: the push form of go:linknamestd works as the push form of
+// go:linkname does.
+//
+//go:linknamestd stdLinkedHook
+func stdLinkedHook() {}
+
 // Quiet: samePackagePull below links to samePackageHook by its symbol name.
 func samePackageHook() {}
 

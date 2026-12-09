@@ -581,14 +581,21 @@ func (reads *nameReads) addLinknameLocals(file *ast.File) {
 // push form and the two-name pull form both give first.
 func addLinknamed(names map[string]bool, group *ast.CommentGroup) {
 	for _, comment := range group.List {
-		if fields := strings.Fields(comment.Text); len(fields) >= 2 && fields[0] == "//go:linkname" {
+		if fields := strings.Fields(comment.Text); len(fields) >= 2 && linknameDirective(fields[0]) {
 			names[fields[1]] = true
 		}
 	}
 }
 
-// addLinknameTargets records each name a two-name //go:linkname directive
-// pulls from this package, in pass files and outside files alike. The pull
+// linknameDirective accepts //go:linknamestd too, which cmd/compile records
+// as it does //go:linkname. The linker limits its pulls only for symbols the
+// standard library defines.
+func linknameDirective(word string) bool {
+	return word == "//go:linkname" || word == "//go:linknamestd"
+}
+
+// addLinknameTargets records each name a two-name linkname directive pulls
+// from this package, in pass files and outside files alike. The pull
 // links even when the target is unexported and carries no directive of its
 // own, since that directive is optional.
 func (reads *nameReads) addLinknameTargets(file *ast.File) {
@@ -603,7 +610,7 @@ func (reads *nameReads) addLinknameTargets(file *ast.File) {
 // the package path, so it names no package-level name.
 func (reads *nameReads) addLinknameTarget(text string) {
 	fields := strings.Fields(text)
-	if len(fields) != 3 || fields[0] != "//go:linkname" {
+	if len(fields) != 3 || !linknameDirective(fields[0]) {
 		return
 	}
 
@@ -983,17 +990,29 @@ func (reads *nameReads) addImportReads(file *ast.File, fset *token.FileSet, dir 
 
 // localBindings drops a binding to a predeclared name such as max, because a
 // package-level name shadows it once the whole package is checked, so the
-// identifier can still read that name.
+// identifier can still read that name. It drops an unrenamed import's binding
+// too, because with no importer the checker guesses that name from the path,
+// so math/rand/v2 binds v2.
 func localBindings(file *ast.File, fset *token.FileSet) map[*ast.Ident]types.Object {
-	info := types.Info{Uses: make(map[*ast.Ident]types.Object)}
+	info := types.Info{
+		Uses:      make(map[*ast.Ident]types.Object),
+		Implicits: make(map[ast.Node]types.Object),
+	}
 	config := types.Config{Error: func(error) {}}
 
 	// Local bindings suffice to reject shadowed aliases. Dependencies and
 	// sibling files can be absent, so retain the bindings found despite errors.
 	_, _ = config.Check(file.Name.Name, fset, []*ast.File{file}, &info)
 
+	guessed := make(map[types.Object]bool, len(file.Imports))
+	for _, spec := range file.Imports {
+		if pkgName, implicit := info.Implicits[spec]; implicit {
+			guessed[pkgName] = true
+		}
+	}
+
 	maps.DeleteFunc(info.Uses, func(_ *ast.Ident, obj types.Object) bool {
-		return obj.Parent() == types.Universe
+		return obj.Parent() == types.Universe || guessed[obj]
 	})
 
 	return info.Uses

@@ -19,6 +19,13 @@ func TestPulledOnlyHook(*testing.T) {
 	pulledOnly()
 }
 
+//go:linknamestd pulledStd unreadname/testread.pulledStdHook
+func pulledStd()
+
+func TestPulledStdHook(*testing.T) {
+	pulledStd()
+}
+
 // foreignFormat pulls a formatName from another package, so the formatName
 // in hooks_test.go stays unread.
 //

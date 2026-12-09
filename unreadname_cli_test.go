@@ -19,7 +19,8 @@ const (
 // TestUnreadNameWithoutTestPackages covers a build that only loads the plain
 // package, even though a sibling test file reads one of its constants. The
 // constant max shares a built-in's name, so checking the test file alone
-// resolves its read to the built-in.
+// resolves its read to the built-in. The constant v2 shares the name the
+// checker guesses for math/rand/v2 when it has no importer.
 func TestUnreadNameWithoutTestPackages(t *testing.T) {
 	t.Parallel()
 
@@ -31,13 +32,18 @@ const (
 	unread = 2
 	usedByTest = 3
 	max = 4
+	v2 = 5
 )
 `,
 		fixtureTestFile: `package fixture
 
+import "math/rand/v2"
+
 var _ = usedByTest
 
 var _ [max + 1]byte
+
+var _ = rand.Int() + v2
 `,
 		"_scratch_test.go": "package fixture\n\nfunc incomplete(\n",
 	})
