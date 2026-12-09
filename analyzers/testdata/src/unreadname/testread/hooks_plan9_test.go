@@ -1,3 +1,7 @@
+//go:build ignore
+
+// The ignore tag keeps this an excluded reader on every GOOS, Plan 9 included.
+
 package testread
 
 import "testing"

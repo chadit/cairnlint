@@ -133,7 +133,7 @@ func (reads *nameReads) candidates(dir string) []nameGroup {
 	for _, file := range reads.pass.Files {
 		groupsOf := reads.constRuns
 		if isRealTestFile(reads.pass, file, dir) {
-			groupsOf = reads.testDeclGroup
+			groupsOf = func(decl ast.Decl) []nameGroup { return reads.testDeclGroup(file, decl) }
 		}
 
 		for _, decl := range file.Decls {
@@ -714,8 +714,8 @@ func (reads *nameReads) keptByUnused(name declaredName) bool {
 	return name.ident.IsExported() || reads.isRead(name)
 }
 
-func (reads *nameReads) testDeclGroup(decl ast.Decl) []nameGroup {
-	names := reads.testFileNames(decl)
+func (reads *nameReads) testDeclGroup(file *ast.File, decl ast.Decl) []nameGroup {
+	names := reads.testFileNames(file, decl)
 	if len(names) == 0 {
 		return nil
 	}
@@ -748,10 +748,10 @@ func (reads *nameReads) reportTestName(name declaredName) {
 	reads.pass.Reportf(name.ident.Pos(), "%s %s in a _test.go file is never read by the package's tests%s", name.kind, name.ident.Name, advice)
 }
 
-func (reads *nameReads) testFileNames(decl ast.Decl) []declaredName {
+func (reads *nameReads) testFileNames(file *ast.File, decl ast.Decl) []declaredName {
 	switch typed := decl.(type) {
 	case *ast.FuncDecl:
-		return reads.funcName(typed)
+		return reads.funcName(file, typed)
 	case *ast.GenDecl:
 		return reads.genDeclNames(typed)
 	default:
@@ -762,8 +762,8 @@ func (reads *nameReads) testFileNames(decl ast.Decl) []declaredName {
 // Methods are left out, since a method can satisfy an interface without
 // being called by name, and so are the functions go runs by name and the
 // //go:wasmexport functions the wasm host calls.
-func (reads *nameReads) funcName(funcDecl *ast.FuncDecl) []declaredName {
-	if funcDecl.Recv != nil || calledByGo(funcDecl.Name.Name) || wasmExported(funcDecl) {
+func (reads *nameReads) funcName(file *ast.File, funcDecl *ast.FuncDecl) []declaredName {
+	if funcDecl.Recv != nil || calledByGo(funcDecl.Name.Name) || wasmExported(file, funcDecl) {
 		return nil
 	}
 
@@ -1042,10 +1042,25 @@ func calledByGo(name string) bool {
 	return name == "init" || hasGoTestPrefix(name, testPrefix, benchmarkPrefix, fuzzPrefix, examplePrefix)
 }
 
-// wasmExported matches by prefix, as cmd/compile's noder does, because the
-// directive carries the export name, which need not match the Go name.
-func wasmExported(funcDecl *ast.FuncDecl) bool {
-	return funcDecl.Doc != nil && slices.ContainsFunc(funcDecl.Doc.List, func(comment *ast.Comment) bool {
-		return strings.HasPrefix(comment.Text, "//go:wasmexport ")
+// wasmExported looks past the doc comment because cmd/compile clears
+// directives only when a declaration ends, so one anywhere after the previous
+// declaration applies to the func, blank line or not. It matches by prefix, as the noder
+// does, because the directive carries the export name, which need not match
+// the Go name.
+func wasmExported(file *ast.File, funcDecl *ast.FuncDecl) bool {
+	after := file.Name.End()
+
+	for _, decl := range file.Decls {
+		if decl == funcDecl {
+			break
+		}
+
+		after = decl.End()
+	}
+
+	return slices.ContainsFunc(file.Comments, func(group *ast.CommentGroup) bool {
+		return slices.ContainsFunc(group.List, func(comment *ast.Comment) bool {
+			return comment.Pos() > after && comment.Pos() < funcDecl.Pos() && strings.HasPrefix(comment.Text, "//go:wasmexport ")
+		})
 	})
 }
