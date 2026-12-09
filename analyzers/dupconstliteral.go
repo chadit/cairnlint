@@ -945,44 +945,44 @@ func inferenceInputs(info *types.Info, call *ast.CallExpr) map[ast.Expr][]ast.Ex
 	args := signatureArgs(info, call)
 	groups, groupArgs := callGroups(info, call, origin)
 
+	groupInputs := make(map[int][]ast.Expr, len(groupArgs))
 	for group, members := range groupArgs {
-		groupArgs[group] = append([]ast.Expr{call.Fun}, members...)
+		groupInputs[group] = append([]ast.Expr{call.Fun}, argDeciders(info, members)...)
 	}
 
 	inputs := make(map[ast.Expr][]ast.Expr, len(inferred))
 
 	for index, arg := range args {
-		if _, fillsInferred := inferred[arg]; !fillsInferred {
+		if _, fillsInferred := inferred[arg.expr]; !fillsInferred {
 			continue
 		}
 
 		typeParam, _ := paramType(origin, index, spread).(*types.TypeParam)
-		inputs[arg] = groupArgs[groups[inferredParam{param: typeParam, owner: calleeOwner}]]
+		inputs[arg.expr] = groupInputs[groups[inferredParam{param: typeParam, owner: calleeOwner}]]
 	}
 
 	return inputs
 }
 
 // callGroups returns the type parameter groups call binds to origin, its
-// callee's generic signature (see typeParamGroups), and the arguments
+// callee's generic signature (see typeParamGroups), and the values
 // argsByGroup ties to each.
-func callGroups(info *types.Info, call *ast.CallExpr, origin *types.Signature) (map[inferredParam]int, map[int][]ast.Expr) {
+func callGroups(info *types.Info, call *ast.CallExpr, origin *types.Signature) (map[inferredParam]int, map[int][]paramArg) {
 	spread := call.Ellipsis.IsValid()
 	args := signatureArgs(info, call)
 	groups := typeParamGroups(info, origin, args, spread)
 
-	return groups, argsByGroup(info, origin, groups, args, spread)
+	return groups, argsByGroup(origin, groups, args, spread)
 }
 
-// argsByGroup maps each group of type parameters to the arguments whose
-// parameter type names one of the callee's members, the arguments go/types
-// unifies when it infers that group. A call spread as f(g()) fills one
-// parameter per result of g.
-func argsByGroup(info *types.Info, signature *types.Signature, groups map[inferredParam]int, args []ast.Expr, spread bool) map[int][]ast.Expr {
-	byGroup := make(map[int][]ast.Expr)
+// argsByGroup maps each group of type parameters to the values filling a
+// parameter whose type names one of the callee's members, the values go/types
+// unifies when it infers that group.
+func argsByGroup(signature *types.Signature, groups map[inferredParam]int, args []paramArg, spread bool) map[int][]paramArg {
+	byGroup := make(map[int][]paramArg)
 
 	for index, arg := range args {
-		for _, group := range argGroups(info, signature, groups, index, arg, spread) {
+		for _, group := range groupsNamed(paramType(signature, index, spread), groups) {
 			byGroup[group] = append(byGroup[group], arg)
 		}
 	}
@@ -990,22 +990,30 @@ func argsByGroup(info *types.Info, signature *types.Signature, groups map[inferr
 	return byGroup
 }
 
-// argGroups returns each group named by a parameter that arg, the argument at
-// index, fills, once.
-func argGroups(info *types.Info, signature *types.Signature, groups map[inferredParam]int, index int, arg ast.Expr, spread bool) []int {
-	filled := 1
-	if results, isTuple := info.TypeOf(arg).(*types.Tuple); isTuple {
-		filled = results.Len()
+// argDeciders returns the expressions whose types decide the values in args.
+// A multi-value call adds only what decides the one result that fills the
+// parameter, so pick(both(dispatchWorkers, name, identity, identity)) reads
+// name for the string both returns second, never dispatchWorkers.
+func argDeciders(info *types.Info, args []paramArg) []ast.Expr {
+	var deciders []ast.Expr
+
+	for _, arg := range args {
+		call, isCall := ast.Unparen(arg.expr).(*ast.CallExpr)
+		if arg.result == everyResult || !isCall {
+			deciders = append(deciders, arg.expr)
+
+			continue
+		}
+
+		resultDecided, decided := resultDeciders(info, call, arg.result)
+		if !decided {
+			resultDecided = []ast.Expr{arg.expr}
+		}
+
+		deciders = append(deciders, resultDecided...)
 	}
 
-	named := make([]int, 0, filled)
-	for offset := range filled {
-		named = append(named, groupsNamed(paramType(signature, index+offset, spread), groups)...)
-	}
-
-	slices.Sort(named)
-
-	return slices.Compact(named)
+	return deciders
 }
 
 // groupsNamed returns each group that typ names a member of, once. Typ is a
@@ -1051,11 +1059,11 @@ func ownedBy(owner int, typeParams []*types.TypeParam) []inferredParam {
 // other, as in [S ~[]E, E any], or when unification matches them. A type
 // parameter bound elsewhere, such as a generic method's receiver one, joins
 // nothing.
-func typeParamGroups(info *types.Info, signature *types.Signature, args []ast.Expr, spread bool) map[inferredParam]int {
+func typeParamGroups(info *types.Info, signature *types.Signature, args []paramArg, spread bool) map[inferredParam]int {
 	bound := ownedBy(calleeOwner, slices.Collect(signature.TypeParams().TypeParams()))
 
 	for index, arg := range args {
-		_, inferred := genericArgParams(info, arg)
+		_, inferred := genericArgParams(info, arg.expr)
 		bound = append(bound, ownedBy(index, inferred)...)
 	}
 
@@ -1071,7 +1079,7 @@ func typeParamGroups(info *types.Info, signature *types.Signature, args []ast.Ex
 	}
 
 	for index, arg := range args {
-		argSignature, inferred := genericArgParams(info, arg)
+		argSignature, inferred := genericArgParams(info, arg.expr)
 		if len(inferred) > 0 {
 			unifyGroups(groups, paramType(signature, index, spread), argSignature, index)
 		}
@@ -1382,7 +1390,7 @@ func inferredTypeArgs(info *types.Info, call *ast.CallExpr) map[ast.Expr]types.T
 	for index, arg := range signatureArgs(info, call) {
 		typeParam, isTypeParam := paramType(signature, index, call.Ellipsis.IsValid()).(*types.TypeParam)
 		if isTypeParam && typeParam.Index() >= explicit && ownTypeParam(signature, typeParam) {
-			typeArgs[arg] = instance.TypeArgs.At(typeParam.Index())
+			typeArgs[arg.expr] = instance.TypeArgs.At(typeParam.Index())
 		}
 	}
 
@@ -1808,18 +1816,41 @@ func withoutTypeArgs(fun ast.Expr) (ast.Expr, int) {
 	return ast.Unparen(fun), 0
 }
 
-// signatureArgs returns the arguments of call that line up with its callee's
-// parameters. A method expression such as Box.Pair(b, x) passes the receiver
-// first, and the method's signature leaves the receiver out.
-func signatureArgs(info *types.Info, call *ast.CallExpr) []ast.Expr {
+// paramArg is what fills one parameter of a call: expr itself, or one
+// result of expr when expr is a multi-value call, as g() is in f(g()).
+type paramArg struct {
+	expr   ast.Expr
+	result int // everyResult for a single value
+}
+
+// signatureArgs returns what fills each of call's callee parameters, in
+// order. A method expression such as Box.Pair(b, x) passes the receiver
+// first, which the method's signature leaves out. The receiver is only the
+// first value, so in Box.Pair(g()) the parameters take g's later results.
+func signatureArgs(info *types.Info, call *ast.CallExpr) []paramArg {
+	filled := make([]paramArg, 0, len(call.Args))
+
+	for _, arg := range call.Args {
+		results, isTuple := info.TypeOf(arg).(*types.Tuple)
+		if !isTuple {
+			filled = append(filled, paramArg{expr: arg, result: everyResult})
+
+			continue
+		}
+
+		for result := range results.Len() {
+			filled = append(filled, paramArg{expr: arg, result: result})
+		}
+	}
+
 	fun, _ := withoutTypeArgs(call.Fun)
 	selector, isSelector := fun.(*ast.SelectorExpr)
 
 	if isSelector && info.Selections[selector] != nil && info.Selections[selector].Kind() == types.MethodExpr {
-		return call.Args[1:]
+		return filled[1:]
 	}
 
-	return call.Args
+	return filled
 }
 
 // paramType returns the declared type of the parameter that argument index
@@ -1985,8 +2016,9 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 				return false
 			}
 
-			// A call nested in an expression can spread every result into
-			// another call's arguments, as f(g()) does.
+			// A call the walk reaches here has no single result to follow,
+			// since argDeciders follows each result of f(g()) on its own, so
+			// every result counts.
 			callShared, decided := dc.callSharedWith(typed, everyResult, use, traced)
 			if !decided {
 				return shared
@@ -2085,14 +2117,15 @@ func writtenType(node ast.Node) ast.Expr {
 }
 
 // everyResult asks resultDeciders for the parts that decide any of a call's
-// results, as a call spread into another call's arguments needs.
+// results, for a call with no single result to follow. It also marks a
+// paramArg that fills its parameter with its whole value.
 const everyResult = -1
 
-// resultDeciders returns the parts of call whose types decide its result type,
-// or false when a builtin like min takes it from every argument. The callee
-// decides it when calleeDecidesType holds. A generic result adds the
-// arguments go/types unifies to infer each group the chosen result names, so
-// first(name, dispatchWorkers) on first[A, B any](A, B) A reads name alone.
+// resultDeciders returns the parts of call whose types decide its result type:
+// the callee when calleeDecidesType holds, or false when a builtin takes it
+// from every argument. A generic result adds what infers each group it names,
+// so first(name, dispatchWorkers) on first[A, B any](A, B) A reads name
+// alone, and a multi-value call's result adds what decides that result.
 func resultDeciders(info *types.Info, call *ast.CallExpr, result int) ([]ast.Expr, bool) {
 	if calleeDecidesType(info, call) {
 		return []ast.Expr{call.Fun}, true
@@ -2122,7 +2155,7 @@ func resultDeciders(info *types.Info, call *ast.CallExpr, result int) ([]ast.Exp
 
 	deciders := []ast.Expr{call.Fun}
 	for _, group := range slices.Compact(resultGroups) {
-		deciders = append(deciders, groupArgs[group]...)
+		deciders = append(deciders, argDeciders(info, groupArgs[group])...)
 	}
 
 	return deciders, true
