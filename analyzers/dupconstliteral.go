@@ -286,7 +286,7 @@ func (dc *dupConstChecker) fixedNode(node ast.Node) bool {
 
 	if wordSized(dc.pass.TypesInfo.TypeOf(expr)) || arrayLength(dc.pass.TypesInfo, expr) ||
 		dc.importedComplement(expr) || dc.importedFloatOrComplex(expr) || dc.importedInexactInteger(expr) ||
-		dc.importedQuotient(expr) {
+		dc.importedQuotient(expr) || dc.importedSum(expr) {
 		return false
 	}
 
@@ -323,6 +323,16 @@ func (dc *dupConstChecker) importedQuotient(expr ast.Expr) bool {
 	binary, isBinary := expr.(*ast.BinaryExpr)
 
 	return isBinary && binary.Op == token.QUO && dc.importedDefinition(dc.pass.TypesInfo.TypeOf(binary))
+}
+
+// importedSum reports whether expr is x + y on a type that another package
+// defines. Another build can make that type a string, where + joins instead
+// of adds, so string(dep.Code('0') + dep.Code('1')) is "a" for an int32 Code
+// and "01" for a string one.
+func (dc *dupConstChecker) importedSum(expr ast.Expr) bool {
+	binary, isBinary := expr.(*ast.BinaryExpr)
+
+	return isBinary && binary.Op == token.ADD && dc.importedDefinition(dc.pass.TypesInfo.TypeOf(binary))
 }
 
 // importedFloatOrComplex reports whether expr has a floating-point or complex
@@ -388,16 +398,51 @@ func (dc *dupConstChecker) typeBuildsWith(typ types.Type, use token.Pos) bool {
 // constraint's layout, as T in [T dep.Names] does.
 func (dc *dupConstChecker) layoutBuildsWith(typ types.Type, use token.Pos) bool {
 	if typeParam, isTypeParam := types.Unalias(typ).(*types.TypeParam); isTypeParam {
-		bound := typeParam.Constraint()
-		set := typeSetOf(bound, map[types.Type]typeSet{})
-		elsewhere := func(term typeTerm) bool { return !dc.layoutBuildsWith(term.typ, use) }
-
-		return dc.layoutBuildsWith(bound, use) && !slices.ContainsFunc(set.terms, elsewhere)
+		return dc.constraintBuildsWith(typeParam.Constraint(), use, map[types.Type]bool{})
 	}
 
 	return dc.everyTypeName(typ, func(name *types.TypeName) bool {
 		return dc.nameBuildsWith(name, use) && dc.buildsWith(name.Pos(), use)
 	})
+}
+
+// constraintBuildsWith reports whether bound, each interface it embeds, and
+// each term of its unions have a layout that builds with use. The type set
+// alone drops the embedded names, so interface{ platformBatch } would read as
+// platformBatch's terms in this build only. Seen skips a repeated embedding.
+func (dc *dupConstChecker) constraintBuildsWith(bound types.Type, use token.Pos, seen map[types.Type]bool) bool {
+	if seen[bound] {
+		return true
+	}
+
+	seen[bound] = true
+
+	if union, isUnion := bound.(*types.Union); isUnion {
+		for term := range union.Terms() {
+			if !dc.constraintBuildsWith(term.Type(), use, seen) {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	if !dc.layoutBuildsWith(bound, use) {
+		return false
+	}
+
+	iface, isInterface := bound.Underlying().(*types.Interface)
+	if !isInterface {
+		return true
+	}
+
+	for embedded := range iface.EmbeddedTypes() {
+		if !dc.constraintBuildsWith(embedded, use, seen) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // everyTypeName reports whether keep holds for each name in typ's chain of
@@ -956,10 +1001,9 @@ func ownTypeParam(signature *types.Signature, typeParam *types.TypeParam) bool {
 
 // narrowerValues maps each element value of composite literal node to whether
 // the literal's type, any type it is defined from, or the field the value
-// fills comes from a file some build of the literal leaves out (see
-// buildsWith). That build can change the value's type, so only an untyped
-// constant fits. A defined type keeps its source struct's fields, as type
-// record labelRec does.
+// fills comes from a file some build of the literal leaves out. That build can
+// change the value's type, so only an untyped constant fits. A defined type
+// keeps its source struct's fields.
 func (dc *dupConstChecker) narrowerValues(node ast.Node) map[ast.Expr]bool {
 	lit, isLit := node.(*ast.CompositeLit)
 	if !isLit {
@@ -1515,13 +1559,15 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 			return false
 		case *ast.IndexExpr:
 			// A value index only picks an element, and the container alone
-			// decides its type. A type index instantiates a generic and does
+			// decides its type, so groups[0][0] needs groups[0]'s layout as
+			// well as groups'. A type index instantiates a generic and does
 			// decide it, so that walk goes on.
 			if dc.pass.TypesInfo.Types[typed.Index].IsType() {
 				return shared
 			}
 
-			shared = shared && dc.namesSharedWith(typed.X, use, traced)
+			shared = shared && dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(typed.X), use) &&
+				dc.namesSharedWith(typed.X, use, traced)
 
 			return false
 		}
