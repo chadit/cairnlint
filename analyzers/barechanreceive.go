@@ -228,19 +228,28 @@ func (bf *bareReceiveFacts) original(obj types.Object) types.Object {
 // localCopies maps each channel variable body declares as a direct copy of
 // another channel variable declared in body to the first variable of that
 // chain, while neither is written after its declaration. It walks nested
-// function literals too, since a goroutine can write a captured variable.
+// function literals, since a goroutine can write a captured variable. Taking
+// an address with & counts as a write, since a pointer can write anywhere.
 func localCopies(body *ast.BlockStmt, info *types.Info) map[types.Object]types.Object {
 	written := map[types.Object]bool{}
+
+	// A := records each variable it declares in Defs, so only a write to an
+	// existing variable shows up in Uses.
+	markWritten := func(expr ast.Expr) {
+		if ident, isIdent := ast.Unparen(expr).(*ast.Ident); isIdent && info.Uses[ident] != nil {
+			written[info.Uses[ident]] = true
+		}
+	}
 
 	var pairs []channelCopy
 
 	ast.Inspect(body, func(node ast.Node) bool {
-		// A := records each variable it declares in Defs, so only a write to an
-		// existing variable shows up in Uses.
 		for _, target := range assignedExprs(node) {
-			if ident, isIdent := ast.Unparen(target).(*ast.Ident); isIdent && info.Uses[ident] != nil {
-				written[info.Uses[ident]] = true
-			}
+			markWritten(target)
+		}
+
+		if addr, isUnary := node.(*ast.UnaryExpr); isUnary && addr.Op == token.AND {
+			markWritten(addr.X)
 		}
 
 		targets, values := assignedValues(node)
@@ -654,9 +663,9 @@ func (bf *bareReceiveFacts) passedReach(
 	return sure, possible
 }
 
-// caseSkips reports whether a select case holds the write at writtenAt while
-// another case of that select goes on toward pos without running any of
-// writes, since Go runs only the case the select picks.
+// caseSkips reports whether a select in selects holds the write at writtenAt
+// in one case while another case of that select goes on toward pos without
+// running any of writes, since Go runs only the case the select picks.
 func (bf *bareReceiveFacts) caseSkips(selects []*ast.SelectStmt, writes []token.Pos, writtenAt, pos token.Pos) bool {
 	return slices.ContainsFunc(selects, func(sel *ast.SelectStmt) bool {
 		picked := pickedCase(sel, writtenAt)
@@ -665,7 +674,7 @@ func (bf *bareReceiveFacts) caseSkips(selects []*ast.SelectStmt, writes []token.
 		}
 
 		for index := range sel.Body.List {
-			if index != picked && bf.caseGoesOn(sel, index, writes) {
+			if index != picked && bf.caseGoesOn(sel, index, writes, selects, pos) {
 				return true
 			}
 		}
@@ -675,15 +684,28 @@ func (bf *bareReceiveFacts) caseSkips(selects []*ast.SelectStmt, writes []token.
 }
 
 // caseGoesOn reports whether the case at index in sel can finish without
-// ending the function and without running any of writes.
-func (bf *bareReceiveFacts) caseGoesOn(sel *ast.SelectStmt, index int, writes []token.Pos) bool {
+// ending the function and without running any of writes. A write in a select
+// nested in that case counts only when no other case of that select goes on,
+// since Go runs only the case a select picks. Checking only nested selects
+// keeps the recursion moving inward.
+func (bf *bareReceiveFacts) caseGoesOn(
+	sel *ast.SelectStmt, index int, writes []token.Pos, selects []*ast.SelectStmt, pos token.Pos,
+) bool {
 	comm, isComm := sel.Body.List[index].(*ast.CommClause)
 	if !isComm || (len(comm.Body) > 0 && bf.stmtEndsFunction(comm.Body[len(comm.Body)-1])) {
 		return false
 	}
 
+	var nested []*ast.SelectStmt
+
+	for _, inner := range selects {
+		if spans(comm, inner.Pos()) {
+			nested = append(nested, inner)
+		}
+	}
+
 	return !slices.ContainsFunc(writes, func(at token.Pos) bool {
-		return pickedCase(sel, at) == index
+		return pickedCase(sel, at) == index && !bf.caseSkips(nested, writes, at, pos)
 	})
 }
 

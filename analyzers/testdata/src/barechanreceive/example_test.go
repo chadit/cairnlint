@@ -3274,3 +3274,64 @@ func TestReportedReceiveThroughReassignedCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Flagged: the write through p gives result a new channel before the wait,
+// so the receive no longer reads done and the worker's result sits unread.
+func TestReportedReceiveThroughCopyWrittenByPointer(t *testing.T) {
+	done := make(chan error, resultSlots)
+	spare := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	result := done
+	p := &result
+	*p = spare
+	if err := <-result; err != nil { // want `receive`
+		t.Fatal(err)
+	}
+}
+
+// Flagged: when both selects take their default, nothing clears out, so the
+// worker sends on done while the test waits on held.
+func TestReportedSendAfterNestedSelectSkippingReassignment(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		select {
+		case <-stop:
+			out = nil
+		default:
+			select {
+			case <-stop:
+				out = nil
+			default:
+			}
+		}
+		out <- serve()
+	}(done)
+	<-held // want `receive`
+}
+
+// Not flagged: every case of both selects clears out, so the send below them
+// never reaches done.
+func TestPassesSendAfterNestedSelectEveryCaseReassignment(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		select {
+		case <-stop:
+			out = nil
+		default:
+			select {
+			case <-stop:
+				out = nil
+			default:
+				out = nil
+			}
+		}
+		out <- serve()
+	}(done)
+	<-held
+}
