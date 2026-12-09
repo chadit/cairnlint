@@ -659,6 +659,21 @@ func TestPassesParenthesizedClose(t *testing.T) {
 	}
 }
 
+// Not flagged: parentheses around close still call the builtin, so the receive
+// returns at once.
+func TestPassesParenthesizedCloseCallee(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	(close)(held)
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Not flagged: parentheses around the ranged channel still name done, so the
 // result is read before the test waits on held.
 func TestPassesParenthesizedRange(t *testing.T) {
@@ -2502,6 +2517,39 @@ func TestPassesPostCloseOfParam(t *testing.T) {
 		for pass := 0; pass < 1; close(out) {
 			pass++
 		}
+		done <- serve()
+	}(held)
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: Go runs the deferred close only as the goroutine returns, after the
+// body gives ch a new channel, so the worker closes spare instead of held and
+// the test waits on held with done unread.
+func TestReportedDeferredCloseAfterParamReassignment(t *testing.T) {
+	held := make(chan struct{})
+	spare := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(ch chan<- struct{}) {
+		defer func() { close(ch) }()
+		ch = spare
+		done <- serve()
+	}(held)
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: nothing gives ch a new channel, so the deferred close reaches
+// held as the goroutine returns.
+func TestPassesDeferredCloseOfParam(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(ch chan<- struct{}) {
+		defer func() { close(ch) }()
 		done <- serve()
 	}(held)
 	<-held

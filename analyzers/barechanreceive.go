@@ -493,17 +493,13 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	deferred := deferredBodies(lit.Body)
 
 	// A send or close on a parameter reaches the channel the go statement passed
-	// for it unless a write to the parameter runs first. A write in a post
-	// statement runs after its loop body, and one in a deferred function literal
-	// runs only as its function returns, so it counts only for code inside it.
+	// for it unless a write to the parameter runs first, and writeRunsFirst
+	// orders the two by when Go runs them rather than where they sit.
 	reached := func(channel types.Object, pos token.Pos) types.Object {
 		arg, isParam := passed[channel]
-		runsAt := effectIn(posts, pos)
 
 		writtenFirst := slices.ContainsFunc(writes[channel], func(at token.Pos) bool {
-			holder := innermostSpanning(deferred, at)
-
-			return at <= runsAt && (holder == nil || spans(holder, pos))
+			return writeRunsFirst(deferred, posts, at, pos)
 		})
 
 		if !isParam || writtenFirst {
@@ -1435,25 +1431,86 @@ func writesIn(body *ast.BlockStmt, posts map[ast.Stmt]token.Pos, info *types.Inf
 	return writes
 }
 
-// deferredBodies returns the body of each function literal a defer statement
-// in body calls, nested function literals included, outermost first.
-func deferredBodies(body *ast.BlockStmt) []*ast.BlockStmt {
-	var bodies []*ast.BlockStmt
+// deferredCall is the body of a function literal a defer statement calls and
+// runAt, the end of the function body holding that defer statement, since Go
+// runs the literal only as that function returns.
+type deferredCall struct {
+	body  *ast.BlockStmt
+	runAt token.Pos
+}
+
+// deferredBodies returns each function literal a defer statement in body
+// calls, nested function literals included, outermost first.
+func deferredBodies(body *ast.BlockStmt) []deferredCall {
+	var calls []deferredCall
+
+	// ast.Inspect visits a function literal before the statements inside it, so
+	// the last body here holding a defer statement is the one it returns from.
+	funcBodies := []*ast.BlockStmt{body}
 
 	ast.Inspect(body, func(node ast.Node) bool {
-		stmt, isDefer := node.(*ast.DeferStmt)
-		if !isDefer {
-			return true
-		}
-
-		if lit, isLit := ast.Unparen(stmt.Call.Fun).(*ast.FuncLit); isLit {
-			bodies = append(bodies, lit.Body)
+		switch typed := node.(type) {
+		case *ast.FuncLit:
+			funcBodies = append(funcBodies, typed.Body)
+		case *ast.DeferStmt:
+			if lit, isLit := ast.Unparen(typed.Call.Fun).(*ast.FuncLit); isLit {
+				holder := innermostSpanning(funcBodies, typed.Pos())
+				calls = append(calls, deferredCall{body: lit.Body, runAt: holder.End()})
+			}
 		}
 
 		return true
 	})
 
-	return bodies
+	return calls
+}
+
+// writeRunsFirst reports whether a write taking effect at writtenAt runs
+// before code at firesAt in the same goroutine. A write inside a deferred
+// literal counts only for code inside it. Code in a literal that the write's
+// own function defers runs as that function returns, after every write in it.
+func writeRunsFirst(deferred []deferredCall, posts map[ast.Stmt]token.Pos, writtenAt, firesAt token.Pos) bool {
+	holder := innermostDeferred(deferred, writtenAt)
+	if holder != nil && !spans(holder.body, firesAt) {
+		return false
+	}
+
+	runsAt := effectIn(posts, firesAt)
+	if call := outermostDeferredIn(deferred, holder, firesAt); call != nil {
+		runsAt = effectIn(posts, call.runAt)
+	}
+
+	return writtenAt <= runsAt
+}
+
+// innermostDeferred returns the last of deferred whose body holds pos, or nil.
+// deferredBodies records them outermost first, so that one is the innermost.
+func innermostDeferred(deferred []deferredCall, pos token.Pos) *deferredCall {
+	var innermost *deferredCall
+
+	for index := range deferred {
+		if spans(deferred[index].body, pos) {
+			innermost = &deferred[index]
+		}
+	}
+
+	return innermost
+}
+
+// outermostDeferredIn returns the first of deferred whose body holds pos and
+// sits inside outer's body, or anywhere when outer is nil. The outermost one
+// decides when pos runs, since the literals nested in it run before it returns.
+func outermostDeferredIn(deferred []deferredCall, outer *deferredCall, pos token.Pos) *deferredCall {
+	for index := range deferred {
+		call := &deferred[index]
+		inside := outer == nil || (call != outer && spans(outer.body, call.body.Pos()))
+
+		if inside && spans(call.body, pos) {
+			return call
+		}
+	}
+
+	return nil
 }
 
 // postEnds maps each for loop post statement in body, nested function
@@ -1626,7 +1683,7 @@ func sentChan(node ast.Node, info *types.Info) types.Object {
 // builtin close naming the channel by identifier.
 func closedChan(node ast.Node, info *types.Info) types.Object {
 	call, isCall := node.(*ast.CallExpr)
-	if !isCall || len(call.Args) != 1 || !isBuiltinClose(call, info) {
+	if !isCall || len(call.Args) != 1 || !isBuiltinCall(call, info, "close") {
 		return nil
 	}
 
