@@ -14,3 +14,16 @@ const (
 func isLinux(name string) bool {
 	return name == "linux"
 }
+
+// isLinuxLocal keeps its literal: a local constant's scope starts after its
+// own spec, so localOS reads the package's currentOS and holds the host's
+// name. laterOS repeats the expression once the local currentOS exists, so it
+// holds "fixed".
+func isLinuxLocal(name string) bool {
+	const (
+		currentOS, localOS = "fixed", currentOS
+		_, laterOS
+	)
+
+	return name == "linux"
+}

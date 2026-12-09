@@ -296,6 +296,8 @@ flag dupconstliteral/word.go:109 agentstubbody
 flag dupconstliteral/word.go:11 agentstubbody
 flag dupconstliteral/word.go:128 dupconstliteral
 flag dupconstliteral/word.go:140 dupconstliteral
+flag dupconstliteral/word.go:146 slicescontains
+flag dupconstliteral/word.go:162 dupconstliteral
 flag dupconstliteral/word.go:24 agentstubbody
 flag dupconstliteral/word.go:29 dupconstliteral
 flag dupconstliteral/word.go:33 dupconstliteral
@@ -823,6 +825,10 @@ quiet dupconstliteral/word.go:124 dupconstliteral
 quiet dupconstliteral/word.go:136 dupconstliteral
 quiet dupconstliteral/code.go:18 dupconstliteral
 quiet dupconstliteral/code.go:22 dupconstliteral
+quiet dupconstliteral/word.go:147 dupconstliteral
+quiet dupconstliteral/word.go:158 dupconstliteral
+quiet dupconstliteral/osname.go:28 dupconstliteral
+quiet dupconstliteral/code.go:31 dupconstliteral
 quiet nodefaulthttpclient/example.go:28 nodefaulthttpclient
 quiet httpclienttimeout/example.go:22 httpclienttimeout
 quiet redundantbodydrain/example.go:23 redundantbodydrain

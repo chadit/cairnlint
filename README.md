@@ -615,7 +615,10 @@ of another package's floating-point or complex type, whose precision can differ
 between builds, an integer value of another package's type that a float32
 cannot hold exactly, since another build may make it a float, a `/` on a value
 of another package's type, since integer division truncates and float division
-does not, or the `len` or `cap` of an array.
+does not, a `+` on a value of another package's type, since another build can
+make that type a string, where `+` joins instead of adds, a `min` or `max` over
+another package's type, since strings order byte by byte, or the `len` or `cap`
+of an array.
 
 Only untyped constants qualify when the type of the literal or its destination
 can change between builds. This includes parameter types, composite-literal

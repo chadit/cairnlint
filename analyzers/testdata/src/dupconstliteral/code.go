@@ -21,3 +21,12 @@ func isCodeSum(mark string) bool {
 func isLocalCodeSum(mark string) bool {
 	return mark == "a"
 }
+
+// codeMin is "\uFFFD" where dep.Code is an int32, since min picks -1, and "A"
+// where it is a string, since min orders strings byte by byte.
+const codeMin = string(min(dep.Code(-1), dep.Code('A')))
+
+// isCodeMin keeps its literal: outside linux, codeMin holds "A".
+func isCodeMin(mark string) bool {
+	return mark == "\uFFFD"
+}

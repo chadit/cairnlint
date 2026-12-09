@@ -38,12 +38,13 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 	}
 
 	checker := &dupConstChecker{
-		pass:         pass,
-		constraints:  constraintKeys(pass),
-		initializers: constInitializers(pass, insp),
-		typeDefs:     typeDefinitions(pass.TypesInfo, insp),
-		inferred:     inferredVarSources(pass.TypesInfo, insp),
-		fixedConsts:  make(map[*types.Const]bool),
+		pass:           pass,
+		constraints:    constraintKeys(pass),
+		initializers:   constInitializers(pass, insp),
+		typeDefs:       typeDefinitions(pass.TypesInfo, insp),
+		inferred:       inferredVarSources(pass.TypesInfo, insp),
+		fixedConsts:    make(map[*types.Const]bool),
+		elidedNarrower: make(map[*ast.CompositeLit]bool),
 	}
 	checker.byValue = checker.stringConstsByValue()
 
@@ -109,6 +110,11 @@ type dupConstChecker struct {
 	typeDefs     map[*types.TypeName]ast.Expr
 	inferred     map[*types.Var]ast.Expr
 	fixedConsts  map[*types.Const]bool
+	// elidedNarrower marks each inner literal that omits its type, such as
+	// {"a"} in Rows{{"a"}}, inside a literal narrowerValues found narrower.
+	// The inner literal takes the outer one's type, and the inspector visits
+	// the outer literal first.
+	elidedNarrower map[*ast.CompositeLit]bool
 }
 
 // constInitializers maps each constant the package declares, including local
@@ -255,17 +261,17 @@ func (dc *dupConstChecker) fixed(named *types.Const) bool {
 	dc.fixedConsts[named] = false
 
 	initializer, declared := dc.initializers[named]
-	isFixed := declared && dc.typeBuildsWith(named.Type(), named.Pos()) && dc.fixedExpr(initializer)
+	isFixed := declared && dc.typeBuildsWith(named.Type(), named.Pos()) && dc.fixedExpr(initializer, named.Pos())
 	dc.fixedConsts[named] = isFixed
 
 	return isFixed
 }
 
-func (dc *dupConstChecker) fixedExpr(expr ast.Expr) bool {
+func (dc *dupConstChecker) fixedExpr(expr ast.Expr, declared token.Pos) bool {
 	isFixed := true
 
 	ast.Inspect(expr, func(node ast.Node) bool {
-		isFixed = isFixed && dc.fixedNode(node)
+		isFixed = isFixed && dc.fixedNode(node, declared)
 
 		return isFixed
 	})
@@ -278,7 +284,7 @@ func (dc *dupConstChecker) fixedExpr(expr ast.Expr) bool {
 // package's constant can, as runtime.GOOS does, and so can the word size and
 // array lengths. This package's constant or type is fixed when its file
 // builds wherever the reader does, a constant only if its initializer is too.
-func (dc *dupConstChecker) fixedNode(node ast.Node) bool {
+func (dc *dupConstChecker) fixedNode(node ast.Node, declared token.Pos) bool {
 	expr, isExpr := node.(ast.Expr)
 	if !isExpr {
 		return true
@@ -286,13 +292,17 @@ func (dc *dupConstChecker) fixedNode(node ast.Node) bool {
 
 	if wordSized(dc.pass.TypesInfo.TypeOf(expr)) || arrayLength(dc.pass.TypesInfo, expr) ||
 		dc.importedComplement(expr) || dc.importedFloatOrComplex(expr) || dc.importedInexactInteger(expr) ||
-		dc.importedQuotient(expr) || dc.importedSum(expr) {
+		dc.importedQuotient(expr) || dc.importedSum(expr) || dc.importedMinMax(expr) {
 		return false
 	}
 
 	ident, isIdent := expr.(*ast.Ident)
 	if !isIdent {
 		return true
+	}
+
+	if !dc.resolvesAt(ident, declared) {
+		return false
 	}
 
 	if typeName, isTypeName := dc.pass.TypesInfo.Uses[ident].(*types.TypeName); isTypeName {
@@ -305,6 +315,22 @@ func (dc *dupConstChecker) fixedNode(node ast.Node) bool {
 	}
 
 	return named.Pkg() == dc.pass.Pkg && dc.buildsWith(named.Pos(), ident.Pos()) && dc.fixed(named)
+}
+
+// resolvesAt reports whether ident names, at declared, the object go/types
+// recorded. A spec without values reuses the expressions above it, and
+// go/types records only their last binding, which in a local block can be a
+// constant declared between the specs. Another package's name, a field, or a
+// method is not found through this package's scopes, so it passes.
+func (dc *dupConstChecker) resolvesAt(ident *ast.Ident, declared token.Pos) bool {
+	object := dc.pass.TypesInfo.Uses[ident]
+	if object == nil || object.Parent() == nil || (object.Pkg() != nil && object.Pkg() != dc.pass.Pkg) {
+		return true
+	}
+
+	_, found := dc.pass.Pkg.Scope().Innermost(declared).LookupParent(ident.Name, declared)
+
+	return found == object
 }
 
 // importedComplement reports whether expr is ^x on a type that another
@@ -333,6 +359,22 @@ func (dc *dupConstChecker) importedSum(expr ast.Expr) bool {
 	binary, isBinary := expr.(*ast.BinaryExpr)
 
 	return isBinary && binary.Op == token.ADD && dc.importedDefinition(dc.pass.TypesInfo.TypeOf(binary))
+}
+
+// importedMinMax reports whether expr is min or max over a type that another
+// package defines. Another build can make that type a string, which orders
+// byte by byte, so string(min(dep.Code(-1), dep.Code('A'))) is "\uFFFD" for an
+// int32 Code and "A" for a string one.
+func (dc *dupConstChecker) importedMinMax(expr ast.Expr) bool {
+	call, isCall := expr.(*ast.CallExpr)
+
+	return isCall && isBuiltinMinMax(dc.pass.TypesInfo, call) && dc.importedDefinition(dc.pass.TypesInfo.TypeOf(call))
+}
+
+// isBuiltinMinMax reports whether call calls the builtin min or max, whose
+// operands share one type that also types the result.
+func isBuiltinMinMax(info *types.Info, call *ast.CallExpr) bool {
+	return info.Types[call.Fun].IsBuiltin() && (isIdentNamed(call.Fun, "min") || isIdentNamed(call.Fun, "max"))
 }
 
 // importedFloatOrComplex reports whether expr has a floating-point or complex
@@ -826,7 +868,7 @@ func typeDeciders(info *types.Info, node ast.Node) map[ast.Expr][]ast.Expr {
 	callee := []ast.Expr{call.Fun}
 	everyOperand := append([]ast.Expr{call.Fun}, call.Args...)
 	inferenceInputs := append([]ast.Expr{call.Fun}, typeParamArgs(info, call)...)
-	jointlyTyped := info.Types[call.Fun].IsBuiltin() && (isIdentNamed(call.Fun, "min") || isIdentNamed(call.Fun, "max"))
+	jointlyTyped := isBuiltinMinMax(info, call)
 	inferred := inferredTypeArgs(info, call)
 	deciders := make(map[ast.Expr][]ast.Expr, len(call.Args))
 
@@ -1002,8 +1044,8 @@ func ownTypeParam(signature *types.Signature, typeParam *types.TypeParam) bool {
 // narrowerValues maps each element value of composite literal node to whether
 // the literal's type, any type it is defined from, or the field the value
 // fills comes from a file some build of the literal leaves out. That build can
-// change the value's type, so only an untyped constant fits. A defined type
-// keeps its source struct's fields.
+// change the value's type, so only an untyped constant fits. An inner literal
+// that omits its type shares this answer.
 func (dc *dupConstChecker) narrowerValues(node ast.Node) map[ast.Expr]bool {
 	lit, isLit := node.(*ast.CompositeLit)
 	if !isLit {
@@ -1012,13 +1054,13 @@ func (dc *dupConstChecker) narrowerValues(node ast.Node) map[ast.Expr]bool {
 
 	litType := compositeType(dc.pass.TypesInfo, lit)
 
-	// One struct declares all its own fields in one place, so the first
-	// field's file stands for every field set by position. A key can select a
-	// promoted field, which the embedded type declares, so each key is checked
-	// for its own value.
+	// One struct declares all its own fields in one place, and a defined type
+	// keeps its source struct's fields, so the first field's file stands for
+	// every field set by position. A key can select a promoted field, which the
+	// embedded type declares, so each key is checked for its own value.
 	fields, isStruct := commonUnder(litType).(*types.Struct)
 	fieldsElsewhere := isStruct && fields.NumFields() > 0 && !dc.buildsWith(fields.Field(0).Pos(), lit.Pos())
-	wholeLiteral := fieldsElsewhere || !dc.layoutBuildsWith(litType, lit.Pos())
+	wholeLiteral := dc.elidedNarrower[lit] || fieldsElsewhere || !dc.layoutBuildsWith(litType, lit.Pos())
 	narrower := make(map[ast.Expr]bool, len(lit.Elts))
 
 	for _, elt := range lit.Elts {
@@ -1030,6 +1072,12 @@ func (dc *dupConstChecker) narrowerValues(node ast.Node) map[ast.Expr]bool {
 		}
 
 		narrower[keyValue.Value] = wholeLiteral || dc.keyedFieldElsewhere(keyValue, lit.Pos())
+	}
+
+	for value, isNarrower := range narrower {
+		if inner, isInner := value.(*ast.CompositeLit); isInner && inner.Type == nil && isNarrower {
+			dc.elidedNarrower[inner] = true
+		}
 	}
 
 	return narrower
@@ -1597,7 +1645,7 @@ func calleeDecidesType(info *types.Info, call *ast.CallExpr) bool {
 // build with use's file. Another package's declaration is judged by its file
 // name, the one build constraint export data keeps. An index, append, or range
 // takes its element type from that layout. A variable declared without a type
-// takes its type from its initializer, whose names must build with use too.
+// takes its initializer's type, whose names and layout must build with use too.
 func (dc *dupConstChecker) nameSharedWith(ident *ast.Ident, use token.Pos, traced map[*types.Var]bool) bool {
 	object := dc.pass.TypesInfo.ObjectOf(ident)
 	if object == nil || object.Pkg() == nil {
@@ -1617,7 +1665,7 @@ func (dc *dupConstChecker) nameSharedWith(ident *ast.Ident, use token.Pos, trace
 
 	traced[variable] = true
 
-	return dc.namesSharedWith(initializer, use, traced)
+	return dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(initializer), use) && dc.namesSharedWith(initializer, use, traced)
 }
 
 // innermostFit returns the candidate whose type fits, whose file builds with
