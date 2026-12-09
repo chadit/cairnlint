@@ -62,17 +62,18 @@ func runBareChanReceive(pass *analysis.Pass) (any, error) {
 	return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
 }
 
-// chanOp is a receive from a channel named by an identifier, written at pos.
-// at is where it runs, which differs from pos for a receive inside a select
-// case's communication, a for loop's post statement, or a range over a
-// channel. seq orders receives sharing one at. bare marks a receive outside a
-// select case.
+// chanOp is a receive, written at pos, from a channel an identifier names. at
+// is where it runs, which differs from pos in a select case's communication, a
+// for loop's post statement, or a channel range. seq orders receives sharing
+// one at. bare marks one outside select cases. ranged is the range body whose
+// implicit receive this is, or nil.
 type chanOp struct {
-	obj  types.Object
-	pos  token.Pos
-	at   token.Pos
-	seq  int
-	bare bool
+	obj    types.Object
+	ranged *ast.BlockStmt
+	pos    token.Pos
+	at     token.Pos
+	seq    int
+	bare   bool
 }
 
 // runsBefore reports whether op runs before other, using seq to order the
@@ -220,7 +221,7 @@ func (bf *bareReceiveFacts) record(node ast.Node) {
 		// Go receives from a ranged channel before each pass, while any other
 		// range expression runs once, so only a channel starts each pass at for.
 		if obj := rangedChan(typed, bf.info); obj != nil {
-			bf.receives = append(bf.receives, chanOp{obj: obj, pos: typed.Pos(), at: typed.X.Pos()})
+			bf.receives = append(bf.receives, chanOp{obj: obj, ranged: typed.Body, pos: typed.Pos(), at: typed.X.Pos()})
 			bf.passStarts[typed.Body] = typed.For
 		}
 	case *ast.SendStmt:
@@ -444,9 +445,9 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 
 // firesBetween returns where the body sends on or closes obj, or starts a
 // goroutine that does so before returning, after from and ahead of until. A
-// fire in a loop's post statement that a path starting at from can skip is
-// left out.
-func (bf *bareReceiveFacts) firesBetween(obj types.Object, from, until token.Pos) []token.Pos {
+// fire in a loop's post statement that a path starting at from and running ran
+// can skip is left out.
+func (bf *bareReceiveFacts) firesBetween(obj types.Object, from, until, ran token.Pos) []token.Pos {
 	var fires []token.Pos
 
 	for _, stmt := range bf.fired[obj] {
@@ -456,7 +457,7 @@ func (bf *bareReceiveFacts) firesBetween(obj types.Object, from, until token.Pos
 	}
 
 	for _, fire := range bf.bodyFires {
-		if fire.obj == obj && fire.from > from && fire.from < until && !bf.postSkipped(fire.pos, from, until) {
+		if fire.obj == obj && fire.from > from && fire.from < until && !bf.postSkipped(fire.pos, until, from, ran) {
 			fires = append(fires, fire.pos)
 		}
 	}
@@ -470,9 +471,13 @@ func (bf *bareReceiveFacts) firesBetween(obj types.Object, from, until token.Pos
 // through the assignment needs a fire after it, the same way a path through a
 // go statement needs a read of its result.
 func (bf *bareReceiveFacts) unreadAtWait(recv chanOp) types.Object {
-	for _, fires := range bf.fireSets(recv.obj, token.NoPos, recv.at) {
-		if result := bf.unreadResult(pathGoal{events: fires, until: &recv}); result != nil {
-			return result
+	for _, started := range bf.goroutines {
+		// Every path checked for started runs its launch, so a loop holding the
+		// launch ran a pass, and its post statement runs unless a break skips it.
+		for _, fires := range bf.fireSets(recv.obj, token.NoPos, recv.at, started.stmt.Pos()) {
+			if result := bf.firstUnread(started, pathGoal{events: fires, until: &recv}); result != nil {
+				return result
+			}
 		}
 	}
 
@@ -480,32 +485,19 @@ func (bf *bareReceiveFacts) unreadAtWait(recv chanOp) types.Object {
 }
 
 // fireSets returns the fires that can leave obj made at until, one set per
-// way a path that starts at from gets there: every fire in between, and for
-// each assignment to obj in between, the fires after it plus the select
-// cases that skip it, since the assignment starts obj over.
-func (bf *bareReceiveFacts) fireSets(obj types.Object, from, until token.Pos) [][]token.Pos {
-	sets := [][]token.Pos{bf.firesBetween(obj, from, until)}
+// way a path that starts at from and runs ran gets there: every fire in
+// between, and for each assignment to obj in between, the fires after it plus
+// the select cases that skip it, since the assignment starts obj over.
+func (bf *bareReceiveFacts) fireSets(obj types.Object, from, until, ran token.Pos) [][]token.Pos {
+	sets := [][]token.Pos{bf.firesBetween(obj, from, until, ran)}
 
 	for _, change := range bf.reassigned[obj] {
 		if change.at > from && change.at < until {
-			sets = append(sets, append(bf.firesBetween(obj, change.at, until), bf.casesSkipping(change.start)...))
+			sets = append(sets, append(bf.firesBetween(obj, change.at, until, ran), bf.casesSkipping(change.start)...))
 		}
 	}
 
 	return sets
-}
-
-// unreadResult returns a local channel that a goroutine started in the test
-// sends on and that the body has not received from by the time wait.until
-// runs, on a path where none of wait.events made the channel it reads, or nil.
-func (bf *bareReceiveFacts) unreadResult(wait pathGoal) types.Object {
-	for _, started := range bf.goroutines {
-		if result := bf.firstUnread(started, wait); result != nil {
-			return result
-		}
-	}
-
-	return nil
 }
 
 // firstUnread returns the first channel started sends on, other than the one
@@ -573,7 +565,7 @@ func (bf *bareReceiveFacts) unreadLaterPass(result pendingResult, loop *ast.Bloc
 
 		post := bf.postEvents(point.body, readObj, wait.until.obj)
 
-		return slices.ContainsFunc(bf.fireSets(wait.until.obj, loop.Lbrace, point.pos), func(fires []token.Pos) bool {
+		return slices.ContainsFunc(bf.fireSets(wait.until.obj, loop.Lbrace, point.pos, goStmt.Pos()), func(fires []token.Pos) bool {
 			events := slices.Concat(fires, skipped, post)
 
 			return !bf.receivedBetween(result, goStmt.End(), pathGoal{events: events, until: passEnd})
@@ -610,11 +602,11 @@ func (bf *bareReceiveFacts) postEvents(body *ast.BlockStmt, readObj, fireObj typ
 	return events
 }
 
-// readOnNextPass reports whether every path from the start of a new pass of
-// loop, a for loop's condition or a channel range included, to wait.until
-// receives result.obj or runs one of wait.events, after a pass that ended at
-// point. A pass or post statement that gave a bound result's channel a new
-// value left the goroutine on the old one, so only wait.events count then.
+// readOnNextPass reports whether, after the pass ending at point, every path
+// from the next pass's start (a for condition or channel range included) to
+// wait.until receives result.obj or runs one of wait.events. A bound result
+// whose channel the pass or post statement replaced leaves the goroutine on
+// the old channel, so only wait.events count.
 func (bf *bareReceiveFacts) readOnNextPass(result pendingResult, loop *ast.BlockStmt, point nextPassPoint, wait pathGoal) bool {
 	if bf.replacedBefore(result, point.pos) || bf.replacedByPost(result, point.body) {
 		return bf.anyOnEveryPath(wait)
@@ -758,19 +750,21 @@ func innermostSpanning(bodies []*ast.BlockStmt, pos token.Pos) *ast.BlockStmt {
 	return innermost
 }
 
-// postSkipped reports whether pos sits in the post statement of a loop that
-// ends before until, on a path starting at from that leaves the loop without
-// running pos. Go runs the post only after a pass, so a break skips it, and so
-// does a condition that fails first unless from sits in the body, since that
-// path already started a pass.
-func (bf *bareReceiveFacts) postSkipped(pos, from, until token.Pos) bool {
+// postSkipped reports whether pos sits in the post statement of a loop ending
+// before until, on a path that leaves the loop without running pos. Go runs
+// the post only after a pass, so a break skips it, and so does a failing first
+// condition unless a position in ran sits in the body, as a pass already
+// started there.
+func (bf *bareReceiveFacts) postSkipped(pos, until token.Pos, ran ...token.Pos) bool {
 	// At most one post statement can hold pos, so map order does not matter.
 	for body, post := range bf.posts {
 		if !spans(post, pos) || until <= body.End() {
 			continue
 		}
 
-		return bf.canBreak(body) || (bf.mayNotRun[body] && !spans(body, from))
+		return bf.canBreak(body) || (bf.mayNotRun[body] && !slices.ContainsFunc(ran, func(started token.Pos) bool {
+			return spans(body, started)
+		}))
 	}
 
 	return false
@@ -802,7 +796,7 @@ type pendingResult struct {
 // runs one of goal.events, such as a case that never started the sender. A
 // path through an assignment to a bound channel needs the receive before it.
 func (bf *bareReceiveFacts) receivedBetween(result pendingResult, from token.Pos, goal pathGoal) bool {
-	events := slices.Concat(bf.readsBefore(result.obj, from, *goal.until), goal.events)
+	events := slices.Concat(bf.readsBefore(result, from, *goal.until), goal.events)
 	if !bf.anyOnEveryPath(pathGoal{events: events, until: goal.until}) {
 		return false
 	}
@@ -817,26 +811,44 @@ func (bf *bareReceiveFacts) receivedBetween(result pendingResult, from token.Pos
 			return false
 		}
 
-		reads := bf.readsBefore(result.obj, from, changed)
+		reads := bf.readsBefore(result, from, changed)
 		events := slices.Concat(reads, bf.casesSkipping(change.start), goal.events)
 
 		return !bf.anyOnEveryPath(pathGoal{events: events, until: goal.until})
 	})
 }
 
-// readsBefore returns where the body receives from obj after from and before
-// until runs. A receive in a loop's post statement that a path starting at
-// from can skip is left out.
-func (bf *bareReceiveFacts) readsBefore(obj types.Object, from token.Pos, until chanOp) []token.Pos {
+// readsBefore returns where the body receives from result.obj after from and
+// before until runs. A receive in a loop's post statement that a path starting
+// at from can skip is left out, and so is a channel range that misses result.
+func (bf *bareReceiveFacts) readsBefore(result pendingResult, from token.Pos, until chanOp) []token.Pos {
 	var reads []token.Pos
 
 	for _, recv := range bf.receives {
-		if recv.obj == obj && recv.at > from && recv.runsBefore(until) && !bf.postSkipped(recv.pos, from, until.at) {
+		if recv.obj != result.obj || recv.at <= from || !recv.runsBefore(until) {
+			continue
+		}
+
+		if !bf.postSkipped(recv.pos, until.at, from) && !bf.rangeMisses(recv, result) {
 			reads = append(reads, recv.pos)
 		}
 	}
 
 	return reads
+}
+
+// rangeMisses reports whether recv, a channel range's implicit receive,
+// misses result. Go evaluates the range expression once, so once the body
+// assigns the channel, a goroutine started in the body reports on a channel
+// the range does not read.
+func (bf *bareReceiveFacts) rangeMisses(recv chanOp, result pendingResult) bool {
+	if recv.ranged == nil || !spans(recv.ranged, result.launch.Pos()) {
+		return false
+	}
+
+	return slices.ContainsFunc(bf.reassigned[recv.obj], func(change reassignment) bool {
+		return spans(recv.ranged, change.start)
+	})
 }
 
 // anyOnEveryPath reports whether one of goal.events, sitting before
@@ -1262,13 +1274,20 @@ func firstCheckHolds(stmt *ast.ForStmt, info *types.Info) bool {
 	return value != nil && value.Kind() == constant.Bool && constant.BoolVal(value)
 }
 
-// initConstants returns the constant each variable an init assignment sets
-// starts with, leaving out any variable given a value that is not constant.
+// initConstants returns the constant each variable an = or := init statement
+// sets starts with, leaving out any variable given a value that is not
+// constant.
 func initConstants(init ast.Stmt, info *types.Info) map[types.Object]constant.Value {
 	values := map[types.Object]constant.Value{}
 
 	assign, isAssign := init.(*ast.AssignStmt)
 	if !isAssign || len(assign.Lhs) != len(assign.Rhs) {
+		return values
+	}
+
+	// x op= y means x = x op y, and the init statement does not show the value
+	// x held before it.
+	if assign.Tok != token.ASSIGN && assign.Tok != token.DEFINE {
 		return values
 	}
 
@@ -1294,7 +1313,11 @@ func constantWith(expr ast.Expr, values map[types.Object]constant.Value, info *t
 	case *ast.Ident:
 		return values[info.ObjectOf(typed)]
 	case *ast.BinaryExpr:
-		if !isComparison(typed.Op) {
+		// An interface comparison also checks dynamic types, which a constant
+		// does not carry: int 1 and float 1.0 match as constants but not as any.
+		// constant.Compare also panics on mismatched kinds, such as a bool and a
+		// string.
+		if !isComparison(typed.Op) || types.IsInterface(info.TypeOf(typed.X)) || types.IsInterface(info.TypeOf(typed.Y)) {
 			return nil
 		}
 

@@ -2063,3 +2063,75 @@ func TestPassesRangeReceiveBeforeNextPass(t *testing.T) {
 		pass++
 	}
 }
+
+// Flagged: a and b hold a bool and a string, so a == b is false and Go never
+// runs the post statement that reads done. The test waits on held with the
+// worker's result unread.
+func TestReportedInterfaceConditionSkipsPostReceive(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	var a, b any
+	for a, b = true, "ready"; a == b; <-done {
+	}
+	<-held // want `receive`
+}
+
+// Flagged: n starts at 2, so n += 1 leaves it at 3 and the condition fails
+// before the first pass. Go never runs the post statement that reads done, and
+// the test waits on held with the worker's result unread.
+func TestReportedCompoundInitSkipsPostReceive(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	n := 2
+	for n += 1; n == 1; <-done {
+	}
+	<-held // want `receive`
+}
+
+// Not flagged: the worker starts inside the body, so a path that started it
+// finished that pass and ran the post statement that sends on held before the
+// loop ended.
+func TestPassesPostSendAfterLaunchInBody(t *testing.T) {
+	held := make(chan bool, resultSlots)
+	srv := newFakeServer(func() {})
+	done := make(chan error, resultSlots)
+	for more := srv != nil; more; held <- true {
+		go func() {
+			done <- fetch(srv)
+		}()
+		more = false
+	}
+	<-held
+}
+
+// Flagged: Go evaluates the range expression once, so every pass reads the
+// channel done held when the loop started. The first pass hands the worker a
+// replacement, and the second pass reads the other buffered value and waits on
+// held with the worker's result unread.
+func TestReportedRangeKeepsLoopEntryChannel(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots+1)
+	done <- nil
+	done <- nil
+	var pass int
+	for range done {
+		if pass > 0 {
+			<-held // want `receive`
+			return
+		}
+		done = make(chan error, resultSlots)
+		go func(out chan<- error) {
+			out <- fetch(srv)
+		}(done)
+		pass++
+	}
+}
