@@ -43,3 +43,13 @@ func countReadyNow() int {
 
 	return counts["dispatch-ready"] // want `string literal "dispatch-ready" duplicates constant dispatchReady`
 }
+
+// countMadeNow reports: dispatchWorkers differs by build, yet it only sets
+// the capacity, and make returns the map[string]int its first argument names
+// in every build.
+func countMadeNow() int {
+	counts := make(map[string]int, dispatchWorkers)
+	counts["label-ready"]++ // want `string literal "label-ready" duplicates constant labelReady`
+
+	return len(counts)
+}
