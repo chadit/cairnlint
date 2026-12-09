@@ -25,6 +25,8 @@ func serve() error { return nil }
 
 func ping() {}
 
+func replaceChan(ch *chan error) { *ch = make(chan error) }
+
 // Flagged: fetch can fail before the server closes held, so the test hangs
 // with the error unread in done.
 func TestReportedHandlerFiresHeld(t *testing.T) {
@@ -3594,6 +3596,28 @@ func TestReportedResultSavedAfterIndirectWrite(t *testing.T) {
 	<-saved // want `save the channel done held at launch and select on it and saved`
 }
 
+// Not flagged: saved takes done before the write through ptr replaces it, so
+// the receive reads the channel the worker sends on.
+func TestPassesResultSavedBeforeIndirectWrite(t *testing.T) {
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) { out <- serve() }(done)
+	ptr := &done
+	saved := done
+	*ptr = make(chan error)
+	<-saved
+}
+
+// Flagged: ptr goes to replaceChan, so the analyzer cannot place the write
+// through it and cannot show that saved still holds the worker's channel.
+func TestReportedResultSavedAfterPointerPassedOn(t *testing.T) {
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) { out <- serve() }(done)
+	ptr := &done
+	replaceChan(ptr)
+	saved := done
+	<-saved // want `receive both in one select`
+}
+
 // The replacement has its own sender. Selecting it would read the wrong result.
 func TestReportedWaitWithReadyReplacement(t *testing.T) {
 	held := make(chan struct{})
@@ -3706,6 +3730,32 @@ func TestPassesCapturedCopyWrittenAfterWait(t *testing.T) {
 	result = nil
 }
 
+// Not flagged: result still holds done when the test receives from done, so
+// the worker's send through result lands on the channel the test reads.
+func TestPassesSourceReadWithCapturedCopyWrittenAfterWait(t *testing.T) {
+	done := make(chan error, resultSlots)
+	result := done
+	go func() {
+		result <- serve()
+	}()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	result = nil
+}
+
+// Flagged: the first pass gives result a new channel, so the second worker
+// sends on it while the test waits on done.
+func TestReportedSourceReadWithCapturedCopyRewrittenEachPass(t *testing.T) {
+	done := make(chan error, resultSlots)
+	result := done
+	for range 2 {
+		go func() { result <- serve() }()
+		<-done // want `goroutine that sends on result ends first; receive both in one select`
+		result = make(chan error, resultSlots)
+	}
+}
+
 // Not flagged: the read through result takes the worker's result before the
 // wait on held, and result holds done until the write after both.
 func TestPassesCapturedCopyReadBeforeOtherWait(t *testing.T) {
@@ -3797,6 +3847,26 @@ func TestReportedRangeOverReassignedCapturedCopy(t *testing.T) {
 		}
 		result = make(chan error, resultSlots)
 		go func() { result <- fetch(srv) }()
+		launched = true
+	}
+}
+
+// Flagged: the range reads done, but result takes a new channel inside the
+// body, so the worker sends on that one and the next pass waits on held.
+func TestReportedRangeOverSourceOfReassignedCapturedCopy(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots+1)
+	done <- nil
+	done <- nil
+	result := done
+	var launched bool
+	for range done {
+		if launched {
+			<-held // want `receive both in one select`
+			return
+		}
+		result = make(chan error, resultSlots)
+		go func() { result <- serve() }()
 		launched = true
 	}
 }

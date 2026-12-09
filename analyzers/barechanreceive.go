@@ -252,19 +252,25 @@ type localAliases struct {
 }
 
 // aliasScan gathers what localCopies needs in one walk of body. A write it
-// cannot place, through &x or inside a function literal, marks its variable
-// untracked. limits holds where each placeable write first takes effect.
+// cannot place, inside a function literal or through an address it cannot
+// follow, marks its variable untracked. limits holds where each placeable
+// write first takes effect. A pointer declared as &x and only dereferenced
+// keeps x tracked, so its writes in pointerWrites count as writes to x.
 type aliasScan struct {
-	info         *types.Info
-	body         *ast.BlockStmt
-	written      map[types.Object]bool
-	untracked    map[types.Object]bool
-	limits       map[types.Object]token.Pos
-	pointees     map[types.Object]types.Object
-	loops        []aliasLoop
-	pairs        []channelCopy
-	literalEnd   token.Pos
-	backwardGoto bool
+	info          *types.Info
+	body          *ast.BlockStmt
+	written       map[types.Object]bool
+	untracked     map[types.Object]bool
+	limits        map[types.Object]token.Pos
+	pointees      map[types.Object]types.Object
+	pointerWrites map[types.Object][]token.Pos
+	escaped       map[types.Object]bool
+	declaredAddrs map[*ast.UnaryExpr]bool
+	derefs        map[*ast.Ident]bool
+	loops         []aliasLoop
+	pairs         []channelCopy
+	literalEnd    token.Pos
+	backwardGoto  bool
 }
 
 // aliasLoop starts where an iteration can revisit code with a changed alias.
@@ -278,12 +284,16 @@ type aliasLoop struct {
 // it reads the source. A save needs an alias nothing writes.
 func localCopies(body *ast.BlockStmt, info *types.Info) localAliases {
 	scan := &aliasScan{
-		info:      info,
-		body:      body,
-		written:   map[types.Object]bool{},
-		untracked: map[types.Object]bool{},
-		limits:    map[types.Object]token.Pos{},
-		pointees:  map[types.Object]types.Object{},
+		info:          info,
+		body:          body,
+		written:       map[types.Object]bool{},
+		untracked:     map[types.Object]bool{},
+		limits:        map[types.Object]token.Pos{},
+		pointees:      map[types.Object]types.Object{},
+		pointerWrites: map[types.Object][]token.Pos{},
+		escaped:       map[types.Object]bool{},
+		declaredAddrs: map[*ast.UnaryExpr]bool{},
+		derefs:        map[*ast.Ident]bool{},
 	}
 
 	ast.Inspect(body, scan.visit)
@@ -291,8 +301,9 @@ func localCopies(body *ast.BlockStmt, info *types.Info) localAliases {
 	return scan.aliases()
 }
 
-// visit notes the writes, loops, and alias declarations at node. ast.Inspect
-// visits a loop before its contents, so loops holds every loop around a write.
+// visit notes the writes, loops, alias declarations, and pointer uses at
+// node. ast.Inspect visits a loop before its contents, so loops holds every
+// loop around a write.
 func (scan *aliasScan) visit(node ast.Node) bool {
 	switch typed := node.(type) {
 	case *ast.FuncLit:
@@ -308,8 +319,17 @@ func (scan *aliasScan) visit(node ast.Node) bool {
 			scan.loops = append(scan.loops, aliasLoop{body: typed.Body, start: typed.Body.Pos()})
 		}
 	case *ast.UnaryExpr:
-		if typed.Op == token.AND {
+		if typed.Op == token.AND && !scan.declaredAddrs[typed] {
 			scan.markWritten(typed.X, token.NoPos)
+		}
+	case *ast.StarExpr:
+		if ident, isIdent := ast.Unparen(typed.X).(*ast.Ident); isIdent {
+			scan.derefs[ident] = true
+		}
+	case *ast.Ident:
+		// ast.Inspect visits a *p before its p, so derefs already holds it.
+		if pointer := scan.info.Uses[typed]; scan.pointees[pointer] != nil && !scan.derefs[typed] {
+			scan.escaped[pointer] = true
 		}
 	}
 
@@ -349,12 +369,36 @@ func (scan *aliasScan) writeEffect(node ast.Node) token.Pos {
 // effect. A := records each variable it declares in Defs, so only a write to
 // an existing variable shows up in Uses.
 func (scan *aliasScan) markWritten(expr ast.Expr, effect token.Pos) {
+	if star, isStar := ast.Unparen(expr).(*ast.StarExpr); isStar {
+		scan.markPointerWrite(star, effect)
+
+		return
+	}
+
 	ident, isIdent := ast.Unparen(expr).(*ast.Ident)
 	if !isIdent || scan.info.Uses[ident] == nil {
 		return
 	}
 
-	obj := scan.info.Uses[ident]
+	scan.noteWrite(scan.info.Uses[ident], effect)
+}
+
+// markPointerWrite holds a write through a pointer declared as &x until
+// aliases knows whether every write through that pointer shows up in body.
+func (scan *aliasScan) markPointerWrite(star *ast.StarExpr, effect token.Pos) {
+	ident, isIdent := ast.Unparen(star.X).(*ast.Ident)
+	if !isIdent {
+		return
+	}
+
+	if pointer := scan.info.Uses[ident]; scan.pointees[pointer] != nil {
+		scan.pointerWrites[pointer] = append(scan.pointerWrites[pointer], effect)
+	}
+}
+
+// noteWrite records a write to obj taking effect at effect, or marks obj
+// untracked when effect is token.NoPos.
+func (scan *aliasScan) noteWrite(obj types.Object, effect token.Pos) {
 	scan.written[obj] = true
 
 	if !effect.IsValid() {
@@ -398,6 +442,22 @@ func (scan *aliasScan) recordAlias(target, value ast.Expr) {
 
 	if addr, isUnary := ast.Unparen(value).(*ast.UnaryExpr); isUnary && addr.Op == token.AND {
 		scan.pointees[alias] = scan.bodyChannel(addr.X)
+		scan.declaredAddrs[addr] = scan.pointees[alias] != nil
+	}
+}
+
+// placePointerWrites counts the writes through pointer as writes to pointee
+// when pointer is only dereferenced and never changes, since body then shows
+// every write it makes. Otherwise a write can come from code body never sees.
+func (scan *aliasScan) placePointerWrites(pointer, pointee types.Object) {
+	if scan.escaped[pointer] || scan.written[pointer] {
+		scan.untracked[pointee] = true
+
+		return
+	}
+
+	for _, effect := range scan.pointerWrites[pointer] {
+		scan.noteWrite(pointee, effect)
 	}
 }
 
@@ -430,6 +490,12 @@ func (scan *aliasScan) aliases() localAliases {
 		copies:   map[types.Object]channelCopy{},
 		saves:    map[types.Object]types.Object{},
 		pointers: map[types.Object]channelCopy{},
+	}
+
+	for pointer, pointee := range scan.pointees {
+		if pointee != nil {
+			scan.placePointerWrites(pointer, pointee)
+		}
 	}
 
 	for _, pair := range scan.pairs {
@@ -1034,7 +1100,7 @@ func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, wait pathGoal)
 		}
 
 		result := pendingResult{launch: started.stmt, obj: obj, bound: started.bound[obj]}
-		readsResult := (result.readBy(*wait.until) && !bf.replacedBefore(result, wait.until.at)) || bf.savesResult(wait.until.obj, result)
+		readsResult := (bf.readBy(result, *wait.until) && !bf.replacedBefore(result, wait.until.at)) || bf.savesResult(wait.until.obj, result)
 
 		if (!readsResult && bf.unreadSamePass(result, wait)) || bf.unreadNextPass(result, wait) {
 			return obj
@@ -1185,7 +1251,7 @@ func (bf *bareReceiveFacts) postEvents(body *ast.BlockStmt, result pendingResult
 	var events []token.Pos
 
 	for _, recv := range bf.receives {
-		if result.readBy(recv) && spans(post, recv.pos) {
+		if bf.readBy(result, recv) && spans(post, recv.pos) {
 			events = append(events, recv.pos)
 		}
 	}
@@ -1214,7 +1280,7 @@ func (bf *bareReceiveFacts) readOnNextPass(result pendingResult, point nextPassP
 		result.obj = bf.original(result.obj, point.pos)
 	}
 
-	if result.readBy(*wait.until) {
+	if bf.readBy(result, *wait.until) {
 		return true
 	}
 
@@ -1404,9 +1470,25 @@ type pendingResult struct {
 }
 
 // readBy matches either the channel source or the variable captured by the
-// worker. A new binding of that name can hold a different channel.
-func (result pendingResult) readBy(recv chanOp) bool {
-	return recv.obj == result.obj || (!result.priorBinding && recv.named == result.obj)
+// worker. A new binding of that name can hold a different channel. A captured
+// copy that holds its source whenever recv runs sends on that source.
+func (bf *bareReceiveFacts) readBy(result pendingResult, recv chanOp) bool {
+	if recv.obj == result.obj {
+		return true
+	}
+
+	if result.priorBinding {
+		return false
+	}
+
+	// A range receives again before each pass, so the copy has to hold
+	// through its body.
+	at := recv.at
+	if recv.ranged != nil {
+		at = recv.ranged.End()
+	}
+
+	return recv.named == result.obj || bf.original(result.obj, at) == recv.obj
 }
 
 // receivedBetween reports whether every select path to goal.until receives
@@ -1416,9 +1498,10 @@ func (result pendingResult) readBy(recv chanOp) bool {
 // or one from a variable that saved the channel.
 func (bf *bareReceiveFacts) receivedBetween(result pendingResult, from token.Pos, goal pathGoal) bool {
 	onSave := func(recv chanOp) bool { return bf.savesResult(recv.obj, result) }
+	onResult := func(recv chanOp) bool { return bf.readBy(result, recv) }
 	saved := bf.readsBefore(result, from, *goal.until, onSave)
 
-	events := slices.Concat(bf.readsBefore(result, from, *goal.until, result.readBy), saved, goal.events)
+	events := slices.Concat(bf.readsBefore(result, from, *goal.until, onResult), saved, goal.events)
 	if !bf.anyOnEveryPath(pathGoal{events: events, until: goal.until}) {
 		return false
 	}
@@ -1433,7 +1516,7 @@ func (bf *bareReceiveFacts) receivedBetween(result pendingResult, from token.Pos
 			return false
 		}
 
-		reads := bf.readsBefore(result, from, changed, result.readBy)
+		reads := bf.readsBefore(result, from, changed, onResult)
 		events := slices.Concat(reads, saved, bf.casesSkipping(change.start), goal.events)
 
 		return !bf.anyOnEveryPath(pathGoal{events: events, until: goal.until})
