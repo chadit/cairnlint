@@ -100,3 +100,15 @@ func both[A, B any](first A, second B, f func(A) A, g func(B) B) (A, B) {
 func bothReadyNow() {
 	both("dispatch-ready", dispatchWorkers, identity, identity) // want `string literal "dispatch-ready" duplicates constant dispatchReady`
 }
+
+// slicedReadyNow reports: a slice of name is a string whatever bound
+// dispatchWorkers gives it.
+func slicedReadyNow(name string) bool {
+	return name[dispatchWorkers:] == "label-ready" // want `string literal "label-ready" duplicates constant labelReady`
+}
+
+// slicedLabelReady keeps its literal: label is a Phase outside linux, and so
+// is any slice of it.
+func slicedLabelReady() bool {
+	return label[dispatchWorkers:] == "label-ready"
+}

@@ -25,3 +25,6 @@ type labelTally map[string]int
 type labelSink func(string)
 
 type labelNames []string
+
+// labelKeys is keyed by arrays of plain strings in linux builds.
+type labelKeys map[[1]string]int
