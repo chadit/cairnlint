@@ -612,22 +612,24 @@ The analyzer skips constants whose value depends on another package's constant
 (such as `runtime.GOOS`), a word-sized `uint` or `uintptr` value (such as
 `unsafe.Sizeof`), the `^` complement of another package's integer type, a value
 of another package's floating-point or complex type, whose precision can differ
-between builds, a `/` on a value of another package's type, since integer
-division truncates and float division does not, or the `len` or `cap` of an
-array.
+between builds, an integer value of another package's type that a float32
+cannot hold exactly, since another build may make it a float, a `/` on a value
+of another package's type, since integer division truncates and float division
+does not, or the `len` or `cap` of an array.
 
 Only untyped constants qualify when the type of the literal or its destination
 can change between builds. This includes parameter types, composite-literal
 elements and fields, promoted fields a key selects included, and map index
 keys. For assignments and `==` or `!=` comparisons, the analyzer also checks
-names used by the target or the other operand, and it checks an explicit
-conversion only by the type it converts to. It follows declared types,
+names used by the target or the other operand. It checks an explicit
+conversion only by the type it converts to, and a call to a non-generic
+function only by its callee and result type. It follows declared types,
 including the source type of a defined type. It treats imported aliases as
-build-dependent because it sees only one build of the dependency. For another
-package's functions, variables, and struct fields, it trusts that one build, so
-a dependency that declares one with a different string type in another build
-stays with the reviewer. A constant whose declared type or initializer names a
-build-dependent type is skipped.
+build-dependent because it sees only one build of the dependency. Another
+package's functions, variables, and struct fields are build-dependent when
+declared in a file whose name carries a platform suffix. One limited only by a
+`//go:build` line stays with the reviewer. A constant whose declared type or
+initializer names a build-dependent type is skipped.
 
 A generic call parameter inferred as an interface accepts only an untyped
 replacement. The same restriction applies when the callee's type or a name

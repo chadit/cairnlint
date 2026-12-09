@@ -285,7 +285,8 @@ func (dc *dupConstChecker) fixedNode(node ast.Node) bool {
 	}
 
 	if wordSized(dc.pass.TypesInfo.TypeOf(expr)) || arrayLength(dc.pass.TypesInfo, expr) ||
-		dc.importedComplement(expr) || dc.importedFloatOrComplex(expr) || dc.importedQuotient(expr) {
+		dc.importedComplement(expr) || dc.importedFloatOrComplex(expr) || dc.importedInexactInteger(expr) ||
+		dc.importedQuotient(expr) {
 		return false
 	}
 
@@ -334,6 +335,24 @@ func (dc *dupConstChecker) importedFloatOrComplex(expr ast.Expr) bool {
 	basic, isBasic := underlyingOf(typ).(*types.Basic)
 
 	return isBasic && basic.Info()&(types.IsFloat|types.IsComplex) != 0 && dc.importedDefinition(typ)
+}
+
+// importedInexactInteger reports whether expr is an integer constant, of a
+// type another package defines, that a float32 cannot hold. Another build may
+// make that type a float, which rounds the value, so dep.Count(16777217) is
+// 16777216 for a float32 Count. A value a float32 holds is exact at every
+// float precision.
+func (dc *dupConstChecker) importedInexactInteger(expr ast.Expr) bool {
+	typeAndValue := dc.pass.TypesInfo.Types[expr]
+	basic, isBasic := underlyingOf(typeAndValue.Type).(*types.Basic)
+
+	if typeAndValue.Value == nil || !isBasic || basic.Info()&types.IsInteger == 0 || !dc.importedDefinition(typeAndValue.Type) {
+		return false
+	}
+
+	_, exact := constant.Float32Val(typeAndValue.Value)
+
+	return !exact
 }
 
 // importedDefinition reports whether typ is a type another package defines,
@@ -909,9 +928,9 @@ func ownTypeParam(signature *types.Signature, typeParam *types.TypeParam) bool {
 }
 
 // narrowerValues maps each element value of composite literal node to whether
-// this package declares the literal's type, or the field the value fills, in a
-// file some build of the literal leaves out. That build can change the value's
-// type, so only an untyped constant surely fits. A defined type keeps its
+// the literal's type, or the field the value fills, comes from a file some
+// build of the literal leaves out (see buildsWith). That build can change the
+// value's type, so only an untyped constant fits. A defined type keeps its
 // source struct's fields, as type record labelRec does.
 func (dc *dupConstChecker) narrowerValues(node ast.Node) map[ast.Expr]bool {
 	lit, isLit := node.(*ast.CompositeLit)
@@ -1420,11 +1439,11 @@ func isTypedConst(named *types.Const) bool {
 	return !isUntyped(named.Type())
 }
 
-// sharedWith reports whether expr's own type, and every name expr reads that
-// this package declares, come from files in each build that compiles use's
-// file. A name or type declared in a file another build swaps out can differ
-// in that build. Names in a value index are skipped, since the index picks an
-// element without deciding its type.
+// sharedWith reports whether expr's own type, and every name expr reads, come
+// from files in each build that compiles use's file, another package's judged
+// by file name, the one build constraint export data keeps. A name declared in
+// a swapped-out file can differ elsewhere. A value index picks an element
+// without deciding its type, so its names are skipped.
 func (dc *dupConstChecker) sharedWith(expr ast.Expr, use token.Pos) bool {
 	return dc.typeBuildsWith(dc.pass.TypesInfo.TypeOf(expr), use) && dc.namesSharedWith(expr, use, make(map[*types.Var]bool))
 }
@@ -1455,13 +1474,15 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 
 			return false
 		case *ast.CallExpr:
-			// A conversion has the type it names, so string(label) is a string
-			// whatever label is in a given build.
-			if !dc.pass.TypesInfo.Types[typed.Fun].IsType() {
+			// The callee alone can decide the result type, so string(label)
+			// and fmt.Sprint(label) are strings whatever label is in a given
+			// build. The arguments are left unread then.
+			if !calleeDecidesType(dc.pass.TypesInfo, typed) {
 				return shared
 			}
 
-			shared = shared && dc.namesSharedWith(typed.Fun, use, traced)
+			shared = shared && dc.typeBuildsWith(dc.pass.TypesInfo.TypeOf(typed), use) &&
+				dc.namesSharedWith(typed.Fun, use, traced)
 
 			return false
 		case *ast.IndexExpr:
@@ -1483,14 +1504,29 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 	return shared
 }
 
+// calleeDecidesType reports whether call's result type comes from its callee
+// alone: a conversion's from the type it names, an ordinary function's from
+// its signature. A builtin such as min or append, or a generic function, takes
+// its result type from the arguments.
+func calleeDecidesType(info *types.Info, call *ast.CallExpr) bool {
+	if info.Types[call.Fun].IsType() {
+		return true
+	}
+
+	ident, _ := calleeIdent(call.Fun)
+	_, generic := info.Instances[ident]
+
+	return !info.Types[call.Fun].IsBuiltin() && !generic
+}
+
 // nameSharedWith reports whether ident's declaration, and the type it declares
-// ident with, build with use's file when this package declares it. A variable
-// declared without a type takes it from its initializer, so that expression's
-// names must build with use too. traced visits each variable once, since a
-// chain of them can repeat names.
+// ident with, build with use's file. Another package's declaration is judged
+// by its file name, the one build constraint export data keeps. A variable
+// declared without a type takes its type from its initializer, whose names
+// must build with use too. traced visits each variable once.
 func (dc *dupConstChecker) nameSharedWith(ident *ast.Ident, use token.Pos, traced map[*types.Var]bool) bool {
 	object := dc.pass.TypesInfo.ObjectOf(ident)
-	if object == nil || object.Pkg() != dc.pass.Pkg {
+	if object == nil || object.Pkg() == nil {
 		return true
 	}
 
@@ -1535,9 +1571,16 @@ func (dc *dupConstChecker) innermostFit(lit *ast.BasicLit, candidates []*types.C
 
 // buildsWith reports whether the file holding decl is in every build that
 // compiles the file holding use. A file under other constraints than use's
-// is missing from some of those builds.
+// is missing from some of those builds. Another package's file is judged by
+// its name, the one build constraint export data keeps, so only a platform
+// suffix there counts.
 func (dc *dupConstChecker) buildsWith(decl, use token.Pos) bool {
-	declKey := dc.constraints[dc.pass.Fset.File(decl)]
+	declFile := dc.pass.Fset.File(decl)
+
+	declKey, local := dc.constraints[declFile]
+	if !local {
+		return declFile == nil || !nameNamesPlatform(filepath.Base(declFile.Name()))
+	}
 
 	return declKey == "" || declKey == dc.constraints[dc.pass.Fset.File(use)]
 }
