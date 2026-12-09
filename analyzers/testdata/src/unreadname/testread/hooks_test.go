@@ -101,7 +101,7 @@ func Test386EndToEnd(t *testing.T) { t.Log("386") }
 
 func Benchmark115(b *testing.B) { b.ReportAllocs() }
 
-func FuzzX(f *testing.F) { f.Add("x") }
+func FuzzX(f *testing.F) { f.Skip("name recognition fixture") }
 
 func Example() {}
 
