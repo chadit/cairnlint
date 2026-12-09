@@ -61,3 +61,6 @@ type platformValuer interface{ Value() string }
 
 // platformEmbed is stringSource in linux builds.
 type platformEmbed = stringSource
+
+// platformValuerAlias is stringValuer in linux builds.
+type platformValuerAlias = stringValuer

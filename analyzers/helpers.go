@@ -54,7 +54,7 @@ const (
 	asFunc          = "As"
 )
 
-// Predeclared function names matched across multiple analyzers.
+// Several analyzers match these predeclared function names.
 const (
 	builtinAppend = "append"
 	builtinLen    = "len"

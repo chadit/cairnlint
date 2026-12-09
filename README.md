@@ -608,32 +608,39 @@ build lines can share constants. For files restricted by a platform suffix or
 cgo, the analyzer uses only constants that it can match to the same file or
 that are available in every build. A constant may refer to another constant
 in the package if that constant builds wherever the referring declaration does.
-The analyzer skips constants whose value depends on another package's constant
-(such as `runtime.GOOS`), a word-sized `uint` or `uintptr` value (such as
-`unsafe.Sizeof`), the `^` complement of another package's integer type, a value
-of another package's floating-point or complex type, whose precision can differ
-between builds, an integer value of another package's type that a float32
-cannot hold exactly, since another build may make it a float, a `/` on a value
-of another package's type, since integer division truncates and float division
-does not, a `+` on a value of another package's type, since another build can
-make that type a string, where `+` joins instead of adds, a `min` or `max` over
-another package's type, since strings order byte by byte, a conversion of a
-rune or other integer to another package's string type, since another build can
-make that type an integer, or the `len` or `cap` of an array.
+
+The analyzer skips constants whose value depends on any of the following.
+
+- Another package's constant, such as `runtime.GOOS`.
+- A word-sized `uint` or `uintptr` value, such as `unsafe.Sizeof`.
+- The `^` complement of another package's integer type.
+- A value of another package's floating-point or complex type, whose precision
+  can differ between builds.
+- An integer value of another package's type that `float32` cannot represent
+  exactly. Another build may make that type a floating-point type.
+- Division (`/`) on a value of another package's type. Integer division
+  truncates, but floating-point division does not.
+- The `+` operator on a value of another package's type. Another build may
+  make that type a string, in which case `+` concatenates strings.
+- A call to `min` or `max` on values of another package's type. Strings
+  compare byte by byte.
+- A conversion of a `rune` or other integer to another package's string type.
+  Another build may make that type an integer.
+- The `len` or `cap` of an array.
 
 Only untyped constants qualify when the type of the literal or its destination
 can change between builds. This includes parameter types, composite-literal
 elements and fields, promoted fields a key selects included, and map index
 keys. For assignments and `==` or `!=` comparisons, the analyzer also checks
 names used by the target or the other operand. For a selector there, it checks
-the receiver's type, even through a pointer, and the embedded fields the
-selector passes through. It checks an explicit conversion or a type assertion
-only by the type it names, and a `make` or `new` call only by its type
-argument. It checks any other call only by its callee and result type when the
-callee fixes that type: a non-generic function, or a generic one whose results
-name no type parameter the call leaves Go to infer. It follows declared types,
-including the source type of a defined type. It treats imported aliases as
-build-dependent because it sees only one build of the dependency. Another
+the receiver's type, even through a pointer, and the embedded fields and
+interfaces the selector passes through. It checks an explicit conversion or a
+type assertion only by the type it names, and a `make` or `new` call only by
+its type argument. It checks any other call only by its callee and result type
+when the callee fixes that type: a non-generic function, or a generic one whose
+results name no type parameter the call leaves Go to infer. It follows declared
+types, including the source type of a defined type. It treats imported aliases
+as build-dependent because it sees only one build of the dependency. Another
 package's functions, variables, and struct fields are build-dependent when
 declared in a file whose name carries a platform suffix. One limited only by a
 `//go:build` line stays with the reviewer. A constant whose declared type or

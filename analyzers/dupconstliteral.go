@@ -490,7 +490,8 @@ func (dc *dupConstChecker) layoutBuildsWith(typ types.Type, use token.Pos) bool 
 // constraintBuildsWith reports whether bound, each interface it embeds, and
 // each term of its unions have a layout that builds with use. The type set
 // alone drops the embedded names, so interface{ platformBatch } would read as
-// platformBatch's terms in this build only. Seen skips a repeated embedding.
+// platformBatch's terms in this build only. The seen map prevents repeated
+// visits to the same embedded constraint.
 func (dc *dupConstChecker) constraintBuildsWith(bound types.Type, use token.Pos, seen map[types.Type]bool) bool {
 	if seen[bound] {
 		return true
@@ -541,8 +542,9 @@ func (dc *dupConstChecker) everyTypeName(typ types.Type, keep func(*types.TypeNa
 	return true
 }
 
-// Imported aliases can resolve to different types across builds. Predeclared
-// aliases, such as any, have no package and are stable.
+// nameBuildsWith reports whether name builds wherever use does.
+// Imported aliases can resolve to different types across builds.
+// Predeclared aliases, such as any, have no package and are stable.
 func (dc *dupConstChecker) nameBuildsWith(name *types.TypeName, use token.Pos) bool {
 	if name.Pkg() == dc.pass.Pkg {
 		return dc.buildsWith(name.Pos(), use)
@@ -937,12 +939,11 @@ func (dc *dupConstChecker) typedCandidateLiteral(expr ast.Expr) bool {
 	return value != nil && value.Kind() == constant.String && slices.ContainsFunc(dc.byValue[constant.StringVal(value)], isTypedConst)
 }
 
-// varyingParamGroups includes every type argument of a parameter type whose
-// definition can change across builds. Go unifies an argument with that
-// definition, so buildItems[T] ties T to a []Mode only where it is []T. An
-// argument unused in this build can decide a literal's type elsewhere.
-// Interface and constraint methods an argument's type declares per build count
-// too.
+// varyingParamGroups returns the inference groups named by the type arguments
+// of each parameter type whose definition can change across builds. It skips
+// parameters that receive an untyped nil. It also includes groups named by
+// interface and constraint methods when an argument's method set can vary
+// across builds.
 func (dc *dupConstChecker) varyingParamGroups(call genericCall, groups inferenceGroups) map[int]bool {
 	var typeArgs []types.Type
 
@@ -1041,11 +1042,10 @@ func (dc *dupConstChecker) constraintMethodSignatures(call genericCall) []types.
 }
 
 // declaredMethodSignatures returns the signature of each method of iface that
-// typ declares in a file missing from some build of use, or reaches through an
-// embedded field another build can define as a different type. Go unifies
-// those methods with iface's, so in another build a different method can fix
-// the type parameters the signature names. An interface typ unifies the same
-// way, its methods declared where the interface that holds them is.
+// typ declares in a file some build of use leaves out, or reaches through an
+// embedded field or interface another build can define differently. Go
+// unifies those methods with iface's, so in that build another method can fix
+// the type parameters the signature names.
 func (dc *dupConstChecker) declaredMethodSignatures(iface *types.Interface, typ types.Type, use token.Pos) []types.Type {
 	var signatures []types.Type
 
@@ -1211,8 +1211,9 @@ func (walk *deciderWalk) args(args []paramArg) {
 	}
 }
 
-// groupsNamed returns each group that typ names a member of, once. Typ is a
-// callee parameter type, so the type parameters it names are the callee's.
+// groupsNamed returns each group that typ names a member of, once.
+// Callers take typ from the callee's signature or its type parameters'
+// constraints, so the type parameters it names are the callee's.
 func groupsNamed(typ types.Type, groups inferenceGroups) []int {
 	var named []int
 
@@ -1240,7 +1241,6 @@ type inferenceGroups map[inferredParam]int
 // calleeOwner marks an inferredParam the callee itself declares.
 const calleeOwner = -1
 
-// ownedBy tags each of typeParams with owner.
 func ownedBy(owner int, typeParams []*types.TypeParam) []inferredParam {
 	owned := make([]inferredParam, 0, len(typeParams))
 	for _, typeParam := range typeParams {
@@ -1495,7 +1495,6 @@ func interfaceComponents(iface *types.Interface) []types.Type {
 	return components
 }
 
-// termTypes returns the type of each term in union.
 func termTypes(union *types.Union) []types.Type {
 	terms := make([]types.Type, 0, union.Len())
 	for term := range union.Terms() {
@@ -1505,7 +1504,6 @@ func termTypes(union *types.Union) []types.Type {
 	return terms
 }
 
-// varTypes returns the type of each variable in vars.
 func varTypes(vars iter.Seq[*types.Var]) []types.Type {
 	var typesOf []types.Type
 	for variable := range vars {
@@ -1515,7 +1513,6 @@ func varTypes(vars iter.Seq[*types.Var]) []types.Type {
 	return typesOf
 }
 
-// caseValues returns the values every case clause of switchStmt lists.
 func caseValues(switchStmt *ast.SwitchStmt) []ast.Expr {
 	var values []ast.Expr
 
@@ -1730,14 +1727,16 @@ type typeTerm struct {
 	tilde bool
 }
 
-// A bound may require strict comparability even when it lists no type terms.
+// typeSet tracks a bound's terms and strict comparability separately
+// because a bound can require comparability without listing any terms.
 type typeSet struct {
 	terms      []typeTerm
 	restricted bool
 	comparable bool
 }
 
-// Cache by unaliased type so a shared constraint is expanded once per walk.
+// typeSetOf caches each set by its unaliased type so a shared constraint
+// is expanded only once per walk.
 func typeSetOf(bound types.Type, memo map[types.Type]typeSet) typeSet {
 	key := types.Unalias(bound)
 	if set, seen := memo[key]; seen {
@@ -1750,8 +1749,9 @@ func typeSetOf(bound types.Type, memo map[types.Type]typeSet) typeSet {
 	return set
 }
 
-// Embedded elements intersect. A bound without explicit terms can still
-// require comparability through another interface.
+// buildTypeSet intersects the type sets of embedded interface elements.
+// A bound without explicit terms can still require comparability through
+// another interface.
 func buildTypeSet(bound types.Type, memo map[types.Type]typeSet) typeSet {
 	if union, isUnion := bound.(*types.Union); isUnion {
 		return unionSet(union, memo)
@@ -1774,7 +1774,8 @@ func buildTypeSet(bound types.Type, memo map[types.Type]typeSet) typeSet {
 	return set
 }
 
-// A plain union term may be an interface whose terms overlap other members.
+// unionSet expands interface terms before merging them because their
+// members can overlap other terms in the union.
 func unionSet(union *types.Union, memo map[types.Type]typeSet) typeSet {
 	var terms []typeTerm
 
@@ -1798,7 +1799,8 @@ func unionSet(union *types.Union, memo map[types.Type]typeSet) typeSet {
 	return typeSet{terms: terms, restricted: true}
 }
 
-// Keep union terms disjoint so repeated embeddings cannot multiply their size.
+// includeTerm keeps union terms disjoint so repeated embeddings cannot
+// duplicate terms.
 func includeTerm(terms []typeTerm, member typeTerm) []typeTerm {
 	overlaps := func(existing typeTerm) bool { return termsOverlap(existing, member) }
 	if member.tilde {
@@ -1812,8 +1814,8 @@ func includeTerm(terms []typeTerm, member typeTerm) []typeTerm {
 	return append(terms, member)
 }
 
-// Embedded constraints intersect. Clone the terms before filtering because
-// another embedding may reuse the unfiltered slice from the cache.
+// intersect returns the types both sets admit. It clones the terms before
+// filtering because another embedding may reuse the cached slice.
 func (set typeSet) intersect(other typeSet) typeSet {
 	comparableOnly := set.comparable || other.comparable
 
@@ -2096,11 +2098,11 @@ func isIdentNamed(expr ast.Expr, name string) bool {
 	return isIdent && ident.Name == name
 }
 
-// replacementContext holds what a literal is matched against. source is the
-// assignment target or comparison operand it takes a type from, conversion
-// is an expected conversion type, deciders are a callee or fellow operands
-// that can refuse a typed constant in another build, and untypedOnly limits
-// the match to untyped constants.
+// replacementContext holds what a literal is matched against. The source
+// field holds the expression typeSources found to determine the literal's
+// type, if any. A conversion gives the expected conversion type, deciders
+// are a callee or fellow operands that can refuse a typed constant in
+// another build, and untypedOnly limits the match to untyped constants.
 type replacementContext struct {
 	source      ast.Expr
 	conversion  types.Type
@@ -2463,7 +2465,9 @@ func (dc *dupConstChecker) embeddedPathSharedWith(sel *ast.SelectorExpr, use tok
 
 // embeddedFieldsBuildWith reports whether each embedded field that index path
 // passes through from holder has a layout that builds with use. The last index
-// names the field or method reached, which the caller judges, so it is skipped.
+// names the field or method reached, which the caller judges. An interface
+// indexes its whole method set there, so methodSourcesBuildWith follows the
+// interfaces it embeds.
 func (dc *dupConstChecker) embeddedFieldsBuildWith(holder types.Type, path []int, use token.Pos) bool {
 	for _, index := range path[:len(path)-1] {
 		fields, isStruct := underlyingOf(pointee(holder)).(*types.Struct)
@@ -2473,6 +2477,30 @@ func (dc *dupConstChecker) embeddedFieldsBuildWith(holder types.Type, path []int
 
 		holder = pointee(fields.Field(index).Type())
 		if !dc.layoutBuildsWith(holder, use) {
+			return false
+		}
+	}
+
+	iface, isInterface := underlyingOf(holder).(*types.Interface)
+
+	return !isInterface || dc.methodSourcesBuildWith(iface, iface.Method(path[len(path)-1]), use)
+}
+
+// methodSourcesBuildWith reports whether each interface iface embeds that
+// supplies method, and each one those embed in turn, has a layout that builds
+// with use. interface{ platformValuerAlias } takes Value from whichever shared
+// interface each build aliases, so Value can return a string in one build and
+// a Phase in another.
+func (dc *dupConstChecker) methodSourcesBuildWith(iface *types.Interface, method *types.Func, use token.Pos) bool {
+	for embedded := range iface.EmbeddedTypes() {
+		inner, isInterface := underlyingOf(embedded).(*types.Interface)
+		supplied, _, _ := types.LookupFieldOrMethod(embedded, false, method.Pkg(), method.Name())
+
+		if !isInterface || supplied == nil {
+			continue
+		}
+
+		if !dc.layoutBuildsWith(embedded, use) || !dc.methodSourcesBuildWith(inner, method, use) {
 			return false
 		}
 	}
@@ -2557,11 +2585,10 @@ func (dc *dupConstChecker) innermostFit(lit *ast.BasicLit, candidates []*types.C
 	return nil
 }
 
-// buildsWith reports whether the file holding decl is in every build that
-// compiles the file holding use. A file under other constraints than use's
-// is missing from some of those builds. Another package's file is judged by
-// its name, the one build constraint export data keeps, so only a platform
-// suffix there counts.
+// buildsWith conservatively accepts a local declaration only if its file
+// is unconstrained or shares the use's constraint key. It rejects other
+// pairs because it does not check whether one build constraint implies
+// another. For other packages it checks only the file name's platform suffix.
 func (dc *dupConstChecker) buildsWith(decl, use token.Pos) bool {
 	declFile := dc.pass.Fset.File(decl)
 

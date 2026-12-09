@@ -62,3 +62,6 @@ type platformValuer interface{ Value() Phase }
 
 // platformEmbed is phaseSource outside linux.
 type platformEmbed = phaseSource
+
+// platformValuerAlias is phaseValuer outside linux.
+type platformValuerAlias = phaseValuer
