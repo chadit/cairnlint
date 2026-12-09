@@ -622,10 +622,12 @@ elements and fields, promoted fields a key selects included, and map index
 keys. For assignments and `==` or `!=` comparisons, the analyzer also checks
 names used by the target or the other operand, and it checks an explicit
 conversion only by the type it converts to. It follows declared types,
-including the source type of a defined type. It treats imported aliases and
-imported functions as build-dependent because it sees only one build of the
-dependency, and another build can change a function's parameter types. A constant
-whose declared type or initializer names a build-dependent type is skipped.
+including the source type of a defined type. It treats imported aliases as
+build-dependent because it sees only one build of the dependency. For another
+package's functions, variables, and struct fields, it trusts that one build, so
+a dependency that declares one with a different string type in another build
+stays with the reviewer. A constant whose declared type or initializer names a
+build-dependent type is skipped.
 
 A generic call parameter inferred as an interface accepts only an untyped
 replacement. The same restriction applies when the callee's type or a name

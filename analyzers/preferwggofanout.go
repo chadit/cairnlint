@@ -298,7 +298,7 @@ func countExprString(expr ast.Expr, info *types.Info) string {
 
 	case *ast.CallExpr:
 		ident, isIdent := node.Fun.(*ast.Ident)
-		if !isIdent || ident.Name != "len" || len(node.Args) != 1 {
+		if !isIdent || ident.Name != builtinLen || len(node.Args) != 1 {
 			return ""
 		}
 

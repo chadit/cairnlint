@@ -29,12 +29,6 @@ func pendingWord() dep.Word {
 	return "word-pending" // want `string literal "word-pending" duplicates constant wordPending`
 }
 
-// emitWordName keeps its literal: outside linux, dep.Emit takes a dep.Word,
-// which wordName cannot fill.
-func emitWordName() {
-	dep.Emit("word-name")
-}
-
 func emitWordPending() {
 	dep.Emit("word-pending") // want `string literal "word-pending" duplicates constant wordPending`
 }
