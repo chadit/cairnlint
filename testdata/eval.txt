@@ -208,6 +208,7 @@ flag dupconstliteral/derived.go:24 dupconstliteral
 flag dupconstliteral/derived.go:28 dupconstliteral
 flag dupconstliteral/dispatch.go:101 dupconstliteral
 flag dupconstliteral/dispatch.go:107 dupconstliteral
+flag dupconstliteral/dispatch.go:119 dupconstliteral
 flag dupconstliteral/dispatch.go:12 dupconstliteral
 flag dupconstliteral/dispatch.go:21 dupconstliteral
 flag dupconstliteral/dispatch.go:30 agentstubbody
@@ -256,8 +257,10 @@ flag dupconstliteral/label.go:212 dupconstliteral
 flag dupconstliteral/label.go:226 dupconstliteral
 flag dupconstliteral/label.go:233 dupconstliteral
 flag dupconstliteral/label.go:239 dupconstliteral
-flag dupconstliteral/label.go:250 dupconstliteral
+flag dupconstliteral/label.go:245 dupconstliteral
+flag dupconstliteral/label.go:256 dupconstliteral
 flag dupconstliteral/label.go:26 dupconstliteral
+flag dupconstliteral/label.go:285 dupconstliteral
 flag dupconstliteral/label.go:42 dupconstliteral
 flag dupconstliteral/label.go:55 dupconstliteral
 flag dupconstliteral/label.go:73 dupconstliteral
@@ -829,7 +832,8 @@ quiet dupconstliteral/label.go:179 dupconstliteral
 quiet dupconstliteral/label.go:183 dupconstliteral
 quiet dupconstliteral/label.go:196 dupconstliteral
 quiet dupconstliteral/label.go:208 dupconstliteral
-quiet dupconstliteral/label.go:262 dupconstliteral
+quiet dupconstliteral/label.go:268 dupconstliteral
+quiet dupconstliteral/label.go:277 dupconstliteral
 quiet dupconstliteral/note.go:76 dupconstliteral
 quiet dupconstliteral/note.go:94 dupconstliteral
 quiet dupconstliteral/emit.go:36 dupconstliteral

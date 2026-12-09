@@ -1917,16 +1917,19 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 			shared = shared && dc.namesSharedWith(typed.Type, use, traced)
 
 			return false
-		case *ast.CompositeLit:
-			// A composite literal that writes its type out has that type, so
-			// map[string]int{"seen": workers} stays keyed by string whatever
-			// workers is. Elements can set a [...]T's length, but no slot's
-			// type depends on it.
-			if typed.Type == nil {
+		case *ast.CompositeLit, *ast.TypeAssertExpr:
+			// A literal or assertion that writes its type out has that type,
+			// so map[string]int{"seen": workers} stays keyed by string and
+			// platformValue.(string) is a string whatever workers and
+			// platformValue are. Elements can set a [...]T's length, but no
+			// slot's type depends on it. A type switch guard writes no type
+			// and holds no value to compare.
+			written := writtenType(typed)
+			if written == nil {
 				return shared
 			}
 
-			shared = shared && dc.namesSharedWith(typed.Type, use, traced)
+			shared = shared && dc.namesSharedWith(written, use, traced)
 
 			return false
 		case *ast.SelectorExpr:
@@ -1952,7 +1955,7 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 				dc.namesSharedWith(typed.Fun, use, traced)
 
 			return false
-		case *ast.IndexExpr, *ast.SliceExpr:
+		case *ast.IndexExpr, *ast.SliceExpr, *ast.UnaryExpr:
 			operand := decidingOperand(dc.pass.TypesInfo, typed)
 			if operand == nil {
 				return shared
@@ -1970,11 +1973,11 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 	return shared
 }
 
-// decidingOperand returns the operand whose type alone decides an index or
-// slice expression's, or nil for a type index, which instantiates a generic
-// and does decide it. A value index only picks an element, so groups[0][0]
-// needs groups[0]'s layout as well as groups'. A slice bound such as
-// dispatchWorkers in name[dispatchWorkers:] cannot change the type either.
+// decidingOperand returns the operand whose type alone decides an index,
+// slice, or receive expression's, or nil for a type index, which instantiates
+// a generic and does decide it. A value index, slice bound, or receive cannot
+// change the type, so only the operand's layout matters. Any other unary
+// operator is nil, since its walk reads its operand.
 func decidingOperand(info *types.Info, node ast.Node) ast.Expr {
 	switch typed := node.(type) {
 	case *ast.IndexExpr:
@@ -1985,6 +1988,24 @@ func decidingOperand(info *types.Info, node ast.Node) ast.Expr {
 		return typed.X
 	case *ast.SliceExpr:
 		return typed.X
+	case *ast.UnaryExpr:
+		if typed.Op == token.ARROW {
+			return typed.X
+		}
+	}
+
+	return nil
+}
+
+// writtenType returns the type a composite literal or type assertion writes
+// out, or nil when the literal leaves it implied or the assertion is a type
+// switch guard.
+func writtenType(node ast.Node) ast.Expr {
+	switch typed := node.(type) {
+	case *ast.CompositeLit:
+		return typed.Type
+	case *ast.TypeAssertExpr:
+		return typed.Type
 	}
 
 	return nil
@@ -2006,9 +2027,10 @@ func calleeDecidesType(info *types.Info, call *ast.CallExpr) bool {
 
 // genericResult reports whether call instantiates a generic function whose
 // declared results name a type parameter, which the type arguments then fill,
-// as slices.Max's E is.
+// as slices.Max's E is. A call that writes every type argument out fixes its
+// result in the callee, so convert[int, string](v) is a string whatever v is.
 func genericResult(info *types.Info, call *ast.CallExpr) bool {
-	ident, _ := calleeIdent(call.Fun)
+	ident, explicit := calleeIdent(call.Fun)
 	if _, generic := info.Instances[ident]; !generic {
 		return false
 	}
@@ -2018,7 +2040,12 @@ func genericResult(info *types.Info, call *ast.CallExpr) bool {
 		return true
 	}
 
-	return slices.ContainsFunc(varTypes(declared.Origin().Signature().Results().Variables()), func(result types.Type) bool {
+	signature := declared.Origin().Signature()
+	if explicit == signature.TypeParams().Len() {
+		return false
+	}
+
+	return slices.ContainsFunc(varTypes(signature.Results().Variables()), func(result types.Type) bool {
 		return len(typeParamsIn(result)) > 0
 	})
 }

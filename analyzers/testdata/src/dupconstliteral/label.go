@@ -233,6 +233,12 @@ func convertedReady() bool {
 	return string(label) == "label-ready" // want `string literal "label-ready" duplicates constant labelReady`
 }
 
+// assertedReady reports: platformValue.(string) is a string in every build,
+// whatever type each build declares for platformValue.
+func assertedReady() bool {
+	return platformValue.(string) == "label-ready" // want `string literal "label-ready" duplicates constant labelReady`
+}
+
 // sprintedReady reports: fmt.Sprint returns a string in every build, whatever
 // label is.
 func sprintedReady() bool {
@@ -260,4 +266,21 @@ func maxReady() bool {
 // labelReady cannot fill.
 func keysReady() labelKeys {
 	return labelKeys{{"label-ready"}: 1}
+}
+
+// labelInputs holds one labelStream per input.
+var labelInputs []labelStream
+
+// receivedReady keeps its literal: outside linux, labelInputs[0] carries
+// Phases, which labelReady cannot match.
+func receivedReady() bool {
+	return <-labelInputs[0] == "label-ready"
+}
+
+// readyInputs carries plain strings in every build.
+var readyInputs []chan string
+
+// receivedReadyNow reports: readyInputs[0] carries strings in every build.
+func receivedReadyNow() bool {
+	return <-readyInputs[0] == "label-ready" // want `string literal "label-ready" duplicates constant labelReady`
 }
