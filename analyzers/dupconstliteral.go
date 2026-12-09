@@ -425,7 +425,7 @@ func arrayLength(info *types.Info, expr ast.Expr) bool {
 		return false
 	}
 
-	if !isIdentNamed(call.Fun, "len") && !isIdentNamed(call.Fun, "cap") {
+	if !isIdentNamed(call.Fun, builtinLen) && !isIdentNamed(call.Fun, "cap") {
 		return false
 	}
 
@@ -568,9 +568,11 @@ func usesCgo(file *ast.File) bool {
 // reads every file as a bare package clause, so MatchFile turns a file down
 // only for its name, and go/build keeps the list of suffixes current.
 func nameNamesPlatform(name string) bool {
+	const unknownPlatform = "none"
+
 	noPlatform := build.Context{
-		GOOS:   "none",
-		GOARCH: "none",
+		GOOS:   unknownPlatform,
+		GOARCH: unknownPlatform,
 		OpenFile: func(string) (io.ReadCloser, error) {
 			return io.NopCloser(strings.NewReader("package p\n")), nil
 		},
@@ -706,7 +708,7 @@ func flattenedResults(funcType *ast.FuncType) []ast.Expr {
 // type and the slice's element type decide what fits there. A spread append
 // is left to conversionTarget.
 func collectionSources(info *types.Info, call *ast.CallExpr) map[ast.Expr]ast.Expr {
-	elementwise := isIdentNamed(call.Fun, "delete") || (isIdentNamed(call.Fun, "append") && !call.Ellipsis.IsValid())
+	elementwise := isIdentNamed(call.Fun, "delete") || (isIdentNamed(call.Fun, builtinAppend) && !call.Ellipsis.IsValid())
 	if !elementwise || len(call.Args) < 2 || !info.Types[call.Fun].IsBuiltin() {
 		return nil
 	}
@@ -842,11 +844,11 @@ func conversionTarget(info *types.Info, node ast.Node) types.Type {
 // and ignore its methods. Without the spread, append's element type decides,
 // so a []string would turn down a constant of a named string type.
 func takesAnyString(call *ast.CallExpr) bool {
-	if isIdentNamed(call.Fun, "append") {
+	if isIdentNamed(call.Fun, builtinAppend) {
 		return call.Ellipsis.IsValid()
 	}
 
-	return slices.ContainsFunc([]string{"copy", "len", "print", "println"}, func(name string) bool {
+	return slices.ContainsFunc([]string{"copy", builtinLen, "print", "println"}, func(name string) bool {
 		return isIdentNamed(call.Fun, name)
 	})
 }
@@ -1484,20 +1486,12 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 // nameSharedWith reports whether ident's declaration, and the type it declares
 // ident with, build with use's file when this package declares it. A variable
 // declared without a type takes it from its initializer, so that expression's
-// names must build with use too. Another package's function never counts as
-// shared, since the pass sees one build of it and another build can give it
-// other parameter types. traced visits each variable once, since a chain of
-// them can repeat names.
+// names must build with use too. traced visits each variable once, since a
+// chain of them can repeat names.
 func (dc *dupConstChecker) nameSharedWith(ident *ast.Ident, use token.Pos, traced map[*types.Var]bool) bool {
 	object := dc.pass.TypesInfo.ObjectOf(ident)
-	if object == nil || object.Pkg() == nil {
+	if object == nil || object.Pkg() != dc.pass.Pkg {
 		return true
-	}
-
-	if object.Pkg() != dc.pass.Pkg {
-		_, isFunc := object.(*types.Func)
-
-		return !isFunc
 	}
 
 	if !dc.buildsWith(object.Pos(), use) || !dc.typeBuildsWith(object.Type(), use) {
