@@ -34,3 +34,12 @@ func fillList[S ~[]E, E any](items S, value E) {}
 func fillReady() {
 	fillList(labelList, "label-ready")
 }
+
+// countReadyNow reports: dispatchWorkers differs by build, yet it only fills
+// a value of a literal that writes out map[string]int, so counts takes string
+// keys in every build.
+func countReadyNow() int {
+	counts := map[string]int{"seen": dispatchWorkers}
+
+	return counts["dispatch-ready"] // want `string literal "dispatch-ready" duplicates constant dispatchReady`
+}

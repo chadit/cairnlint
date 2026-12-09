@@ -1440,6 +1440,18 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 			shared = shared && dc.namesSharedWith(typed.Type, use, traced)
 
 			return false
+		case *ast.CompositeLit:
+			// A composite literal that writes its type out has that type, so
+			// map[string]int{"seen": workers} stays keyed by string whatever
+			// workers is. Elements can set a [...]T's length, but no slot's
+			// type depends on it.
+			if typed.Type == nil {
+				return shared
+			}
+
+			shared = shared && dc.namesSharedWith(typed.Type, use, traced)
+
+			return false
 		case *ast.IndexExpr:
 			// A value index only picks an element, and the container alone
 			// decides its type. A type index instantiates a generic and does
