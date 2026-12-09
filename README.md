@@ -611,8 +611,8 @@ in the package if that constant builds wherever the referring declaration does.
 The analyzer skips constants whose value depends on another package's constant
 (such as `runtime.GOOS`), a word-sized `uint` or `uintptr` value (such as
 `unsafe.Sizeof`), the `^` complement of another package's integer type, a value
-of another package's floating-point type, whose precision can differ between
-builds, or the `len` or `cap` of an array.
+of another package's floating-point or complex type, whose precision can differ
+between builds, or the `len` or `cap` of an array.
 
 Only untyped constants qualify when the type of the literal or its destination
 can change between builds. This includes parameter types, composite-literal

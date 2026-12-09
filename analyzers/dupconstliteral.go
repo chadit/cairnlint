@@ -285,7 +285,7 @@ func (dc *dupConstChecker) fixedNode(node ast.Node) bool {
 	}
 
 	if wordSized(dc.pass.TypesInfo.TypeOf(expr)) || arrayLength(dc.pass.TypesInfo, expr) ||
-		dc.importedComplement(expr) || dc.importedFloat(expr) {
+		dc.importedComplement(expr) || dc.importedFloatOrComplex(expr) {
 		return false
 	}
 
@@ -315,15 +315,16 @@ func (dc *dupConstChecker) importedComplement(expr ast.Expr) bool {
 	return isUnary && unary.Op == token.XOR && dc.importedDefinition(dc.pass.TypesInfo.TypeOf(unary.X))
 }
 
-// importedFloat reports whether expr has a floating-point type that another
-// package defines. Go rounds a typed float constant to its type's precision,
-// so dep.Real(16777217) is 16777216 for a float32 Real and 16777217 for a
-// float64 one.
-func (dc *dupConstChecker) importedFloat(expr ast.Expr) bool {
+// importedFloatOrComplex reports whether expr has a floating-point or complex
+// type that another package defines. Go rounds a typed float constant to its
+// type's precision, and a typed complex constant's parts to float32 for
+// complex64 or float64 for complex128. So dep.Real(16777217) is 16777216 for a
+// float32 Real and 16777217 for a float64 one.
+func (dc *dupConstChecker) importedFloatOrComplex(expr ast.Expr) bool {
 	typ := dc.pass.TypesInfo.TypeOf(expr)
 	basic, isBasic := underlyingOf(typ).(*types.Basic)
 
-	return isBasic && basic.Info()&types.IsFloat != 0 && dc.importedDefinition(typ)
+	return isBasic && basic.Info()&(types.IsFloat|types.IsComplex) != 0 && dc.importedDefinition(typ)
 }
 
 // importedDefinition reports whether typ is a type another package defines,
