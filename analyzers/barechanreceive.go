@@ -919,13 +919,12 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	// before code at firesAt.
 	writeRunsFirst := func(writtenAt, firesAt token.Pos) bool {
 		// Go evaluates every case operand and then runs only the picked case, so
-		// a write in one case never runs ahead of other code in that select.
-		if slices.ContainsFunc(selects, func(sel *ast.SelectStmt) bool {
-			picked := pickedCase(sel, writtenAt)
-
-			return picked >= 0 && spans(sel, firesAt) && pickedCase(sel, firesAt) != picked
-		}) {
-			return false
+		// within one pass a write in one case never runs ahead of other code in
+		// that select. A loop that brings the select back after the write's case
+		// runs that write ahead of the whole select on the later pass, whatever
+		// the source order.
+		if sel, picked := siblingCases(selects, writtenAt, firesAt); sel != nil {
+			return bf.revisitsSelect(lit.Body, sel, picked)
 		}
 
 		// Go runs a deferred literal as its function returns, in the reverse
@@ -1244,13 +1243,17 @@ func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, wait pathGoal)
 	return nil
 }
 
-// savesResult reports whether the copy recv reads and the worker took the same
-// channel from result.obj. A write between the copy and the launch can split
-// them. A captured worker reads result.obj when it sends, so a write before
-// recv can also move that send off the copy.
+// savesResult reports whether recv and the worker use one channel when one
+// side uses a save of the other's variable. For a copy recv reads, a write
+// between the copy and the launch splits them, as can a write before recv for
+// a captured worker. For a copy the worker sends on, a write to recv.obj after
+// the save does.
 func (bf *bareReceiveFacts) savesResult(recv chanOp, result pendingResult) bool {
-	source, isSave := bf.saves[recv.obj]
+	if source, isSave := bf.saves[result.obj]; isSave && source == recv.obj {
+		return bf.keepsValue(source, result.obj.Pos(), recv.heldUntil())
+	}
 
+	source, isSave := bf.saves[recv.obj]
 	if !isSave || source != result.obj {
 		return false
 	}
@@ -1260,7 +1263,13 @@ func (bf *bareReceiveFacts) savesResult(recv chanOp, result pendingResult) bool 
 		until = max(until, recv.heldUntil())
 	}
 
-	// A loop entered between the two snapshots may have run an earlier pass.
+	return bf.keepsValue(source, from, until)
+}
+
+// keepsValue reports whether source holds one channel between from and until:
+// no path assigns it in that span, and no loop entered in that span reassigns
+// it, since that loop may have run an earlier pass.
+func (bf *bareReceiveFacts) keepsValue(source types.Object, from, until token.Pos) bool {
 	return !bf.assignedBetween(source, from, until) && !slices.ContainsFunc(bf.loopBodies, func(loop *ast.BlockStmt) bool {
 		return !spans(loop, from) && spans(loop, until) && slices.ContainsFunc(bf.reassigned[source], func(change reassignment) bool {
 			return spans(loop, change.start) || (bf.posts[loop] != nil && spans(bf.posts[loop], change.start))
@@ -2285,6 +2294,90 @@ func selectsIn(body *ast.BlockStmt) []*ast.SelectStmt {
 	})
 
 	return selects
+}
+
+// siblingCases returns the select among selects that holds writtenAt and
+// firesAt in different cases, with the index of the case holding writtenAt,
+// or nil when no select splits them that way.
+func siblingCases(selects []*ast.SelectStmt, writtenAt, firesAt token.Pos) (*ast.SelectStmt, int) {
+	for _, sel := range selects {
+		picked := pickedCase(sel, writtenAt)
+		if picked >= 0 && spans(sel, firesAt) && pickedCase(sel, firesAt) != picked {
+			return sel, picked
+		}
+	}
+
+	return nil, -1
+}
+
+// revisitsSelect reports whether a for or range loop in body holds sel and the
+// case of sel at picked can go on to another pass of it. A case whose last
+// statement ends the function, or breaks a labeled statement holding every
+// such loop, cannot. A bare break there ends only sel.
+func (bf *bareReceiveFacts) revisitsSelect(body *ast.BlockStmt, sel *ast.SelectStmt, picked int) bool {
+	loops := slices.DeleteFunc(loopsIn(body), func(loop *ast.BlockStmt) bool {
+		return !spans(loop, sel.Pos())
+	})
+
+	if len(loops) == 0 {
+		return false
+	}
+
+	comm, isComm := sel.Body.List[picked].(*ast.CommClause)
+	if !isComm || len(comm.Body) == 0 {
+		return true
+	}
+
+	last := comm.Body[len(comm.Body)-1]
+	if bf.stmtEndsFunction(last) {
+		return false
+	}
+
+	// loopsIn lists outer loops first, so loops[0] holds every other one.
+	target := labeledBreakTarget(body, last, bf.info)
+
+	return target == nil || !spans(target, loops[0].Pos())
+}
+
+// loopsIn returns the body of each for and range loop in body, nested
+// function literals included, outer loops ahead of the loops they hold.
+func loopsIn(body *ast.BlockStmt) []*ast.BlockStmt {
+	var loops []*ast.BlockStmt
+
+	ast.Inspect(body, func(node ast.Node) bool {
+		switch typed := node.(type) {
+		case *ast.ForStmt:
+			loops = append(loops, typed.Body)
+		case *ast.RangeStmt:
+			loops = append(loops, typed.Body)
+		}
+
+		return true
+	})
+
+	return loops
+}
+
+// labeledBreakTarget returns the statement in body that stmt breaks when stmt
+// is a break naming a label, or nil. The test body's label facts skip function
+// literals, so this looks the label up in body itself.
+func labeledBreakTarget(body *ast.BlockStmt, stmt ast.Stmt, info *types.Info) ast.Stmt {
+	branch, isBranch := stmt.(*ast.BranchStmt)
+	if !isBranch || branch.Tok != token.BREAK || branch.Label == nil {
+		return nil
+	}
+
+	var target ast.Stmt
+
+	ast.Inspect(body, func(node ast.Node) bool {
+		if labeled, isLabeled := node.(*ast.LabeledStmt); isLabeled && info.Defs[labeled.Label] == info.Uses[branch.Label] {
+			target = labeled.Stmt
+		}
+
+		return target == nil
+	})
+
+	return target
 }
 
 // selectBreaks maps each select in body, nested function literals included,

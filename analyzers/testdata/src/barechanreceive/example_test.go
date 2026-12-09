@@ -2649,6 +2649,89 @@ func TestPassesPostCloseOfParam(t *testing.T) {
 	}
 }
 
+// Flagged: the loop revisits the select after the swap case gives ready a new
+// channel, so the default case on the next pass closes spare instead of held
+// and the test waits on held with done unread.
+func TestReportedSelectCaseWriteBeforeLoopRevisit(t *testing.T) {
+	const swaps = 1
+	held := make(chan struct{})
+	swap := make(chan struct{}, swaps)
+	swap <- struct{}{}
+	done := make(chan error, resultSlots)
+	go func(ready chan<- struct{}) {
+		spare := make(chan struct{})
+		for {
+			select {
+			case <-swap:
+				ready = spare
+			default:
+				close(ready)
+				done <- serve()
+				return
+			}
+		}
+	}(held)
+	<-held // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the default case comes first in the source, but the loop still
+// revisits the select after the swap case gives ready a new channel, so the
+// default case on that pass closes spare instead of held.
+func TestReportedSelectCaseWriteAfterCloseBeforeLoopRevisit(t *testing.T) {
+	const swaps = 1
+	held := make(chan struct{})
+	swap := make(chan struct{}, swaps)
+	swap <- struct{}{}
+	done := make(chan error, resultSlots)
+	go func(ready chan<- struct{}) {
+		spare := make(chan struct{})
+		for {
+			select {
+			default:
+				close(ready)
+				done <- serve()
+				return
+			case <-swap:
+				ready = spare
+			}
+		}
+	}(held)
+	<-held // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the swap case returns after giving ready a new channel, so the
+// loop never brings the default case back once ready changes, and the default
+// case closes held.
+func TestPassesSelectCaseWriteThenReturnInLoop(t *testing.T) {
+	held := make(chan struct{})
+	swap := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(ready chan<- struct{}) {
+		spare := make(chan struct{})
+		for {
+			select {
+			default:
+				close(ready)
+				done <- serve()
+				return
+			case <-swap:
+				ready = spare
+				return
+			}
+		}
+	}(held)
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Flagged: Go runs the deferred close only as the goroutine returns, after the
 // body gives ch a new channel, so the worker closes spare instead of held and
 // the test waits on held with done unread.
@@ -3496,6 +3579,40 @@ func TestPassesReceiveThroughSavedCapturedChannel(t *testing.T) {
 	}()
 	result := done
 	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the worker sends on result, which saved done before the launch,
+// and nothing assigns done before the receive, so the receive reads the
+// worker's result.
+func TestPassesReceiveFromSourceOfSavedCapturedChannel(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	var done chan error
+	done = make(chan error, resultSlots)
+	result := done
+	go func() {
+		result <- fetch(srv)
+	}()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: done takes a new channel after the launch, so the worker sends on
+// the channel result saved while the receive waits on the new one.
+func TestReportedReceiveFromSourceReplacedAfterSave(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	var done chan error
+	done = make(chan error, resultSlots)
+	result := done
+	go func() {
+		result <- fetch(srv)
+	}()
+	done = make(chan error, resultSlots)
+	if err := <-done; err != nil { // want `bare receive from done`
 		t.Fatal(err)
 	}
 }
