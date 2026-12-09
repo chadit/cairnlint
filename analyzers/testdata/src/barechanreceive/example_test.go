@@ -4402,3 +4402,105 @@ func TestReportedTwoSavesSplitByWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Flagged: the first pass can send an error on out while out still holds done
+// and return, so held never closes and the test waits on it with done unread.
+func TestReportedParamWriteBelowErrorSendInLoop(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		spare := make(chan error, resultSlots)
+		for range 2 {
+			if err := serve(); err != nil {
+				out <- err
+				return
+			}
+			out = spare
+		}
+		close(held)
+	}(done)
+	<-held // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: signal saves started, and nothing writes started from the save
+// through the wait, so the worker's close of signal releases the receive.
+func TestPassesSaveOfChannelMadeAfterDeclaration(t *testing.T) {
+	var started chan struct{}
+	started = make(chan struct{})
+	signal := started
+	done := make(chan error, resultSlots)
+	go func() {
+		close(signal)
+		done <- serve()
+	}()
+	<-started
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: started gets a new channel after signal saves it, so the worker's
+// close of signal never reaches the channel the test waits on.
+func TestReportedSaveOfChannelReplacedBeforeWait(t *testing.T) {
+	var started chan struct{}
+	started = make(chan struct{})
+	signal := started
+	started = make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func() {
+		close(signal)
+		done <- serve()
+	}()
+	<-started // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the first pass closes ready before clearing it in the same
+// block, so the close reaches held.
+func TestPassesParamClearedBelowCloseInNestedBlock(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(ready chan<- struct{}) {
+		for range 3 {
+			if ready != nil {
+				close(ready)
+				ready = nil
+			}
+			_ = serve()
+		}
+		done <- serve()
+	}(held)
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the first pass sends on out while out still holds done, then
+// clears it, and the worker can return before closing held, so the test
+// waits on held with that result unread.
+func TestReportedParamClearedBelowSendInNestedBlock(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		for range 3 {
+			if out != nil {
+				out <- serve()
+				out = nil
+			}
+		}
+		if err := serve(); err != nil {
+			return
+		}
+		close(held)
+	}(done)
+	<-held // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

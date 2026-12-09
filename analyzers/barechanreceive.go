@@ -921,16 +921,17 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	flow := sync.OnceValue(func() *bareReceiveFacts { return collectBodyFacts(lit.Body, bf.info) })
 
 	// writeRunsFirst reports whether a write taking effect at writtenAt runs
-	// before code at firesAt, either above it in one pass or on a later pass of
-	// a loop holding both that the write's pass does not leave.
-	writeRunsFirst := func(writtenAt, firesAt token.Pos) bool {
+	// before code at firesAt above it in one pass, and failing that, whether it
+	// runs first on a later pass of a loop holding both that the write's pass
+	// does not leave.
+	writeRunsFirst := func(writtenAt, firesAt token.Pos) (bool, bool) {
 		// Go evaluates every case operand and then runs only the picked case, so
 		// within one pass a write in one case never runs ahead of other code in
 		// that select. A loop that brings the select back after the write's case
 		// runs that write ahead of the whole select on the later pass, whatever
 		// the source order.
 		if sel, picked := siblingCases(selects, writtenAt, firesAt); sel != nil {
-			return bf.revisitsSelect(lit.Body, sel, picked)
+			return false, bf.revisitsSelect(lit.Body, sel, picked)
 		}
 
 		// Go runs a deferred literal as its function returns, in the reverse
@@ -940,11 +941,11 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 		holder := innermostDeferred(deferred, writtenAt)
 		for holder != nil && !spans(holder.body, firesAt) {
 			if deferredAhead(deferred, holder, firesAt) {
-				return true
+				return true, false
 			}
 
 			if !holder.returnsAt.IsValid() {
-				return false
+				return false, false
 			}
 
 			writtenAt = effectIn(posts, holder.returnsAt)
@@ -956,18 +957,23 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 			runsAt = effectIn(posts, call.runAt)
 		}
 
-		return writtenAt <= runsAt || bf.revisitsWrite(lit.Body, flow(), writtenAt, runsAt)
+		return writtenAt <= runsAt, writtenAt > runsAt && bf.revisitsWrite(lit.Body, flow(), writtenAt, runsAt)
 	}
 
-	// writesAhead returns the writes to channel that run before code at pos.
+	// writesAhead returns the writes to channel that run before code at pos on
+	// any pass, so a write that only a later pass runs first still counts.
 	writesAhead := func(channel types.Object, pos token.Pos) []token.Pos {
 		return slices.DeleteFunc(slices.Clone(writes[channel]), func(writtenAt token.Pos) bool {
-			return !writeRunsFirst(writtenAt, pos)
+			samePass, laterPass := writeRunsFirst(writtenAt, pos)
+
+			return !samePass && !laterPass
 		})
 	}
 
 	// A send or close on a parameter reaches the channel the go statement passed
-	// for it unless a write to the parameter runs first.
+	// for it unless a write to the parameter runs first. The first pass reaches
+	// the send before any write that only a later pass runs first, so those
+	// writes are kept apart.
 	reached := func(channel types.Object, pos token.Pos) (types.Object, types.Object) {
 		arg, isParam := passed[channel]
 		if !isParam {
@@ -975,8 +981,13 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 		}
 
 		ahead := writesAhead(channel, pos)
+		samePass := slices.DeleteFunc(slices.Clone(ahead), func(writtenAt token.Pos) bool {
+			first, _ := writeRunsFirst(writtenAt, pos)
 
-		return bf.passedReach(channel, bf.original(arg, stmt.Pos()), paramSend{selects: selects, exits: selectExits, ahead: ahead, pos: pos})
+			return !first
+		})
+
+		return bf.passedReach(channel, bf.original(arg, stmt.Pos()), samePass, paramSend{selects: selects, exits: selectExits, ahead: ahead, pos: pos})
 	}
 
 	// A save that took a parameter holds the channel the go statement passed,
@@ -1029,8 +1040,8 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 }
 
 // paramSend is a send or close at pos on a goroutine parameter, with the
-// writes to that parameter that run ahead of it, the selects in the
-// goroutine's body, and the breaks that end each of those selects.
+// writes to that parameter that run ahead of it on any pass, the selects in
+// the goroutine's body, and the breaks that end each of those selects.
 type paramSend struct {
 	exits   map[*ast.SelectStmt][]token.Pos
 	selects []*ast.SelectStmt
@@ -1038,16 +1049,17 @@ type paramSend struct {
 	pos     token.Pos
 }
 
-// passedReach returns the channels send reaches on param: first the one it
-// reaches on every path, which is param once a write runs ahead of it, then
-// one it can still reach, which stays arg while a sibling select case skips
-// every such write.
-func (bf *bareReceiveFacts) passedReach(param, arg types.Object, send paramSend) (types.Object, types.Object) {
+// passedReach returns the channel send reaches on param on every path, which
+// is param once a write runs ahead of it, and one it can still reach. That
+// stays arg when samePass, the writes ahead within one pass, is empty, because
+// the first pass sends on arg, or when a sibling select case skips each of
+// them.
+func (bf *bareReceiveFacts) passedReach(param, arg types.Object, samePass []token.Pos, send paramSend) (types.Object, types.Object) {
 	if len(send.ahead) == 0 {
 		return arg, arg
 	}
 
-	if slices.ContainsFunc(send.ahead, func(writtenAt token.Pos) bool {
+	if slices.ContainsFunc(samePass, func(writtenAt token.Pos) bool {
 		return !bf.caseSkips(send, writtenAt)
 	}) {
 		return param, param
@@ -1150,12 +1162,16 @@ func (bf *bareReceiveFacts) firesBetween(obj types.Object, span fireSpan) []toke
 	return fires
 }
 
-// firedChan returns the channel fire reaches by until. A copy still holding
-// its source at until has held it since its declaration, so a launch ahead of
-// until reaches the source. A copy declared in a loop is new each pass, and a
-// launch on an earlier pass may hold another channel, so it resolves only
-// when nothing writes it.
+// firedChan returns the channel fire reaches by until. Nothing writes a save,
+// so one reaches its source while the source keeps its value from the save
+// through until. A copy still holding its source at until has held it since
+// its declaration. A copy declared in a loop is new each pass, so it resolves
+// only when nothing writes it.
 func (bf *bareReceiveFacts) firedChan(fire goroutineFire, until token.Pos) types.Object {
+	if source, isSave := bf.saves[fire.named]; isSave && bf.keepsValue(source, fire.named.Pos(), until) {
+		return bf.original(source, until)
+	}
+
 	if slices.ContainsFunc(bf.loopBodies, func(loop *ast.BlockStmt) bool { return spans(loop, fire.named.Pos()) }) {
 		return bf.original(fire.named, token.NoPos)
 	}
@@ -1249,11 +1265,11 @@ func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, wait pathGoal)
 	return nil
 }
 
-// savesResult reports whether recv and the worker use one channel when one
-// side uses a save of the other's variable, or both sides save one variable.
-// For a copy recv reads, a write between the copy and the launch splits them,
-// as can a write before recv for a captured worker. For a copy the worker
-// sends on, a write to recv.obj after the save does.
+// savesResult reports whether recv and the worker share a channel through a
+// save: one side's save of the other's variable, or two saves of one
+// variable. A write between a save recv reads and the launch splits them, as
+// can a write before recv for a captured worker. A write to recv.obj after the
+// worker's save does too.
 func (bf *bareReceiveFacts) savesResult(recv chanOp, result pendingResult) bool {
 	if source, isSave := bf.saves[result.obj]; isSave && source == recv.obj {
 		return bf.keepsValue(source, result.obj.Pos(), recv.heldUntil())
@@ -2355,14 +2371,15 @@ func (bf *bareReceiveFacts) revisitsSelect(body *ast.BlockStmt, sel *ast.SelectS
 
 // revisitsWrite reports whether a loop in body holding writtenAt and runsAt
 // can go on from the write to another pass, where the write runs ahead of the
-// code at runsAt. A plain statement at runsAt in the innermost such loop's
-// body runs ahead of the write on each pass, so the first write follows it.
+// code at runsAt. When a statement list at any depth in the innermost such
+// loop holds a plain statement at runsAt above the write, each pass runs that
+// statement first.
 func (bf *bareReceiveFacts) revisitsWrite(body *ast.BlockStmt, flow *bareReceiveFacts, writtenAt, runsAt token.Pos) bool {
 	loops := slices.DeleteFunc(loopsIn(body, bf.info), func(loop *ast.BlockStmt) bool {
 		return !spans(loop, writtenAt) || !spans(loop, runsAt)
 	})
 
-	if len(loops) == 0 || plainStmtAt(loops[len(loops)-1], runsAt) {
+	if len(loops) == 0 || firesAboveWrite(loops[len(loops)-1], writtenAt, runsAt) {
 		return false
 	}
 
@@ -2371,10 +2388,31 @@ func (bf *bareReceiveFacts) revisitsWrite(body *ast.BlockStmt, flow *bareReceive
 	})
 }
 
-// plainStmtAt reports whether loop's body list holds a send or expression
-// statement at pos, which every pass runs before any statement below it.
-func plainStmtAt(loop *ast.BlockStmt, pos token.Pos) bool {
-	return slices.ContainsFunc(loop.List, func(stmt ast.Stmt) bool {
+// firesAboveWrite reports whether a statement list in loop holds a send or
+// expression statement at runsAt above the statement holding writtenAt, so a
+// pass reaches the write only after the fire.
+func firesAboveWrite(loop *ast.BlockStmt, writtenAt, runsAt token.Pos) bool {
+	var above bool
+
+	ast.Inspect(loop, func(node ast.Node) bool {
+		if _, isLit := node.(*ast.FuncLit); isLit || above {
+			return false
+		}
+
+		list := stmtList(node)
+		write := slices.IndexFunc(list, func(stmt ast.Stmt) bool { return spans(stmt, writtenAt) })
+		above = write > 0 && plainStmtAt(list[:write], runsAt)
+
+		return true
+	})
+
+	return above
+}
+
+// plainStmtAt reports whether list holds a send or expression statement at
+// pos, which a run of the list reaches before any statement below it.
+func plainStmtAt(list []ast.Stmt, pos token.Pos) bool {
+	return slices.ContainsFunc(list, func(stmt ast.Stmt) bool {
 		switch stmt.(type) {
 		case *ast.SendStmt, *ast.ExprStmt:
 			return stmt.Pos() == pos
