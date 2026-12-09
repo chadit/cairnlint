@@ -4306,3 +4306,99 @@ func TestPassesParameterPointerRetargeted(t *testing.T) {
 }
 
 func pickChan(ch *chan<- struct{}) (*chan<- struct{}, bool) { return ch, true }
+
+// Flagged: the first pass gives ready the spare channel, and the second pass
+// closes spare instead of held, so the test waits on held with done unread.
+func TestReportedParamWriteBelowCloseInLoop(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(ready chan<- struct{}) {
+		spare := make(chan struct{})
+		for pass := range 2 {
+			if pass == 1 {
+				close(ready)
+				done <- serve()
+				return
+			}
+			ready = spare
+		}
+	}(held)
+	<-held // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: every pass sends on ready before pointing it at spare, so the
+// first pass sends on held before ready changes and the receive from held
+// returns.
+func TestPassesParamWriteBelowSendInLoop(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(ready chan<- struct{}) {
+		spare := make(chan struct{}, resultSlots)
+		for range 2 {
+			ready <- struct{}{}
+			ready = spare
+		}
+		done <- serve()
+	}(held)
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the range runs one pass, so the swap case's write never
+// reaches a later pass of the select, and the default case closes held.
+func TestPassesSelectCaseWriteInSinglePassRange(t *testing.T) {
+	held := make(chan struct{})
+	swap := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(ready chan<- struct{}) {
+		spare := make(chan struct{})
+		for range 1 {
+			select {
+			default:
+				close(ready)
+				done <- serve()
+				return
+			case <-swap:
+				ready = spare
+			}
+		}
+	}(held)
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: send and read both save done before done is cleared, so the
+// worker's send on send is what the receive from read gets.
+func TestPassesTwoSavesOfOneChannel(t *testing.T) {
+	done := make(chan error, resultSlots)
+	send, read := done, done
+	done = nil
+	go func() {
+		send <- serve()
+	}()
+	if err := <-read; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: done changes between the two saves, so send holds the first channel
+// and read the second, and the receive from read never gets the worker's send.
+func TestReportedTwoSavesSplitByWrite(t *testing.T) {
+	done := make(chan error, resultSlots)
+	send := done
+	done = make(chan error, resultSlots)
+	read := done
+	go func() {
+		send <- serve()
+	}()
+	if err := <-read; err != nil { // want `receive both in one select`
+		t.Fatal(err)
+	}
+}

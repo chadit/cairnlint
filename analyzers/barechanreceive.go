@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
+	"sync"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/inspect"
@@ -914,9 +915,14 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	deferred := deferredBodies(lit.Body)
 	selects := selectsIn(lit.Body)
 	selectExits := selectBreaks(lit.Body, bf.info)
+	// The test body's facts skip function literals, so a loop in this literal
+	// needs the literal's own breaks, branches, and labels. Most literals never
+	// ask, so the facts are built on first use.
+	flow := sync.OnceValue(func() *bareReceiveFacts { return collectBodyFacts(lit.Body, bf.info) })
 
 	// writeRunsFirst reports whether a write taking effect at writtenAt runs
-	// before code at firesAt.
+	// before code at firesAt, either above it in one pass or on a later pass of
+	// a loop holding both that the write's pass does not leave.
 	writeRunsFirst := func(writtenAt, firesAt token.Pos) bool {
 		// Go evaluates every case operand and then runs only the picked case, so
 		// within one pass a write in one case never runs ahead of other code in
@@ -950,7 +956,7 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 			runsAt = effectIn(posts, call.runAt)
 		}
 
-		return writtenAt <= runsAt
+		return writtenAt <= runsAt || bf.revisitsWrite(lit.Body, flow(), writtenAt, runsAt)
 	}
 
 	// writesAhead returns the writes to channel that run before code at pos.
@@ -1244,16 +1250,24 @@ func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, wait pathGoal)
 }
 
 // savesResult reports whether recv and the worker use one channel when one
-// side uses a save of the other's variable. For a copy recv reads, a write
-// between the copy and the launch splits them, as can a write before recv for
-// a captured worker. For a copy the worker sends on, a write to recv.obj after
-// the save does.
+// side uses a save of the other's variable, or both sides save one variable.
+// For a copy recv reads, a write between the copy and the launch splits them,
+// as can a write before recv for a captured worker. For a copy the worker
+// sends on, a write to recv.obj after the save does.
 func (bf *bareReceiveFacts) savesResult(recv chanOp, result pendingResult) bool {
 	if source, isSave := bf.saves[result.obj]; isSave && source == recv.obj {
 		return bf.keepsValue(source, result.obj.Pos(), recv.heldUntil())
 	}
 
+	// Nothing writes a save, so two saves of one source split only when the
+	// source changes between the two declarations.
 	source, isSave := bf.saves[recv.obj]
+	if resultSource, resultIsSave := bf.saves[result.obj]; isSave && resultIsSave && source == resultSource {
+		first, second := min(recv.obj.Pos(), result.obj.Pos()), max(recv.obj.Pos(), result.obj.Pos())
+
+		return bf.keepsValue(source, first, second)
+	}
+
 	if !isSave || source != result.obj {
 		return false
 	}
@@ -2315,7 +2329,7 @@ func siblingCases(selects []*ast.SelectStmt, writtenAt, firesAt token.Pos) (*ast
 // statement ends the function, or breaks a labeled statement holding every
 // such loop, cannot. A bare break there ends only sel.
 func (bf *bareReceiveFacts) revisitsSelect(body *ast.BlockStmt, sel *ast.SelectStmt, picked int) bool {
-	loops := slices.DeleteFunc(loopsIn(body), func(loop *ast.BlockStmt) bool {
+	loops := slices.DeleteFunc(loopsIn(body, bf.info), func(loop *ast.BlockStmt) bool {
 		return !spans(loop, sel.Pos())
 	})
 
@@ -2339,12 +2353,49 @@ func (bf *bareReceiveFacts) revisitsSelect(body *ast.BlockStmt, sel *ast.SelectS
 	return target == nil || !spans(target, loops[0].Pos())
 }
 
+// revisitsWrite reports whether a loop in body holding writtenAt and runsAt
+// can go on from the write to another pass, where the write runs ahead of the
+// code at runsAt. A plain statement at runsAt in the innermost such loop's
+// body runs ahead of the write on each pass, so the first write follows it.
+func (bf *bareReceiveFacts) revisitsWrite(body *ast.BlockStmt, flow *bareReceiveFacts, writtenAt, runsAt token.Pos) bool {
+	loops := slices.DeleteFunc(loopsIn(body, bf.info), func(loop *ast.BlockStmt) bool {
+		return !spans(loop, writtenAt) || !spans(loop, runsAt)
+	})
+
+	if len(loops) == 0 || plainStmtAt(loops[len(loops)-1], runsAt) {
+		return false
+	}
+
+	return slices.ContainsFunc(loops, func(loop *ast.BlockStmt) bool {
+		return !flow.leavesAfter(loop, writtenAt)
+	})
+}
+
+// plainStmtAt reports whether loop's body list holds a send or expression
+// statement at pos, which every pass runs before any statement below it.
+func plainStmtAt(loop *ast.BlockStmt, pos token.Pos) bool {
+	return slices.ContainsFunc(loop.List, func(stmt ast.Stmt) bool {
+		switch stmt.(type) {
+		case *ast.SendStmt, *ast.ExprStmt:
+			return stmt.Pos() == pos
+		}
+
+		return false
+	})
+}
+
 // loopsIn returns the body of each for and range loop in body, nested
-// function literals included, outer loops ahead of the loops they hold.
-func loopsIn(body *ast.BlockStmt) []*ast.BlockStmt {
+// function literals included, outer loops ahead of the loops they hold. It
+// leaves out a range over a constant of one or less, which runs its body once
+// at most, so nothing in it comes back on a later pass.
+func loopsIn(body *ast.BlockStmt, info *types.Info) []*ast.BlockStmt {
 	var loops []*ast.BlockStmt
 
 	ast.Inspect(body, func(node ast.Node) bool {
+		if ranged, isRange := node.(*ast.RangeStmt); isRange && rangesOnceAtMost(ranged, info) {
+			return true
+		}
+
 		switch typed := node.(type) {
 		case *ast.ForStmt:
 			loops = append(loops, typed.Body)
