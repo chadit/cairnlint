@@ -734,7 +734,7 @@ func (bf *bareReceiveFacts) passLimit(goStmt *ast.GoStmt, loop *ast.BlockStmt) t
 			continue
 		}
 
-		if comm, isComm := stmt.Body.List[picked].(*ast.CommClause); isComm && bf.endsFunction(comm) {
+		if comm, isComm := stmt.Body.List[picked].(*ast.CommClause); isComm && bf.endsFunction(stmt, comm) {
 			limit = min(limit, comm.End())
 		}
 	}
@@ -964,7 +964,7 @@ func (bf *bareReceiveFacts) everyCaseCovers(stmt *ast.SelectStmt, eventCase int,
 			continue
 		}
 
-		leaves := bf.leavesBefore(comm, goal.until.pos)
+		leaves := bf.leavesBefore(stmt, comm, goal.until.pos)
 		if index == eventCase && leaves {
 			return false
 		}
@@ -987,12 +987,12 @@ func (bf *bareReceiveFacts) caseHolds(stmt *ast.SelectStmt, index int, goal path
 	})
 }
 
-// leavesBefore reports whether comm, a select case, never reaches until: it
+// leavesBefore reports whether comm, a case of stmt, never reaches until: it
 // ends the function, or it ends in a continue of a loop or a labeled break of
 // a statement whose body holds until. Any other branch, such as a break with
-// no label, leaves only the select.
-func (bf *bareReceiveFacts) leavesBefore(comm *ast.CommClause, until token.Pos) bool {
-	if len(comm.Body) == 0 {
+// no label, leaves only the select, and so does a break earlier in comm.
+func (bf *bareReceiveFacts) leavesBefore(stmt *ast.SelectStmt, comm *ast.CommClause, until token.Pos) bool {
+	if len(comm.Body) == 0 || bf.breaksSelect(stmt, comm) {
 		return false
 	}
 
@@ -1002,13 +1002,29 @@ func (bf *bareReceiveFacts) leavesBefore(comm *ast.CommClause, until token.Pos) 
 		return body != nil && spans(body, until)
 	}
 
-	return bf.endsFunction(comm)
+	return bf.stmtEndsFunction(comm.Body[len(comm.Body)-1])
 }
 
-// endsFunction reports whether comm ends in a statement that ends the
-// function.
-func (bf *bareReceiveFacts) endsFunction(comm *ast.CommClause) bool {
-	return len(comm.Body) > 0 && bf.stmtEndsFunction(comm.Body[len(comm.Body)-1])
+// endsFunction reports whether comm, a case of stmt, ends in a statement that
+// ends the function and holds no break that leaves stmt before it.
+func (bf *bareReceiveFacts) endsFunction(stmt *ast.SelectStmt, comm *ast.CommClause) bool {
+	return len(comm.Body) > 0 && !bf.breaksSelect(stmt, comm) && bf.stmtEndsFunction(comm.Body[len(comm.Body)-1])
+}
+
+// breaksSelect reports whether some break in comm ends stmt, labeled or not,
+// since Go then goes on after stmt and skips the rest of the case.
+func (bf *bareReceiveFacts) breaksSelect(stmt *ast.SelectStmt, comm *ast.CommClause) bool {
+	return slices.ContainsFunc(bf.breaks, func(branch *ast.BranchStmt) bool {
+		if !spans(comm, branch.Pos()) {
+			return false
+		}
+
+		if branch.Label != nil {
+			return bf.branchedBody(branch) == stmt.Body
+		}
+
+		return innermostSpanning(bf.breakables, branch.Pos()) == stmt.Body
+	})
 }
 
 // stmtEndsFunction reports whether stmt is a return, a panic, or a testing
@@ -1174,14 +1190,26 @@ func passedArgs(stmt *ast.GoStmt, lit *ast.FuncLit, info *types.Info) map[types.
 
 // firstAssignments returns where body first writes each object, through an
 // assignment or a range that assigns its key or value to existing variables.
+// A write in a for loop's post statement takes effect after the body, since
+// Go runs that statement after each pass.
 func firstAssignments(body *ast.BlockStmt, info *types.Info) map[types.Object]token.Pos {
 	first := map[types.Object]token.Pos{}
+	postEnds := map[ast.Node]token.Pos{}
 
 	ast.Inspect(body, func(node ast.Node) bool {
+		if loop, isFor := node.(*ast.ForStmt); isFor && loop.Post != nil {
+			postEnds[loop.Post] = loop.Body.End()
+		}
+
+		writtenAt, isPost := postEnds[node]
+		if !isPost && node != nil {
+			writtenAt = node.Pos()
+		}
+
 		for _, target := range assignedExprs(node) {
 			obj, _ := identObject(ast.Unparen(target), info)
-			if _, seen := first[obj]; obj != nil && !seen {
-				first[obj] = node.Pos()
+			if earliest, seen := first[obj]; obj != nil && (!seen || writtenAt < earliest) {
+				first[obj] = writtenAt
 			}
 		}
 

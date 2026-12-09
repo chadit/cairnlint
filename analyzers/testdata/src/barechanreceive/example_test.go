@@ -2235,3 +2235,103 @@ func TestReportedRangeContinueSkipsReturnAfterAssignment(t *testing.T) {
 		return
 	}
 }
+
+// Flagged: the break leaves the select before the default case's return, so
+// the test reaches held with the worker's result unread.
+func TestReportedBreakSkipsDefaultReturn(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	retry := testing.Short()
+	go func() {
+		done <- fetch(srv)
+	}()
+	select {
+	case <-done:
+	default:
+		if retry {
+			break
+		}
+		return
+	}
+	<-held // want `receive`
+}
+
+// Flagged: the labeled break names the select, so it skips the default case's
+// return the same way.
+func TestReportedLabeledBreakSkipsDefaultReturn(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	retry := testing.Short()
+	go func() {
+		done <- fetch(srv)
+	}()
+pick:
+	select {
+	case <-done:
+	default:
+		if retry {
+			break pick
+		}
+		return
+	}
+	<-held // want `receive`
+}
+
+// Not flagged: the break ends the inner loop, so the default case still
+// returns before held.
+func TestPassesInnerBreakBeforeDefaultReturn(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	retry := testing.Short()
+	go func() {
+		done <- fetch(srv)
+	}()
+	select {
+	case <-done:
+	default:
+		for range resultSlots {
+			if retry {
+				break
+			}
+			ping()
+		}
+		return
+	}
+	<-held
+}
+
+// Flagged: Go runs the post statement out = nil after the pass, so the worker
+// sends its result on done first and the test waits on held with it unread.
+func TestReportedPostAssignmentAfterParamSend(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		for ; out != nil; out = nil {
+			out <- fetch(srv)
+		}
+	}(done)
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the body gives out a new channel before the send, so the
+// worker never reports on done, and the post statement running later does
+// not change that.
+func TestPassesBodyAssignmentBeforeParamSend(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		for ; out != nil; out = nil {
+			out = make(chan error, resultSlots)
+			out <- fetch(srv)
+		}
+	}(done)
+	<-held
+}
