@@ -70,7 +70,10 @@ func runBareChanReceive(pass *analysis.Pass) (any, error) {
 // one at. bare marks one outside select cases. ranged is the range body whose
 // implicit receive this is, or nil.
 type chanOp struct {
-	obj    types.Object
+	obj types.Object
+	// A captured send can use the same variable even when obj refers
+	// to the channel from which the variable was copied.
+	named  types.Object
 	ranged *ast.BlockStmt
 	pos    token.Pos
 	at     token.Pos
@@ -148,7 +151,7 @@ type bareReceiveFacts struct {
 	locals        map[types.Object]bool
 	copies        map[types.Object]channelCopy
 	saves         map[types.Object]types.Object
-	pointers      map[types.Object]types.Object
+	pointers      map[types.Object]channelCopy
 	fired         map[types.Object][]*ast.GoStmt
 	selectRecv    map[*ast.UnaryExpr]bool
 	runsAt        map[*ast.UnaryExpr]runPoint
@@ -215,20 +218,24 @@ func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 	return facts
 }
 
-// channelCopy is a channel variable declared with another channel variable
-// as its value. limit is where the alias first holds something else, or
-// token.NoPos when nothing writes it.
+// channelCopy records a variable initialized with a channel or its address.
+// limit is the first write to the alias, or token.NoPos if it stays unchanged.
 type channelCopy struct {
 	alias, source types.Object
 	limit         token.Pos
 }
 
-// original returns the variable obj copies its channel from when the copy
-// still holds that channel at, or obj otherwise. An invalid at stands for code
-// that runs at an unknown time, which only a never-written copy covers.
+// heldAt reports whether the alias still holds its initial value at the given
+// position. An unknown position requires an alias that is never reassigned.
+func (found channelCopy) heldAt(at token.Pos) bool {
+	return !found.limit.IsValid() || (at.IsValid() && at < found.limit)
+}
+
+// original returns the source of a copy that still holds its initial channel
+// at the given position. Otherwise it returns obj.
 func (bf *bareReceiveFacts) original(obj types.Object, at token.Pos) types.Object {
 	found, isCopy := bf.copies[obj]
-	if !isCopy || (found.limit.IsValid() && (!at.IsValid() || at >= found.limit)) {
+	if !isCopy || !found.heldAt(at) {
 		return obj
 	}
 
@@ -237,11 +244,11 @@ func (bf *bareReceiveFacts) original(obj types.Object, at token.Pos) types.Objec
 
 // localAliases holds the channel variables body declares from other channel
 // variables it declares: copies, snapshots of reassigned sources in saves, and
-// in pointers each never-written pointer declared as &x, mapped to x.
+// in pointers each pointer declared as &x, mapped to x up to its first write.
 type localAliases struct {
 	copies   map[types.Object]channelCopy
 	saves    map[types.Object]types.Object
-	pointers map[types.Object]types.Object
+	pointers map[types.Object]channelCopy
 }
 
 // aliasScan gathers what localCopies needs in one walk of body. A write it
@@ -416,12 +423,13 @@ func (scan *aliasScan) bodyChannel(expr ast.Expr) types.Object {
 }
 
 // aliases sorts the declared pairs. A copy keeps its source only while that
-// source never changes, and a copy of a copy reaches the first source.
+// source never changes, and a copy of a copy reaches the first source. A
+// pointer keeps its target up to its own first write.
 func (scan *aliasScan) aliases() localAliases {
 	found := localAliases{
 		copies:   map[types.Object]channelCopy{},
 		saves:    map[types.Object]types.Object{},
-		pointers: map[types.Object]types.Object{},
+		pointers: map[types.Object]channelCopy{},
 	}
 
 	for _, pair := range scan.pairs {
@@ -440,9 +448,11 @@ func (scan *aliasScan) aliases() localAliases {
 	}
 
 	for pointer, pointee := range scan.pointees {
-		if pointee != nil && !scan.written[pointer] {
-			found.pointers[pointer] = pointee
+		if pointee == nil || scan.untracked[pointer] || (scan.backwardGoto && scan.written[pointer]) {
+			continue
 		}
+
+		found.pointers[pointer] = channelCopy{alias: pointer, source: pointee, limit: scan.limits[pointer]}
 	}
 
 	return found
@@ -559,8 +569,9 @@ func (bf *bareReceiveFacts) recordRange(stmt *ast.RangeStmt) {
 
 	// Go receives from a ranged channel before each pass, while any other
 	// range expression runs once, so only a channel starts each pass at for.
-	if obj := bf.original(rangedChan(stmt, bf.info), stmt.Pos()); obj != nil {
-		bf.receives = append(bf.receives, chanOp{obj: obj, ranged: stmt.Body, pos: stmt.Pos(), at: stmt.X.Pos()})
+	named := rangedChan(stmt, bf.info)
+	if obj := bf.original(named, stmt.Pos()); obj != nil {
+		bf.receives = append(bf.receives, chanOp{obj: obj, named: named, ranged: stmt.Body, pos: stmt.Pos(), at: stmt.X.Pos()})
 		bf.passStarts[stmt.Body] = stmt.For
 	}
 }
@@ -602,20 +613,31 @@ func (bf *bareReceiveFacts) recordReassignment(node ast.Node, at token.Pos) {
 }
 
 // writtenVar returns the existing variable target names, or the one a tracked
-// pointer holds when target writes through it, or nil. A := records each
-// variable it declares in Defs, so only a write to an existing one shows up in
-// Uses.
+// pointer still points at when target writes through it, or nil. A := records
+// each variable it declares in Defs, so only a write to an existing one shows
+// up in Uses.
 func (bf *bareReceiveFacts) writtenVar(target ast.Expr) types.Object {
 	switch typed := ast.Unparen(target).(type) {
 	case *ast.Ident:
 		return bf.info.Uses[typed]
 	case *ast.StarExpr:
 		if ident, isIdent := ast.Unparen(typed.X).(*ast.Ident); isIdent {
-			return bf.pointers[bf.info.Uses[ident]]
+			return bf.pointee(bf.info.Uses[ident], typed.Pos())
 		}
 	}
 
 	return nil
+}
+
+// pointee returns the original target if the pointer still holds its address
+// at the given position. Otherwise it returns nil.
+func (bf *bareReceiveFacts) pointee(pointer types.Object, at token.Pos) types.Object {
+	target, isPointer := bf.pointers[pointer]
+	if !isPointer || !target.heldAt(at) {
+		return nil
+	}
+
+	return target.source
 }
 
 // recordMakes notes where an assignment or var declaration gives a variable a
@@ -699,17 +721,20 @@ func (bf *bareReceiveFacts) recordReceive(expr *ast.UnaryExpr) {
 		point = runPoint{at: expr.Pos()}
 	}
 
-	obj := bf.original(receivedChan(expr, bf.info), point.at)
+	named := receivedChan(expr, bf.info)
+
+	obj := bf.original(named, point.at)
 	if obj == nil {
 		return
 	}
 
 	bf.receives = append(bf.receives, chanOp{
-		obj:  obj,
-		pos:  expr.Pos(),
-		at:   point.at,
-		seq:  point.seq,
-		bare: !bf.selectRecv[expr],
+		obj:   obj,
+		named: named,
+		pos:   expr.Pos(),
+		at:    point.at,
+		seq:   point.seq,
+		bare:  !bf.selectRecv[expr],
 	})
 }
 
@@ -857,13 +882,19 @@ func (bf *bareReceiveFacts) caseSkips(send paramSend, writtenAt token.Pos) bool 
 
 		// Visit the outer case first. Skipping a nested write only matters
 		// when that path also reaches the end of the outer select.
-		for index := range sel.Body.List {
-			if bf.caseGoesOn(sel, index, send) {
-				return true
-			}
-		}
+		return bf.anyCaseGoesOn(sel, send)
+	}
 
-		return false
+	return false
+}
+
+// anyCaseGoesOn reports whether some case of sel reaches the code after sel
+// with the parameter unchanged.
+func (bf *bareReceiveFacts) anyCaseGoesOn(sel *ast.SelectStmt, send paramSend) bool {
+	for index := range sel.Body.List {
+		if bf.caseGoesOn(sel, index, send) {
+			return true
+		}
 	}
 
 	return false
@@ -1003,7 +1034,7 @@ func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, wait pathGoal)
 		}
 
 		result := pendingResult{launch: started.stmt, obj: obj, bound: started.bound[obj]}
-		readsResult := (obj == wait.until.obj && !bf.replacedBefore(result, wait.until.at)) || bf.savesResult(wait.until.obj, result)
+		readsResult := (result.readBy(*wait.until) && !bf.replacedBefore(result, wait.until.at)) || bf.savesResult(wait.until.obj, result)
 
 		if (!readsResult && bf.unreadSamePass(result, wait)) || bf.unreadNextPass(result, wait) {
 			return obj
@@ -1098,9 +1129,9 @@ func (bf *bareReceiveFacts) unreadLaterPass(result pendingResult, loop *ast.Bloc
 	passLeavesUnread := func(point nextPassPoint) bool {
 		passEnd := &chanOp{pos: point.pos, at: point.pos}
 
-		readObj := result.obj
+		postResult := result
 		if bf.replacedBefore(result, point.pos) {
-			readObj = nil
+			postResult.obj = nil
 		}
 
 		fireObj := wait.until.obj
@@ -1108,7 +1139,7 @@ func (bf *bareReceiveFacts) unreadLaterPass(result pendingResult, loop *ast.Bloc
 			fireObj = nil
 		}
 
-		post := bf.postEvents(point.body, readObj, fireObj)
+		post := bf.postEvents(point.body, postResult, fireObj)
 
 		return slices.ContainsFunc(bf.fireSets(fireObj, fireSpan{from: loop.Lbrace, until: point.pos, ran: goStmt.Pos()}), func(fires []token.Pos) bool {
 			events := slices.Concat(fires, skipped, post)
@@ -1144,8 +1175,8 @@ func (bf *bareReceiveFacts) remadeOnNextPass(point nextPassPoint, wait pathGoal)
 }
 
 // postEvents returns where the post statement of the loop with body receives
-// from readObj or sends on or closes fireObj, or nil when the loop has none.
-func (bf *bareReceiveFacts) postEvents(body *ast.BlockStmt, readObj, fireObj types.Object) []token.Pos {
+// from result or sends on or closes fireObj, or nil when the loop has none.
+func (bf *bareReceiveFacts) postEvents(body *ast.BlockStmt, result pendingResult, fireObj types.Object) []token.Pos {
 	post := bf.posts[body]
 	if post == nil {
 		return nil
@@ -1154,7 +1185,7 @@ func (bf *bareReceiveFacts) postEvents(body *ast.BlockStmt, readObj, fireObj typ
 	var events []token.Pos
 
 	for _, recv := range bf.receives {
-		if recv.obj == readObj && spans(post, recv.pos) {
+		if result.readBy(recv) && spans(post, recv.pos) {
 			events = append(events, recv.pos)
 		}
 	}
@@ -1176,7 +1207,14 @@ func (bf *bareReceiveFacts) readOnNextPass(result pendingResult, point nextPassP
 		return bf.anyOnEveryPath(wait)
 	}
 
-	if wait.until.obj == result.obj {
+	// A declaration inside the loop creates a new variable each pass.
+	// Only a shared source can connect the earlier worker to this receive.
+	if spans(point.loop, result.obj.Pos()) {
+		result.priorBinding = true
+		result.obj = bf.original(result.obj, point.pos)
+	}
+
+	if result.readBy(*wait.until) {
 		return true
 	}
 
@@ -1193,8 +1231,10 @@ func (bf *bareReceiveFacts) readOnNextPass(result pendingResult, point nextPassP
 // replacedOnNextPass reports whether the next pass can start with a different
 // result channel from the one used by the worker on the preceding pass.
 func (bf *bareReceiveFacts) replacedOnNextPass(result pendingResult, point nextPassPoint) bool {
+	source := bf.original(result.obj, point.pos)
+
 	return bf.replacedBefore(result, point.pos) || bf.replacedByPost(result, point.body) ||
-		bf.madeEachPass(result.obj, point.loop)
+		bf.madeEachPass(source, point.loop)
 }
 
 // madeEachPass reports whether obj is declared inside loop with a channel from
@@ -1357,9 +1397,16 @@ func (bf *bareReceiveFacts) canBreak(body *ast.BlockStmt) bool {
 // marks one the go statement passed as an argument, so a later assignment to
 // obj leaves the goroutine on the old channel.
 type pendingResult struct {
-	launch *ast.GoStmt
-	obj    types.Object
-	bound  bool
+	launch       *ast.GoStmt
+	obj          types.Object
+	bound        bool
+	priorBinding bool
+}
+
+// readBy matches either the channel source or the variable captured by the
+// worker. A new binding of that name can hold a different channel.
+func (result pendingResult) readBy(recv chanOp) bool {
+	return recv.obj == result.obj || (!result.priorBinding && recv.named == result.obj)
 }
 
 // receivedBetween reports whether every select path to goal.until receives
@@ -1368,11 +1415,10 @@ type pendingResult struct {
 // path through an assignment to a bound channel needs the receive before it
 // or one from a variable that saved the channel.
 func (bf *bareReceiveFacts) receivedBetween(result pendingResult, from token.Pos, goal pathGoal) bool {
-	onResult := func(obj types.Object) bool { return obj == result.obj }
-	onSave := func(obj types.Object) bool { return bf.savesResult(obj, result) }
+	onSave := func(recv chanOp) bool { return bf.savesResult(recv.obj, result) }
 	saved := bf.readsBefore(result, from, *goal.until, onSave)
 
-	events := slices.Concat(bf.readsBefore(result, from, *goal.until, onResult), saved, goal.events)
+	events := slices.Concat(bf.readsBefore(result, from, *goal.until, result.readBy), saved, goal.events)
 	if !bf.anyOnEveryPath(pathGoal{events: events, until: goal.until}) {
 		return false
 	}
@@ -1387,21 +1433,21 @@ func (bf *bareReceiveFacts) receivedBetween(result pendingResult, from token.Pos
 			return false
 		}
 
-		reads := bf.readsBefore(result, from, changed, onResult)
+		reads := bf.readsBefore(result, from, changed, result.readBy)
 		events := slices.Concat(reads, saved, bf.casesSkipping(change.start), goal.events)
 
 		return !bf.anyOnEveryPath(pathGoal{events: events, until: goal.until})
 	})
 }
 
-// readsBefore finds receives between from and until on channels accepted by
-// holds. A skipped post statement or a range over a different channel cannot
-// consume the pending result.
-func (bf *bareReceiveFacts) readsBefore(result pendingResult, from token.Pos, until chanOp, holds func(types.Object) bool) []token.Pos {
+// readsBefore finds the receives between from and until that holds accepts. A
+// skipped post statement or a range over a different channel cannot consume
+// the pending result.
+func (bf *bareReceiveFacts) readsBefore(result pendingResult, from token.Pos, until chanOp, holds func(chanOp) bool) []token.Pos {
 	var reads []token.Pos
 
 	for _, recv := range bf.receives {
-		if !holds(recv.obj) || recv.at <= from || !recv.runsBefore(until) {
+		if !holds(recv) || recv.at <= from || !recv.runsBefore(until) {
 			continue
 		}
 
@@ -1423,7 +1469,14 @@ func (bf *bareReceiveFacts) rangeMisses(recv chanOp, result pendingResult) bool 
 		return false
 	}
 
-	return slices.ContainsFunc(bf.reassigned[recv.obj], func(change reassignment) bool {
+	// The range keeps its entry channel even if the worker later sends
+	// through a reassigned copy of that channel.
+	channel := recv.obj
+	if recv.named == result.obj {
+		channel = recv.named
+	}
+
+	return slices.ContainsFunc(bf.reassigned[channel], func(change reassignment) bool {
 		return spans(recv.ranged, change.start) && !bf.leavesAfter(recv.ranged, change.start)
 	})
 }
@@ -1829,10 +1882,10 @@ func reportBareReceives(pass *analysis.Pass, facts *bareReceiveFacts) {
 		// A wait on the result's own variable is reported only when that
 		// variable holds a new channel by then, so a select on it would wait
 		// on the new channel too.
-		case result == recv.obj:
+		case result == recv.obj || result == recv.named:
 			pass.Reportf(recv.pos,
 				"bare receive from %[1]s can block until the test times out, since the goroutine sends on the channel %[1]s held before it was replaced; save that channel in another variable before replacing %[1]s and receive from it",
-				recv.obj.Name())
+				result.Name())
 		case facts.mayReplaceResult(started, result, recv):
 			pass.Reportf(recv.pos,
 				"bare receive from %[1]s can block until the test times out if the goroutine ends first, because %[2]s can hold a different channel by the time of the receive; save the channel %[2]s held at launch and select on it and %[1]s",

@@ -3691,3 +3691,142 @@ wait:
 	result = make(chan error)
 	goto wait
 }
+
+// Not flagged: the worker sends through result, which still holds done while
+// the test waits on it, since the write to result comes after the receive.
+func TestPassesCapturedCopyWrittenAfterWait(t *testing.T) {
+	done := make(chan error, resultSlots)
+	result := done
+	go func() {
+		result <- serve()
+	}()
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	result = nil
+}
+
+// Not flagged: the read through result takes the worker's result before the
+// wait on held, and result holds done until the write after both.
+func TestPassesCapturedCopyReadBeforeOtherWait(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	result := done
+	go func() {
+		result <- fetch(srv)
+	}()
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	<-held
+	result = nil
+}
+
+// Not flagged: a pass that skips the read leaves its result for the next
+// pass's receive through result, which holds done until the write after the
+// loop.
+func TestPassesCapturedCopySkippedReadInLoop(t *testing.T) {
+	done := make(chan error, resultSlots)
+	result := done
+	for pass := range 2 {
+		if pass == 0 {
+			go func() { result <- serve() }()
+			continue
+		}
+		<-result
+	}
+	result = nil
+}
+
+// Not flagged: the post statement reads each pass's result through result,
+// which holds done until the write after the loop, before the next pass waits
+// on ready.
+func TestPassesCapturedCopyReadInPostBeforeNextWait(t *testing.T) {
+	const passes = 2
+	ready := make(chan struct{}, passes)
+	ready <- struct{}{}
+	ready <- struct{}{}
+	done := make(chan error, resultSlots)
+	result := done
+	for pass := 0; pass < passes; pass, _ = pass+1, <-result {
+		<-ready
+		go func() { result <- serve() }()
+	}
+	result = nil
+}
+
+// Flagged: the worker took the channel done held at launch, and the write
+// through ptr replaces it before the wait. Clearing ptr afterward does not
+// undo that write.
+func TestReportedWaitAfterWriteThroughClearedPointer(t *testing.T) {
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) { out <- serve() }(done)
+	ptr := &done
+	*ptr = make(chan error)
+	ptr = nil
+	<-done // want `goroutine sends on the channel done held before it was replaced`
+}
+
+// Not flagged: ptr points at spare by the time of the write through it, so
+// done still holds the channel the worker took.
+func TestPassesWriteThroughRetargetedPointer(t *testing.T) {
+	done := make(chan error, resultSlots)
+	spare := make(chan error, resultSlots)
+	go func(out chan<- error) { out <- serve() }(done)
+	ptr := &done
+	ptr = &spare
+	*ptr = make(chan error)
+	<-done
+}
+
+// The range keeps reading done after result changes. The worker sends on
+// the replacement, so the next iteration can wait on held with that result unread.
+func TestReportedRangeOverReassignedCapturedCopy(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots+1)
+	done <- nil
+	done <- nil
+	result := done
+	var launched bool
+	for range result {
+		if launched {
+			<-held // want `receive both in one select`
+			return
+		}
+		result = make(chan error, resultSlots)
+		go func() { result <- fetch(srv) }()
+		launched = true
+	}
+}
+
+// Each pass makes a new channel. The second pass waits on its own copy
+// while the worker sends through the copy from the first pass.
+func TestReportedCapturedCopyOfNewChannelEachPass(t *testing.T) {
+	for pass := range 2 {
+		done := make(chan error, resultSlots)
+		result := done
+		if pass == 0 {
+			go func() { result <- serve() }()
+			continue
+		}
+		<-result // want `goroutine sends on the channel result held before it was replaced`
+		result = nil
+	}
+}
+
+// The worker captures the first pass's replacement. The next pass copies
+// done again, so its receive cannot read the worker's result.
+func TestReportedCapturedReplacementFromPreviousPass(t *testing.T) {
+	done := make(chan error, resultSlots)
+	for pass := range 2 {
+		result := done
+		if pass > 0 {
+			<-result // want `goroutine sends on the channel result held before it was replaced`
+			return
+		}
+		result = make(chan error, resultSlots)
+		go func() { result <- serve() }()
+	}
+}
