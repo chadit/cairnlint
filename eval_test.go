@@ -42,6 +42,8 @@ type expectation struct {
 	rule     string
 }
 
+// String renders exp in the path:line rule form that findings take, so an
+// expectation compares directly against a found line.
 func (exp expectation) String() string {
 	return exp.position + " " + exp.rule
 }

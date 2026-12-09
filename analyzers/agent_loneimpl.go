@@ -168,8 +168,10 @@ func specInterfaces(pass *analysis.Pass, genDecl *ast.GenDecl) []declaredInterfa
 	return found
 }
 
-// An empty interface constrains nothing and a type-set constraint is not
-// implemented by ordinary types, so neither is countable.
+// interfaceDecl returns the interface typeSpec declares, and false when it
+// declares another kind of type, an empty interface, or a type-set
+// constraint. An empty interface constrains nothing and ordinary types do not
+// implement a type-set constraint, so neither is countable.
 func interfaceDecl(pass *analysis.Pass, typeSpec *ast.TypeSpec) (declaredInterface, bool) {
 	if _, isIface := typeSpec.Type.(*ast.InterfaceType); !isIface {
 		return declaredInterface{}, false
@@ -239,8 +241,10 @@ func soleImplementer(decl declaredInterface, implementers []*types.TypeName) (st
 	return sole, count == 1
 }
 
-// A type satisfying the interface both as a value and through its pointer is
-// still one implementation, so either match counts once.
+// implementsInterface reports whether typeName implements decl, never
+// counting the interface itself. A type satisfying the interface both as a
+// value and through its pointer is still one implementation, so either match
+// counts once.
 func implementsInterface(typeName *types.TypeName, decl declaredInterface) bool {
 	if types.Identical(typeName.Type(), decl.self) {
 		return false
@@ -249,8 +253,9 @@ func implementsInterface(typeName *types.TypeName, decl declaredInterface) bool 
 	return implementsByValueOrPointer(typeName.Type(), decl.iface)
 }
 
-// Methods declared on *T count, since a caller holding the address of a T
-// value can use it wherever the interface is wanted.
+// implementsByValueOrPointer reports whether typ or a pointer to it
+// implements iface. Methods declared on *T count, since a caller holding the
+// address of a T value can use it wherever the interface is wanted.
 func implementsByValueOrPointer(typ types.Type, iface *types.Interface) bool {
 	return types.Implements(typ, iface) || types.Implements(types.NewPointer(typ), iface)
 }

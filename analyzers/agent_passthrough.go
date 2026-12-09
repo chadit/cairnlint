@@ -9,8 +9,9 @@ import (
 	"golang.org/x/tools/go/analysis"
 )
 
-// inner is the type of the value the method forwards to, nil when the call
-// goes to a package-level function: a package qualifier has no entry in
+// passthroughMethod is one method whose body only forwards to target. Its
+// inner field is the type of the value the method forwards to, nil when the
+// call goes to a package-level function: a package qualifier has no entry in
 // TypesInfo.Types, while TypeOf would give the invalid type.
 type passthroughMethod struct {
 	inner  types.Type
@@ -19,8 +20,10 @@ type passthroughMethod struct {
 	pos    token.Pos
 }
 
-// Tracking the total alongside the forwarders is what separates a lone
-// forwarder on a working type from a type whose whole method set forwards.
+// receiverMethods counts one receiver's methods and keeps the ones that only
+// forward. Tracking the total alongside the forwarders is what separates a
+// lone forwarder on a working type from a type whose whole method set
+// forwards.
 type receiverMethods struct {
 	forward []passthroughMethod
 	total   int
@@ -80,7 +83,8 @@ func (index *passthroughIndex) collect(pass *analysis.Pass, file *ast.File) {
 	}
 }
 
-// A wrapper finding anchors on the type, not on whichever method came first.
+// recordTypePositions records where decl declares each type, so a wrapper
+// finding anchors on the type, not on whichever method came first.
 func recordTypePositions(decl ast.Decl, typePos map[string]token.Pos) {
 	genDecl, isGen := decl.(*ast.GenDecl)
 	if !isGen || genDecl.Tok != token.TYPE {
@@ -214,8 +218,10 @@ func typeBase(expr ast.Expr) ast.Expr {
 	}
 }
 
-// A body that branches, reshapes an argument, or handles an error is doing
-// work, so only a bare single call counts as a forward.
+// forwardTarget returns the selector that funcDecl's body calls when the body
+// is one call passing every parameter through in order. A body that branches,
+// reshapes an argument, or handles an error is doing work, so only a bare
+// single call counts as a forward.
 func forwardTarget(funcDecl *ast.FuncDecl) (*ast.SelectorExpr, bool) {
 	call, isSingleCall := soleCall(funcDecl.Body)
 	if !isSingleCall {
@@ -269,8 +275,9 @@ func forwardsAllParams(funcDecl *ast.FuncDecl, call *ast.CallExpr) bool {
 	return true
 }
 
-// A blank or unnamed parameter cannot be forwarded by name, so those report
-// false rather than a short list that would match the wrong call.
+// paramNames returns funcDecl's parameter names in order. A blank or unnamed
+// parameter cannot be forwarded by name, so either one makes it report false
+// instead of a short list that would match the wrong call.
 func paramNames(funcDecl *ast.FuncDecl) ([]string, bool) {
 	if funcDecl.Type.Params == nil {
 		return nil, true
@@ -295,7 +302,8 @@ func paramNames(funcDecl *ast.FuncDecl) ([]string, bool) {
 	return names, true
 }
 
-// Anything the walk cannot render falls back to the trailing method name.
+// renderSelector spells sel as the dotted path a diagnostic names. Anything
+// the walk cannot render falls back to the trailing method name.
 func renderSelector(sel *ast.SelectorExpr) string {
 	switch base := sel.X.(type) {
 	case *ast.Ident:
@@ -307,8 +315,9 @@ func renderSelector(sel *ast.SelectorExpr) string {
 	return sel.Sel.Name
 }
 
-// Indexing every imported interface costs more than the rest of the pass, so
-// it waits until some method forwards.
+// hasForwards reports whether any receiver has a forwarding method. Indexing
+// every imported interface costs more than the rest of the pass, so it waits
+// until some method forwards.
 func (index *passthroughIndex) hasForwards() bool {
 	for _, methods := range index.byReceiver {
 		if len(methods.forward) > 0 {
@@ -319,10 +328,11 @@ func (index *passthroughIndex) hasForwards() bool {
 	return false
 }
 
-// A forwarder is not removable when an interface the type implements declares
-// that method and the inner value does not implement that interface, because
-// the inner value cannot stand in for the wrapper. When the inner value
-// implements it too, the wrapper can go and the forward stands.
+// removableForwards returns the forwarders of recv a finding may suggest
+// removing. A forwarder is not removable when an interface the type
+// implements declares that method and the inner value does not implement that
+// interface, because the inner value cannot stand in for the wrapper. When the
+// inner value implements it too, the wrapper can go and the forward stands.
 func (index *passthroughIndex) removableForwards(pass *analysis.Pass, recv string, forward []passthroughMethod) []passthroughMethod {
 	wrapperType := pass.Pkg.Scope().Lookup(recv)
 	if wrapperType == nil {

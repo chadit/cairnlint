@@ -28,8 +28,9 @@ func singleCallWrapperAnalyzer() *analysis.Analyzer {
 	}
 }
 
-// target is the callee as the wrapper's file spells it, so an import alias
-// in the diagnostic matches what the caller would type.
+// singleCallWrapper is a function the analyzer reports, with target holding
+// the callee as the wrapper's file spells it, so an import alias in the
+// diagnostic matches what the caller would type.
 type singleCallWrapper struct {
 	name   *ast.Ident
 	target string
@@ -97,10 +98,11 @@ func asSingleCallWrapper(pass *analysis.Pass, funcDecl *ast.FuncDecl) (*types.Fu
 	return obj, singleCallWrapper{name: funcDecl.Name, target: types.ExprString(ast.Unparen(call.Fun))}, true
 }
 
-// An exported function or a //go:linkname target may have callers outside
-// the package that the pass cannot see, a method may satisfy an interface,
-// and a generic function cannot always hand its type parameters through, so
-// all of them are left to the reviewer.
+// returnedCall returns the call that funcDecl's lone return statement makes,
+// or nil. An exported function or a //go:linkname target may have callers
+// the pass cannot see, a method may satisfy an interface, and a generic
+// function cannot always hand its type parameters through, so all of them
+// return nil and are left to the reviewer.
 func returnedCall(funcDecl *ast.FuncDecl) *ast.CallExpr {
 	if funcDecl.Recv != nil || funcDecl.Name.IsExported() || funcDecl.Type.TypeParams != nil || funcDecl.Body == nil {
 		return nil
@@ -127,9 +129,9 @@ func returnedCall(funcDecl *ast.FuncDecl) *ast.CallExpr {
 	return call
 }
 
-// A builtin, a conversion, a call through a func value, a method, and a
-// function of the same package all return nil: none is a function another
-// package declares.
+// foreignFunc returns the function that call statically calls when another
+// package declares it. A builtin, a conversion, a call through a func value,
+// a method, and a function of the same package all return nil.
 func foreignFunc(pass *analysis.Pass, call *ast.CallExpr) *types.Func {
 	callee := typeutil.StaticCallee(pass.TypesInfo, call)
 	if callee == nil || callee.Signature().Recv() != nil {
@@ -143,11 +145,11 @@ func foreignFunc(pass *analysis.Pass, call *ast.CallExpr) *types.Func {
 	return callee
 }
 
-// Every parameter must appear once, as itself, in declaration order. A
-// dropped, blank, repeated, transformed, or reordered parameter carries a
-// choice of its own, as a reversed comparator does, so it is not reported.
-// A function with no parameters names a fixed call rather than wrapping
-// the caller's values, so it is skipped too.
+// forwardsParams reports whether call passes each parameter of sig once, as
+// itself, in declaration order, with every other argument fixed. A dropped,
+// blank, repeated, transformed, or reordered parameter carries a choice of
+// its own, as a reversed comparator does, so it is not reported. A function
+// with no parameters wraps none of the caller's values, so it is skipped.
 func forwardsParams(pass *analysis.Pass, sig *types.Signature, call *ast.CallExpr) bool {
 	params := sig.Params()
 	if params.Len() == 0 {
@@ -176,8 +178,9 @@ func forwardsParams(pass *analysis.Pass, sig *types.Signature, call *ast.CallExp
 	return next == params.Len() && forwardsVariadic(sig, call)
 }
 
-// A variadic parameter must reach the call through `...`; passing it as one
-// slice changes how the callee receives it.
+// forwardsVariadic reports whether a variadic parameter of sig reaches call
+// through `...`, and true when sig is not variadic. Passing the parameter as
+// one slice changes how the callee receives it.
 func forwardsVariadic(sig *types.Signature, call *ast.CallExpr) bool {
 	if !sig.Variadic() {
 		return true
@@ -203,8 +206,9 @@ func paramIndex(pass *analysis.Pass, params *types.Tuple, arg ast.Expr) (int, bo
 	return 0, false
 }
 
-// A local, a field, a call result, or a composite literal can vary or hold
-// a rule of its own, so only constants, nil, and package-level names count.
+// isFixedArg reports whether arg is a constant, nil, or a package-level
+// name. A local, a field, a call result, or a composite literal can vary or
+// hold a rule of its own, so none of them counts.
 func isFixedArg(pass *analysis.Pass, arg ast.Expr) bool {
 	value := pass.TypesInfo.Types[arg]
 	if value.Value != nil || value.IsNil() {
@@ -224,8 +228,9 @@ func isFixedArg(pass *analysis.Pass, arg ast.Expr) bool {
 	return obj.Parent() == obj.Pkg().Scope()
 }
 
-// A wrapper that changes the result type, such as returning an interface
-// in place of the callee's concrete type, hides that type on purpose.
+// sameResults reports whether sig returns the same types that call returns.
+// A wrapper that changes the result type, such as returning an interface in
+// place of the callee's concrete type, hides that type on purpose.
 func sameResults(pass *analysis.Pass, sig *types.Signature, call *ast.CallExpr) bool {
 	results := sig.Results()
 	callType := pass.TypesInfo.TypeOf(call)
@@ -244,8 +249,9 @@ func sameResults(pass *analysis.Pass, sig *types.Signature, call *ast.CallExpr) 
 	return true
 }
 
-// A wrapper used as a func value, not only called, stands in where the
-// callee's own signature does not fit, so it cannot be inlined.
+// dropValueUses removes from wrappers every function the package uses as a
+// value instead of calling it. A wrapper used as a func value stands in where
+// the callee's own signature does not fit, so it cannot be inlined.
 func dropValueUses(pass *analysis.Pass, insp *inspector.Inspector, wrappers map[*types.Func]singleCallWrapper) {
 	if len(wrappers) == 0 {
 		return
@@ -286,10 +292,11 @@ func hasLinkname(doc *ast.CommentGroup) bool {
 	return false
 }
 
-// A function a build constraint swaps per platform picks a different callee
-// or result type in each build, so callers cannot inline it. A file of
-// another package, such as a `//go:build ignore` generator in package main,
-// swaps nothing.
+// ignoredFuncNames returns the top-level names that the package's ignored
+// files declare. A function a build constraint swaps per platform picks a
+// different callee or result type in each build, so callers cannot inline it.
+// A file of another package, such as a `//go:build ignore` generator in
+// package main, swaps nothing.
 func ignoredFuncNames(pass *analysis.Pass) map[string]bool {
 	names := make(map[string]bool)
 
@@ -302,7 +309,9 @@ func ignoredFuncNames(pass *analysis.Pass) map[string]bool {
 	return names
 }
 
-// A file that fails to parse names nothing, so its wrappers stay reported.
+// topLevelNames returns the function and variable names that the file at
+// path declares when it belongs to package pkgName. A file that fails to
+// parse names nothing, so its wrappers stay reported.
 func topLevelNames(path, pkgName string) []string {
 	file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.SkipObjectResolution)
 	if err != nil || file.Name.Name != pkgName {
@@ -318,8 +327,10 @@ func topLevelNames(path, pkgName string) []string {
 	return names
 }
 
-// Another build may declare the name as a package-level variable holding a
-// func, such as `var openFile = os.Create`, instead of as a function.
+// declNames returns the names decl declares as functions or variables.
+// Another build may declare a wrapper's name as a package-level variable
+// holding a func, such as `var openFile = os.Create`, instead of as a
+// function.
 func declNames(decl ast.Decl) []string {
 	switch typed := decl.(type) {
 	case *ast.FuncDecl:

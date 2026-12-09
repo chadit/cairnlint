@@ -43,6 +43,8 @@ const (
 // tool the way a user does rather than calling into package main.
 var binaryPath string //nolint:gochecknoglobals // written once by TestMain before any test runs
 
+// TestMain builds the cairnlint binary into binaryPath once before any test
+// runs and removes it after the last one.
 func TestMain(m *testing.M) {
 	os.Exit(runWithBinary(m))
 }

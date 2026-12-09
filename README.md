@@ -168,7 +168,7 @@ mode turns on automatically with no flag needed.
 | OpenCode | `OPENCODE_CLIENT` |
 | Any tool | `CAIRNLINT_AGENT` |
 
-#### Set CAIRNLINT_AGENT=1 for tools without auto-detection
+#### Set `CAIRNLINT_AGENT=1` for tools without auto-detection
 
 Some tools (Aider, Continue.dev, Windsurf) don't set
 identifying environment variables. For these, set

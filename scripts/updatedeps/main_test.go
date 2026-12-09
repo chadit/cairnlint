@@ -33,6 +33,8 @@ const (
 // the way make update-deps does rather than calling into package main.
 var binaryPath string //nolint:gochecknoglobals // written once by TestMain before any test runs
 
+// TestMain builds the updatedeps binary into binaryPath once before any test
+// runs and removes it after the last one.
 func TestMain(m *testing.M) {
 	os.Exit(runWithBinary(m))
 }
@@ -68,8 +70,9 @@ type fixtureVersion struct {
 	version   string
 }
 
-// Publish times either side of the -min-age-days wait. They are days away
-// from it, so the moment the program reads the clock cannot change a case.
+// oldRelease and youngRelease return publish times either side of the
+// -min-age-days wait. They are days away from it, so the moment the program
+// reads the clock cannot change a case.
 func oldRelease() time.Time   { return time.Now().AddDate(0, 0, -30) }
 func youngRelease() time.Time { return time.Now().Add(-24 * time.Hour) }
 

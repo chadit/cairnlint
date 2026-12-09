@@ -53,8 +53,10 @@ func runAgentLoneParam(pass *analysis.Pass) (any, error) {
 	return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
 }
 
-// Declarations come from production files only, so a helper that exists to
-// serve a test is not reported, while call sites below still count test files.
+// collectCallees returns an empty usage record for each function addCallee
+// accepts. Declarations come from production files only, so a helper that
+// exists to serve a test is not reported, while recordReferences still counts
+// call sites in test files.
 func collectCallees(pass *analysis.Pass) map[*types.Func]*calleeUsage {
 	usage := make(map[*types.Func]*calleeUsage)
 
@@ -87,7 +89,8 @@ func addCallee(pass *analysis.Pass, decl ast.Decl, usage map[*types.Func]*callee
 	}
 }
 
-// A variadic tail has no fixed argument position to compare across call sites.
+// isVariadic reports whether funcDecl ends in a variadic parameter, which has
+// no fixed argument position to compare across call sites.
 func isVariadic(funcDecl *ast.FuncDecl) bool {
 	params := funcDecl.Type.Params.List
 	if len(params) == 0 {
@@ -99,8 +102,10 @@ func isVariadic(funcDecl *ast.FuncDecl) bool {
 	return isEllipsis
 }
 
-// Arguments are only visible where the call is written out, so a callee whose
-// name is passed as a value could be invoked with anything and is dropped.
+// recordReferences records the arguments of every call to a tracked callee
+// and marks a callee whose name appears outside a call. Arguments are only
+// visible where the call is written out, so a callee passed as a value could
+// be invoked with anything and is dropped.
 func recordReferences(pass *analysis.Pass, usage map[*types.Func]*calleeUsage) {
 	callees := make(map[*ast.Ident]bool)
 
@@ -177,8 +182,10 @@ func identOf(expr ast.Expr) *ast.Ident {
 	return nil
 }
 
-// A single call site proves nothing about variation, so two are the minimum
-// before "always receives" means anything.
+// reportLoneParams reports each parameter of callee that receives the same
+// constant at every call site, once callee has two or more call sites and is
+// never used as a value. A single call site proves nothing about variation, so
+// two are the minimum before "always receives" means anything.
 func reportLoneParams(pass *analysis.Pass, callee *types.Func, seen *calleeUsage) {
 	if seen.escapes || len(seen.callSet) < 2 {
 		return
@@ -194,8 +201,9 @@ func reportLoneParams(pass *analysis.Pass, callee *types.Func, seen *calleeUsage
 	}
 }
 
-// A blank parameter the body cannot read is already another linter's finding,
-// so it is left out rather than reported twice.
+// paramPositions maps the argument index of each named parameter to its
+// identifier. A blank parameter the body cannot read is already another
+// linter's finding, so it is left out instead of being reported twice.
 func paramPositions(funcDecl *ast.FuncDecl) map[int]*ast.Ident {
 	positions := make(map[int]*ast.Ident)
 
@@ -233,8 +241,10 @@ func sharedConstant(pass *analysis.Pass, callSet [][]ast.Expr, index int) (strin
 	return shared.display, shared.key != ""
 }
 
-// String rather than ExactString for display: a rational prints as a decimal
-// instead of a fraction, and a string over 72 characters is cut with "...".
+// constantOf returns the comparison key and display text of arg when it is a
+// constant or nil. The display uses String instead of ExactString, so a
+// rational prints as a decimal instead of a fraction and a string over 72
+// characters is cut with "...".
 func constantOf(pass *analysis.Pass, arg ast.Expr) (constantArg, bool) {
 	info, known := pass.TypesInfo.Types[arg]
 	if !known {
