@@ -62,10 +62,9 @@ func runBareChanReceive(pass *analysis.Pass) (any, error) {
 }
 
 // chanOp is a receive from a channel named by an identifier, written at pos.
-// at is where it runs: the select's start for a receive in a case operand,
-// after the communication for one on the left of a case assignment, or after
-// the body for one in a for loop's post statement. seq keeps source order
-// among receives sharing one at. bare marks a receive outside a select case.
+// at is where it runs, which differs from pos for a receive inside a select
+// case's communication or a for loop's post statement. seq orders receives
+// sharing one at. bare marks a receive outside a select case.
 type chanOp struct {
 	obj  types.Object
 	pos  token.Pos
@@ -137,6 +136,7 @@ type bareReceiveFacts struct {
 	deferred      map[*ast.CallExpr]bool
 	labeledBodies map[types.Object]*ast.BlockStmt
 	reassigned    map[types.Object][]reassignment
+	posts         map[*ast.BlockStmt]ast.Stmt
 	info          *types.Info
 	goroutines    []startedGoroutine
 	selects       []*ast.SelectStmt
@@ -158,6 +158,7 @@ func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 		deferred:      map[*ast.CallExpr]bool{},
 		labeledBodies: map[types.Object]*ast.BlockStmt{},
 		reassigned:    map[types.Object][]reassignment{},
+		posts:         map[*ast.BlockStmt]ast.Stmt{},
 		info:          info,
 	}
 
@@ -222,7 +223,7 @@ func (bf *bareReceiveFacts) record(node ast.Node) {
 		}
 
 		if obj := closedChan(typed, bf.info); obj != nil {
-			bf.bodyFires = append(bf.bodyFires, chanFire{obj: obj, pos: typed.Pos(), from: typed.End()})
+			bf.bodyFires = append(bf.bodyFires, chanFire{obj: obj, pos: typed.Pos(), from: bf.firedFrom(typed)})
 		}
 	}
 }
@@ -235,6 +236,7 @@ func (bf *bareReceiveFacts) recordFor(stmt *ast.ForStmt) {
 	// Go runs the post statement after each pass, so a receive written there
 	// runs after the body it precedes in the source.
 	if stmt.Post != nil {
+		bf.posts[stmt.Body] = stmt.Post
 		bf.moveReceives(stmt.Post, stmt.Body.End(), 0)
 	}
 }
@@ -248,7 +250,21 @@ func (bf *bareReceiveFacts) sendFire(obj types.Object, send *ast.SendStmt) chanF
 		return chanFire{obj: obj, pos: clause.Colon, from: clause.Colon}
 	}
 
-	return chanFire{obj: obj, pos: send.Pos(), from: send.End()}
+	return chanFire{obj: obj, pos: send.Pos(), from: bf.firedFrom(send)}
+}
+
+// firedFrom returns where a send or close at node counts as made: after the
+// body for one in a for loop's post statement, since Go runs that statement
+// after each pass, or else right after node.
+func (bf *bareReceiveFacts) firedFrom(node ast.Node) token.Pos {
+	// At most one post statement can hold node, so map order does not matter.
+	for body, post := range bf.posts {
+		if spans(post, node.Pos()) {
+			return body.End()
+		}
+	}
+
+	return node.End()
 }
 
 // recordReassignment notes at as where node, an assignment or a range with =,
@@ -499,27 +515,63 @@ func (bf *bareReceiveFacts) unreadNextPass(result pendingResult, wait pathGoal) 
 
 // unreadLaterPass reports whether a goroutine started on one pass of loop
 // can leave its result unread at wait.until on a later pass: some path ends
-// that pass without reading the result or making the awaited channel, and
-// the next pass can reach wait.until without the reads and events that
-// readOnNextPass counts.
+// that pass, post statement included, without reading the result or making
+// the awaited channel, and the next pass can reach wait.until without the
+// reads and events that readOnNextPass counts.
 func (bf *bareReceiveFacts) unreadLaterPass(result pendingResult, loop *ast.BlockStmt, wait pathGoal) bool {
 	goStmt := result.launch
 	skipped := bf.casesSkipping(goStmt.Pos())
 
 	// A fire anywhere on the pass, by goStmt itself or by another goroutine or
 	// the body, leaves the channel made for the next pass unless an assignment
-	// after it starts the channel over.
-	passLeavesUnread := func(point token.Pos) bool {
-		passEnd := &chanOp{pos: point, at: point}
+	// after it starts the channel over. The post statement runs after any such
+	// assignment, so its fires always count, while its reads miss a bound
+	// result whose channel the pass replaced.
+	passLeavesUnread := func(point nextPassPoint) bool {
+		passEnd := &chanOp{pos: point.pos, at: point.pos}
 
-		return slices.ContainsFunc(bf.fireSets(wait.until.obj, loop.Lbrace, point), func(fires []token.Pos) bool {
-			return !bf.receivedBetween(result, goStmt.End(), pathGoal{events: append(fires, skipped...), until: passEnd})
+		readObj := result.obj
+		if bf.replacedBefore(result, point.pos) {
+			readObj = nil
+		}
+
+		post := bf.postEvents(point.body, readObj, wait.until.obj)
+
+		return slices.ContainsFunc(bf.fireSets(wait.until.obj, loop.Lbrace, point.pos), func(fires []token.Pos) bool {
+			events := slices.Concat(fires, skipped, post)
+
+			return !bf.receivedBetween(result, goStmt.End(), pathGoal{events: events, until: passEnd})
 		})
 	}
 
-	return slices.ContainsFunc(bf.nextPassPoints(goStmt, loop), func(point token.Pos) bool {
-		return passLeavesUnread(point) && !bf.readOnNextPass(result, loop, point, wait)
+	return slices.ContainsFunc(bf.nextPassPoints(goStmt, loop), func(point nextPassPoint) bool {
+		return passLeavesUnread(point) && !bf.readOnNextPass(result, loop, point.pos, wait)
 	})
+}
+
+// postEvents returns where the post statement of the loop with body receives
+// from readObj or sends on or closes fireObj, or nil when the loop has none.
+func (bf *bareReceiveFacts) postEvents(body *ast.BlockStmt, readObj, fireObj types.Object) []token.Pos {
+	post := bf.posts[body]
+	if post == nil {
+		return nil
+	}
+
+	var events []token.Pos
+
+	for _, recv := range bf.receives {
+		if recv.obj == readObj && spans(post, recv.pos) {
+			events = append(events, recv.pos)
+		}
+	}
+
+	for _, fire := range bf.bodyFires {
+		if fire.obj == fireObj && spans(post, fire.pos) {
+			events = append(events, fire.pos)
+		}
+	}
+
+	return events
 }
 
 // readOnNextPass reports whether every path from the top of loop to
@@ -563,14 +615,22 @@ func (bf *bareReceiveFacts) casesSkipping(pos token.Pos) []token.Pos {
 	return colons
 }
 
-// nextPassPoints returns the closing brace and continues that can start
-// another iteration after goStmt, up to the first known exit.
-func (bf *bareReceiveFacts) nextPassPoints(goStmt *ast.GoStmt, loop *ast.BlockStmt) []token.Pos {
-	var points []token.Pos
+// nextPassPoint is where a pass can end and start another iteration, with
+// the body of the loop it starts again, whose post statement runs first.
+type nextPassPoint struct {
+	body *ast.BlockStmt
+	pos  token.Pos
+}
+
+// nextPassPoints returns the closing brace of loop and the continues that can
+// start another iteration after goStmt, up to the first known exit, each with
+// the loop body it starts again: loop for the brace, or the continue's target.
+func (bf *bareReceiveFacts) nextPassPoints(goStmt *ast.GoStmt, loop *ast.BlockStmt) []nextPassPoint {
+	var points []nextPassPoint
 
 	limit := bf.passLimit(goStmt, loop)
 	if loop.Rbrace < limit {
-		points = append(points, loop.Rbrace)
+		points = append(points, nextPassPoint{pos: loop.Rbrace, body: loop})
 	}
 
 	for _, branch := range bf.continues {
@@ -580,7 +640,7 @@ func (bf *bareReceiveFacts) nextPassPoints(goStmt *ast.GoStmt, loop *ast.BlockSt
 
 		target := bf.branchedBody(branch)
 		if target != nil && spans(target, loop.Pos()) {
-			points = append(points, branch.Pos())
+			points = append(points, nextPassPoint{pos: branch.Pos(), body: target})
 		}
 	}
 

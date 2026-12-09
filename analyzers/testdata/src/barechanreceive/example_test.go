@@ -1824,3 +1824,72 @@ func TestPassesResultReplacedBeforeLaunch(t *testing.T) {
 		continue
 	}
 }
+
+// Flagged: Go runs the post statement after the body, so the first pass blocks
+// on held before the post sends on it, with the worker's result unread on done.
+func TestReportedPostSendRunsAfterBody(t *testing.T) {
+	held := make(chan bool, resultSlots)
+	srv := newFakeServer(func() {})
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	for ; ; held <- true {
+		<-held // want `receive`
+	}
+}
+
+// Not flagged: the post statement sends on held after each pass, so the pass
+// after the one that started the worker finds held made.
+func TestPassesPostSendBeforeNextPass(t *testing.T) {
+	held := make(chan bool, resultSlots)
+	srv := newFakeServer(func() {})
+	done := make(chan error, resultSlots)
+	for pass := 0; ; held <- true {
+		if pass > 0 {
+			<-held
+			break
+		}
+		go func() {
+			done <- fetch(srv)
+		}()
+		pass++
+	}
+}
+
+// Not flagged: the post statement reads done after each pass, so a later pass
+// waits on held only after receiving the previous worker's result.
+func TestPassesPostReceiveBeforeNextPass(t *testing.T) {
+	held := make(chan struct{}, resultSlots)
+	srv := newFakeServer(func() { held <- struct{}{} })
+	done := make(chan bool, resultSlots)
+	for pass, more := 0, true; more; pass, more = pass+1, <-done {
+		if pass > 0 {
+			<-held
+		}
+		go func() {
+			done <- fetch(srv) == nil
+		}()
+	}
+}
+
+// Not flagged: a continue runs the post statement too, so the next pass waits
+// on held only after the post reads the worker's result. The return keeps the
+// closing brace off every path, leaving the continue as the only way on.
+func TestPassesPostReceiveAfterContinue(t *testing.T) {
+	held := make(chan struct{}, resultSlots)
+	srv := newFakeServer(func() { held <- struct{}{} })
+	done := make(chan bool, resultSlots)
+	for pass, more := 0, true; more; pass, more = pass+1, <-done {
+		if pass > 0 {
+			<-held
+		}
+		go func() {
+			done <- fetch(srv) == nil
+		}()
+		if pass < resultSlots {
+			continue
+		}
+		return
+	}
+}
