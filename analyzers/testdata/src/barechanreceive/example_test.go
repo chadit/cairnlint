@@ -2876,3 +2876,93 @@ func TestPassesBreakSkipsPostReceive(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Flagged: the default case restarts the inner loop, whose next pass can
+// continue the outer loop above the select. The outer loop runs one pass, so
+// that goes on to held with done unread.
+func TestReportedEndlessLoopContinueOuterBeforeSelect(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	var retry bool
+	go func() {
+		done <- fetch(srv)
+	}()
+outer:
+	for range resultSlots {
+		for {
+			if retry {
+				continue outer
+			}
+			select {
+			case <-done:
+				break outer
+			default:
+				retry = true
+				continue
+			}
+		}
+	}
+	<-held // want `receive`
+}
+
+// Not flagged: the continue above the select starts an outer loop with no
+// condition over, which comes back to the select, so only the case that reads
+// done goes on to held.
+func TestPassesEndlessLoopContinueOuterRestarts(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	var retry bool
+	go func() {
+		done <- fetch(srv)
+	}()
+outer:
+	for {
+		for {
+			if retry {
+				retry = false
+				continue outer
+			}
+			select {
+			case <-done:
+				break outer
+			default:
+				retry = true
+				continue
+			}
+		}
+	}
+	<-held
+}
+
+// Flagged: Go runs the deferred function only as the goroutine returns, after
+// the send on out reaches done, so the result sits unread.
+func TestReportedDeferredParameterClear(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		defer func() { out = nil }()
+		out <- fetch(srv)
+	}(done)
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the deferred function points out at a new channel before it
+// sends, so nothing the goroutine sends reaches done.
+func TestPassesDeferredReassignmentBeforeSend(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		defer func() {
+			out = make(chan error, resultSlots)
+			out <- fetch(srv)
+		}()
+	}(done)
+	<-held
+}

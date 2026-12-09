@@ -129,6 +129,18 @@ type pathGoal struct {
 	events []token.Pos
 }
 
+// fireSpan is the stretch fireSets and firesBetween search: after from and
+// ahead of until, on a path that ran the statement at ran.
+type fireSpan struct {
+	from, until, ran token.Pos
+}
+
+// selectCase is one case of a select, with the select that holds it.
+type selectCase struct {
+	stmt *ast.SelectStmt
+	comm *ast.CommClause
+}
+
 // bareReceiveFacts holds what one function body does with its channels,
 // in source order, leaving nested function literals to their own check.
 type bareReceiveFacts struct {
@@ -477,18 +489,25 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	started := startedGoroutine{stmt: stmt, bound: map[types.Object]bool{}}
 	passed := passedArgs(stmt, lit, bf.info)
 	posts := postEnds(lit.Body)
-	assignedAt := firstAssignments(lit.Body, posts, bf.info)
+	writes := writesIn(lit.Body, posts, bf.info)
+	deferred := deferredBodies(lit.Body)
 
-	// A send or close on a parameter that runs before the body first assigns
-	// that parameter reaches the channel the go statement passed for it. One in
-	// a for loop's post statement runs after the loop body. Anything else, nil
-	// included, stays as it is.
-	reached := func(ch types.Object, pos token.Pos) types.Object {
-		arg, isParam := passed[ch]
-		assigned, isAssigned := assignedAt[ch]
+	// A send or close on a parameter reaches the channel the go statement passed
+	// for it unless a write to the parameter runs first. A write in a post
+	// statement runs after its loop body, and one in a deferred function literal
+	// runs only as its function returns, so it counts only for code inside it.
+	reached := func(channel types.Object, pos token.Pos) types.Object {
+		arg, isParam := passed[channel]
+		runsAt := effectIn(posts, pos)
 
-		if !isParam || (isAssigned && effectIn(posts, pos) >= assigned) {
-			return ch
+		writtenFirst := slices.ContainsFunc(writes[channel], func(at token.Pos) bool {
+			holder := innermostSpanning(deferred, at)
+
+			return at <= runsAt && (holder == nil || spans(holder, pos))
+		})
+
+		if !isParam || writtenFirst {
+			return channel
 		}
 
 		return arg
@@ -522,20 +541,21 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 }
 
 // firesBetween returns where the body sends on or closes obj, or starts a
-// goroutine that does so before returning, after from and ahead of until. A
-// fire in a loop's post statement that a path starting at from and running ran
-// can skip is left out.
-func (bf *bareReceiveFacts) firesBetween(obj types.Object, from, until, ran token.Pos) []token.Pos {
+// goroutine that does so before returning, after span.from and ahead of
+// span.until. A fire in a loop's post statement that a path starting at
+// span.from and running span.ran can skip is left out.
+func (bf *bareReceiveFacts) firesBetween(obj types.Object, span fireSpan) []token.Pos {
 	var fires []token.Pos
 
 	for _, stmt := range bf.fired[obj] {
-		if stmt.Pos() > from && stmt.End() < until {
+		if stmt.Pos() > span.from && stmt.End() < span.until {
 			fires = append(fires, stmt.Pos())
 		}
 	}
 
 	for _, fire := range bf.bodyFires {
-		if fire.obj == obj && fire.from > from && fire.from < until && !bf.postSkipped(fire.pos, until, from, ran) {
+		if fire.obj == obj && fire.from > span.from && fire.from < span.until &&
+			!bf.postSkipped(fire.pos, span.until, span.from, span.ran) {
 			fires = append(fires, fire.pos)
 		}
 	}
@@ -563,7 +583,7 @@ func (bf *bareReceiveFacts) unreadAtWait(recv chanOp) types.Object {
 // checked runs the launch, so a loop holding it ran a pass, and its post
 // statement runs unless a break skips it.
 func (bf *bareReceiveFacts) unreadFrom(started startedGoroutine, recv chanOp) types.Object {
-	for _, fires := range bf.fireSets(recv.obj, token.NoPos, recv.at, started.stmt.Pos()) {
+	for _, fires := range bf.fireSets(recv.obj, fireSpan{from: token.NoPos, until: recv.at, ran: started.stmt.Pos()}) {
 		if result := bf.firstUnread(started, pathGoal{events: fires, until: &recv}); result != nil {
 			return result
 		}
@@ -572,16 +592,17 @@ func (bf *bareReceiveFacts) unreadFrom(started startedGoroutine, recv chanOp) ty
 	return nil
 }
 
-// fireSets returns the fires that can leave obj made at until, one set per
-// way a path that starts at from and runs ran gets there: every fire in
-// between, and for each assignment to obj in between, the fires after it plus
-// the select cases that skip it, since the assignment starts obj over.
-func (bf *bareReceiveFacts) fireSets(obj types.Object, from, until, ran token.Pos) [][]token.Pos {
-	sets := [][]token.Pos{bf.firesBetween(obj, from, until, ran)}
+// fireSets returns the fires that can leave obj made at span.until, one set
+// per way a path that starts at span.from and runs span.ran gets there: every
+// fire in between, and for each assignment to obj in between, the fires after
+// it plus the select cases that skip it, since the assignment starts obj over.
+func (bf *bareReceiveFacts) fireSets(obj types.Object, span fireSpan) [][]token.Pos {
+	sets := [][]token.Pos{bf.firesBetween(obj, span)}
 
 	for _, change := range bf.reassigned[obj] {
-		if change.at > from && change.at < until {
-			sets = append(sets, append(bf.firesBetween(obj, change.at, until, ran), bf.casesSkipping(change.start)...))
+		if change.at > span.from && change.at < span.until {
+			later := fireSpan{from: change.at, until: span.until, ran: span.ran}
+			sets = append(sets, append(bf.firesBetween(obj, later), bf.casesSkipping(change.start)...))
 		}
 	}
 
@@ -677,13 +698,13 @@ func (bf *bareReceiveFacts) unreadLaterPass(result pendingResult, loop *ast.Bloc
 		}
 
 		fireObj := wait.until.obj
-		if bf.remadeOnNextPass(loop, point, wait) {
+		if bf.remadeOnNextPass(point, wait) {
 			fireObj = nil
 		}
 
 		post := bf.postEvents(point.body, readObj, fireObj)
 
-		return slices.ContainsFunc(bf.fireSets(fireObj, loop.Lbrace, point.pos, goStmt.Pos()), func(fires []token.Pos) bool {
+		return slices.ContainsFunc(bf.fireSets(fireObj, fireSpan{from: loop.Lbrace, until: point.pos, ran: goStmt.Pos()}), func(fires []token.Pos) bool {
 			events := slices.Concat(fires, skipped, post)
 
 			return !bf.receivedBetween(result, goStmt.End(), pathGoal{events: events, until: passEnd})
@@ -691,15 +712,16 @@ func (bf *bareReceiveFacts) unreadLaterPass(result pendingResult, loop *ast.Bloc
 	}
 
 	return slices.ContainsFunc(bf.nextPassPoints(goStmt, loop), func(point nextPassPoint) bool {
-		return passLeavesUnread(point) && !bf.readOnNextPass(result, loop, point, wait)
+		return passLeavesUnread(point) && !bf.readOnNextPass(result, point, wait)
 	})
 }
 
 // remadeOnNextPass reports whether the pass after point makes the channel
 // wait.until reads again with make before the wait, in the post statement Go
-// runs first or on every select path through loop's body that wait.events
-// leave uncovered, so a fire on the earlier pass reaches only the old channel.
-func (bf *bareReceiveFacts) remadeOnNextPass(loop *ast.BlockStmt, point nextPassPoint, wait pathGoal) bool {
+// runs first or on every select path through point.loop's body that
+// wait.events leave uncovered, so a fire on the earlier pass reaches only the
+// old channel.
+func (bf *bareReceiveFacts) remadeOnNextPass(point nextPassPoint, wait pathGoal) bool {
 	post := bf.posts[point.body]
 
 	return slices.ContainsFunc(bf.made[wait.until.obj], func(change reassignment) bool {
@@ -710,7 +732,7 @@ func (bf *bareReceiveFacts) remadeOnNextPass(loop *ast.BlockStmt, point nextPass
 		made := chanOp{pos: change.start, at: change.at}
 		events := slices.Concat([]token.Pos{change.start}, wait.events)
 
-		return spans(loop, change.start) && made.runsBefore(*wait.until) &&
+		return spans(point.loop, change.start) && made.runsBefore(*wait.until) &&
 			bf.anyOnEveryPath(pathGoal{events: events, until: wait.until})
 	})
 }
@@ -743,18 +765,19 @@ func (bf *bareReceiveFacts) postEvents(body *ast.BlockStmt, readObj, fireObj typ
 // readOnNextPass reports whether, after the pass ending at point, every path
 // from the next pass's start (a for condition or channel range included) to
 // wait.until receives result.obj or runs one of wait.events. A result channel
-// the pass, the post statement, or a make declared in loop replaced leaves the
-// goroutine on the old channel, so only wait.events count.
-func (bf *bareReceiveFacts) readOnNextPass(result pendingResult, loop *ast.BlockStmt, point nextPassPoint, wait pathGoal) bool {
-	if bf.replacedBefore(result, point.pos) || bf.replacedByPost(result, point.body) || bf.madeEachPass(result.obj, loop) {
+// the pass, the post statement, or a make declared in point.loop replaced
+// leaves the goroutine on the old channel, so only wait.events count.
+func (bf *bareReceiveFacts) readOnNextPass(result pendingResult, point nextPassPoint, wait pathGoal) bool {
+	if bf.replacedBefore(result, point.pos) || bf.replacedByPost(result, point.body) ||
+		bf.madeEachPass(result.obj, point.loop) {
 		return bf.anyOnEveryPath(wait)
 	}
 
 	// A range over anything but a channel evaluates its expression once, so
 	// a later pass starts inside the body.
-	start, hasStart := bf.passStarts[loop]
+	start, hasStart := bf.passStarts[point.loop]
 	if !hasStart {
-		start = loop.Lbrace
+		start = point.loop.Lbrace
 	}
 
 	return bf.receivedBetween(result, start, wait)
@@ -812,9 +835,12 @@ func (bf *bareReceiveFacts) casesSkipping(pos token.Pos) []token.Pos {
 	return colons
 }
 
-// nextPassPoint is where a pass can end and start another iteration, with
-// the body of the loop it starts again, whose post statement runs first.
+// nextPassPoint is where a pass of loop can end and start another iteration,
+// with body, the body of the loop it starts again, whose post statement runs
+// first. A continue of an outer loop starts that loop again, so body can hold
+// loop.
 type nextPassPoint struct {
+	loop *ast.BlockStmt
 	body *ast.BlockStmt
 	pos  token.Pos
 }
@@ -827,7 +853,7 @@ func (bf *bareReceiveFacts) nextPassPoints(goStmt *ast.GoStmt, loop *ast.BlockSt
 
 	limit := bf.passLimit(goStmt, loop)
 	if loop.Rbrace < limit {
-		points = append(points, nextPassPoint{pos: loop.Rbrace, body: loop})
+		points = append(points, nextPassPoint{loop: loop, body: loop, pos: loop.Rbrace})
 	}
 
 	for _, branch := range bf.continues {
@@ -837,7 +863,7 @@ func (bf *bareReceiveFacts) nextPassPoints(goStmt *ast.GoStmt, loop *ast.BlockSt
 
 		target := bf.branchedBody(branch)
 		if target != nil && spans(target, loop.Pos()) {
-			points = append(points, nextPassPoint{pos: branch.Pos(), body: target})
+			points = append(points, nextPassPoint{loop: loop, body: target, pos: branch.Pos()})
 		}
 	}
 
@@ -863,7 +889,8 @@ func (bf *bareReceiveFacts) passLimit(goStmt *ast.GoStmt, loop *ast.BlockStmt) t
 			continue
 		}
 
-		if comm, isComm := stmt.Body.List[picked].(*ast.CommClause); isComm && bf.endsFunction(stmt, comm) {
+		comm, isComm := stmt.Body.List[picked].(*ast.CommClause)
+		if isComm && bf.endsFunction(selectCase{stmt: stmt, comm: comm}) {
 			limit = min(limit, comm.End())
 		}
 	}
@@ -1092,8 +1119,10 @@ func (bf *bareReceiveFacts) everyCaseCovers(stmt *ast.SelectStmt, pos token.Pos,
 			continue
 		}
 
-		leaves := bf.leavesBefore(stmt, comm, goal.until.pos)
-		if index == eventCase && (leaves || bf.jumpsToward(stmt, comm, goal.until.pos, pos)) {
+		selCase := selectCase{stmt: stmt, comm: comm}
+
+		leaves := bf.leavesBefore(selCase, goal.until.pos)
+		if index == eventCase && (leaves || bf.jumpsToward(selCase, goal.until.pos, pos)) {
 			return false
 		}
 
@@ -1115,53 +1144,55 @@ func (bf *bareReceiveFacts) caseHolds(stmt *ast.SelectStmt, index int, goal path
 		return false
 	}
 
+	selCase := selectCase{stmt: stmt, comm: comm}
+
 	return slices.ContainsFunc(goal.events, func(pos token.Pos) bool {
-		return pickedCase(stmt, pos) == index && !bf.jumpsToward(stmt, comm, goal.until.pos, pos) &&
+		return pickedCase(stmt, pos) == index && !bf.jumpsToward(selCase, goal.until.pos, pos) &&
 			bf.onEveryPath(pos, comm, goal)
 	})
 }
 
-// leavesBefore reports whether every path through comm, a case of stmt, ends
-// the function or branches away from until.
-func (bf *bareReceiveFacts) leavesBefore(stmt *ast.SelectStmt, comm *ast.CommClause, until token.Pos) bool {
-	if len(comm.Body) == 0 || bf.jumpsToward(stmt, comm, until, comm.End()) {
+// leavesBefore reports whether every path through selCase.comm ends the function
+// or branches away from until.
+func (bf *bareReceiveFacts) leavesBefore(selCase selectCase, until token.Pos) bool {
+	if len(selCase.comm.Body) == 0 || bf.jumpsToward(selCase, until, selCase.comm.End()) {
 		return false
 	}
 
-	if branch, isBranch := comm.Body[len(comm.Body)-1].(*ast.BranchStmt); isBranch {
+	if branch, isBranch := selCase.comm.Body[len(selCase.comm.Body)-1].(*ast.BranchStmt); isBranch {
 		body := bf.branchedBody(branch)
 
-		return bf.restartsEndless(stmt, branch) || (body != nil && spans(body, until))
+		return bf.restartsEndless(selCase.stmt, branch) || (body != nil && spans(body, until))
 	}
 
-	return bf.stmtEndsFunction(comm.Body[len(comm.Body)-1])
+	return bf.stmtEndsFunction(selCase.comm.Body[len(selCase.comm.Body)-1])
 }
 
-// endsFunction reports whether comm, a case of stmt, ends in a statement that
-// ends the function and holds no break that leaves stmt before it.
-func (bf *bareReceiveFacts) endsFunction(stmt *ast.SelectStmt, comm *ast.CommClause) bool {
-	return len(comm.Body) > 0 && !bf.breaksSelect(stmt, comm) && bf.stmtEndsFunction(comm.Body[len(comm.Body)-1])
+// endsFunction reports whether selCase.comm ends in a statement that ends the
+// function and holds no break that leaves selCase.stmt before it.
+func (bf *bareReceiveFacts) endsFunction(selCase selectCase) bool {
+	return len(selCase.comm.Body) > 0 && !bf.breaksSelect(selCase) && bf.stmtEndsFunction(selCase.comm.Body[len(selCase.comm.Body)-1])
 }
 
-// breaksSelect reports whether some break in comm ends stmt, labeled or not,
-// since Go then goes on after stmt and skips the rest of the case.
-func (bf *bareReceiveFacts) breaksSelect(stmt *ast.SelectStmt, comm *ast.CommClause) bool {
+// breaksSelect reports whether some break in selCase.comm ends selCase.stmt, labeled or
+// not, since Go then goes on after selCase.stmt and skips the rest of the case.
+func (bf *bareReceiveFacts) breaksSelect(selCase selectCase) bool {
 	return slices.ContainsFunc(bf.breaks, func(branch *ast.BranchStmt) bool {
-		return spans(comm, branch.Pos()) && bf.breakTarget(branch) == stmt.Body
+		return spans(selCase.comm, branch.Pos()) && bf.breakTarget(branch) == selCase.stmt.Body
 	})
 }
 
-// jumpsToward reports whether some break or continue in comm, a case of stmt,
-// written before limit, goes on toward until and skips the rest of the case:
-// a break that ends stmt, or a break or continue of a statement holding stmt
+// jumpsToward reports whether some break or continue in selCase.comm, written
+// before limit, goes on toward until and skips the rest of the case: a break
+// that ends selCase.stmt, or a break or continue of a statement holding selCase.stmt
 // whose body does not hold until, since Go goes on after it once it ends.
-func (bf *bareReceiveFacts) jumpsToward(stmt *ast.SelectStmt, comm *ast.CommClause, until, limit token.Pos) bool {
+func (bf *bareReceiveFacts) jumpsToward(selCase selectCase, until, limit token.Pos) bool {
 	return slices.ContainsFunc(slices.Concat(bf.breaks, bf.continues), func(branch *ast.BranchStmt) bool {
-		if !spans(comm, branch.Pos()) || branch.Pos() >= limit {
+		if !spans(selCase.comm, branch.Pos()) || branch.Pos() >= limit {
 			return false
 		}
 
-		if bf.restartsEndless(stmt, branch) {
+		if bf.restartsEndless(selCase.stmt, branch) {
 			return false
 		}
 
@@ -1170,7 +1201,7 @@ func (bf *bareReceiveFacts) jumpsToward(stmt *ast.SelectStmt, comm *ast.CommClau
 			target = bf.branchedBody(branch)
 		}
 
-		return target == stmt.Body || (target != nil && spans(target, stmt.Pos()) && !spans(target, until))
+		return target == selCase.stmt.Body || (target != nil && spans(target, selCase.stmt.Pos()) && !spans(target, until))
 	})
 }
 
@@ -1202,19 +1233,34 @@ func (bf *bareReceiveFacts) stmtEndsFunction(stmt ast.Stmt) bool {
 	return false
 }
 
-// restartsEndless reports whether branch, in a case of stmt, is a continue of
-// a for loop with no condition whose next pass cannot leave the loop before
-// reaching stmt again. A break of the loop that a pass can reach without
-// running stmt, such as one in an if above it, lets the continue go on past it.
+// restartsEndless reports whether branch is a continue of a for loop with no
+// condition whose next pass cannot leave the loop before reaching stmt again.
+// An exit from the loop that a pass can reach without running stmt, such as
+// one in an if above it, lets the continue go on past it.
 func (bf *bareReceiveFacts) restartsEndless(stmt *ast.SelectStmt, branch *ast.BranchStmt) bool {
 	loop := bf.branchedBody(branch)
 	if branch.Tok != token.CONTINUE || !bf.endless[loop] {
 		return false
 	}
 
-	return !slices.ContainsFunc(bf.breaks, func(exit *ast.BranchStmt) bool {
-		return spans(loop, exit.Pos()) && bf.leavesLoop(exit, loop) && !reachedThrough(stmt, loop, exit.Pos())
+	return !slices.ContainsFunc(slices.Concat(bf.breaks, bf.continues), func(exit *ast.BranchStmt) bool {
+		return spans(loop, exit.Pos()) && bf.exitsEndless(stmt, exit, loop) && !reachedThrough(stmt, loop, exit.Pos())
 	})
+}
+
+// exitsEndless reports whether exit, a break or continue sitting in loop,
+// leaves loop: a break that ends it, or a continue of a loop holding it, since
+// Go goes on with that loop's next pass. A continue of an outer loop that has
+// no condition and cannot leave before stmt comes back to stmt, so it does
+// not count.
+func (bf *bareReceiveFacts) exitsEndless(stmt *ast.SelectStmt, exit *ast.BranchStmt, loop *ast.BlockStmt) bool {
+	if exit.Tok == token.BREAK {
+		return bf.leavesLoop(exit, loop)
+	}
+
+	target := bf.branchedBody(exit)
+
+	return target != nil && target != loop && spans(target, loop.Pos()) && !bf.restartsEndless(stmt, exit)
 }
 
 // reachedThrough reports whether a pass of loop reaches pos only through stmt:
@@ -1369,27 +1415,45 @@ func passedArgs(stmt *ast.GoStmt, lit *ast.FuncLit, info *types.Info) map[types.
 	return passed
 }
 
-// firstAssignments returns where body first writes each object, through an
-// assignment or a range that assigns its key or value to existing variables.
-// A write in a for loop's post statement, found in posts from postEnds, takes
-// effect after the body, since Go runs that statement after each pass.
-func firstAssignments(body *ast.BlockStmt, posts map[ast.Stmt]token.Pos, info *types.Info) map[types.Object]token.Pos {
-	first := map[types.Object]token.Pos{}
+// writesIn returns where body writes each object, through an assignment or a
+// range that assigns its key or value to existing variables. A write in a for
+// loop's post statement, found in posts from postEnds, takes effect after the
+// body, since Go runs that statement after each pass.
+func writesIn(body *ast.BlockStmt, posts map[ast.Stmt]token.Pos, info *types.Info) map[types.Object][]token.Pos {
+	writes := map[types.Object][]token.Pos{}
 
 	ast.Inspect(body, func(node ast.Node) bool {
 		for _, target := range assignedExprs(node) {
-			obj, _ := identObject(ast.Unparen(target), info)
-			writtenAt := effectIn(posts, node.Pos())
-
-			if earliest, seen := first[obj]; obj != nil && (!seen || writtenAt < earliest) {
-				first[obj] = writtenAt
+			if obj, _ := identObject(ast.Unparen(target), info); obj != nil {
+				writes[obj] = append(writes[obj], effectIn(posts, node.Pos()))
 			}
 		}
 
 		return true
 	})
 
-	return first
+	return writes
+}
+
+// deferredBodies returns the body of each function literal a defer statement
+// in body calls, nested function literals included, outermost first.
+func deferredBodies(body *ast.BlockStmt) []*ast.BlockStmt {
+	var bodies []*ast.BlockStmt
+
+	ast.Inspect(body, func(node ast.Node) bool {
+		stmt, isDefer := node.(*ast.DeferStmt)
+		if !isDefer {
+			return true
+		}
+
+		if lit, isLit := ast.Unparen(stmt.Call.Fun).(*ast.FuncLit); isLit {
+			bodies = append(bodies, lit.Body)
+		}
+
+		return true
+	})
+
+	return bodies
 }
 
 // postEnds maps each for loop post statement in body, nested function
