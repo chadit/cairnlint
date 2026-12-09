@@ -226,3 +226,13 @@ type layer24 = interface {
 func layeredBatch[T layer24]() T {
 	return T{"note-ready"} // want `string literal "note-ready" duplicates constant noteReady`
 }
+
+// layeredTag infers T from batch through layer24, and S apart from it.
+func layeredTag[T layer24, S ~string](batch T, tag S) S {
+	return tag
+}
+
+// layeredTagNow reports, since S is a string in every build.
+func layeredTagNow() string {
+	return layeredTag([]string{}, "note-ready") // want `string literal "note-ready" duplicates constant noteReady`
+}
