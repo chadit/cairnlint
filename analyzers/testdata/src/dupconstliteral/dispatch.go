@@ -465,3 +465,44 @@ type stringEmbed struct{ stringSource }
 func takeStringEmbedReady() {
 	takeValue("label-ready", stringEmbed{}) // want `string literal "label-ready" duplicates constant labelReady`
 }
+
+// phaseValuer declares a Value that returns a Phase in every build.
+type phaseValuer interface{ Value() Phase }
+
+// aliasValuer takes Value from platformValuerAlias, which each build aliases
+// to another shared interface.
+type aliasValuer interface{ platformValuerAlias }
+
+// aliasValuerReady keeps its literal: outside linux source's Value returns a
+// Phase, which labelReady cannot match.
+func aliasValuerReady(source aliasValuer) bool {
+	return source.Value() == "label-ready"
+}
+
+// takeAliasValuerReady keeps its literal: in linux builds source's Value fixes
+// T to a string, yet outside linux it fixes T to Phase.
+func takeAliasValuerReady(source aliasValuer) {
+	takeValue("label-ready", source)
+}
+
+// heldValuer reaches Value through aliasValuer, which embeds an alias each
+// build defines differently.
+type heldValuer struct{ aliasValuer }
+
+// heldValuerReady keeps its literal: outside linux held's Value returns a
+// Phase, which labelReady cannot match.
+func heldValuerReady(held heldValuer) bool {
+	return held.Value() == "label-ready"
+}
+
+// sharedValuer is stringValuer in every build.
+type sharedValuer = stringValuer
+
+// sharedAliasValuer takes Value from sharedValuer in every build.
+type sharedAliasValuer interface{ sharedValuer }
+
+// sharedAliasValuerReady reports: sharedValuer's Value returns a string in
+// every build.
+func sharedAliasValuerReady(source sharedAliasValuer) bool {
+	return source.Value() == "label-ready" // want `string literal "label-ready" duplicates constant labelReady`
+}

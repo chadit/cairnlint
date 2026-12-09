@@ -1042,11 +1042,10 @@ func (dc *dupConstChecker) constraintMethodSignatures(call genericCall) []types.
 }
 
 // declaredMethodSignatures returns the signature of each method of iface that
-// typ declares in a file missing from some build of use, or reaches through an
-// embedded field another build can define as a different type. Go unifies
-// those methods with iface's, so in another build a different method can fix
-// the type parameters the signature names. An interface typ unifies the same
-// way, its methods declared where the interface that holds them is.
+// typ declares in a file some build of use leaves out, or reaches through an
+// embedded field or interface another build can define differently. Go
+// unifies those methods with iface's, so in that build another method can fix
+// the type parameters the signature names.
 func (dc *dupConstChecker) declaredMethodSignatures(iface *types.Interface, typ types.Type, use token.Pos) []types.Type {
 	var signatures []types.Type
 
@@ -2461,7 +2460,9 @@ func (dc *dupConstChecker) embeddedPathSharedWith(sel *ast.SelectorExpr, use tok
 
 // embeddedFieldsBuildWith reports whether each embedded field that index path
 // passes through from holder has a layout that builds with use. The last index
-// names the field or method reached, which the caller judges, so it is skipped.
+// names the field or method reached, which the caller judges. An interface
+// indexes its whole method set there, so methodSourcesBuildWith follows the
+// interfaces it embeds.
 func (dc *dupConstChecker) embeddedFieldsBuildWith(holder types.Type, path []int, use token.Pos) bool {
 	for _, index := range path[:len(path)-1] {
 		fields, isStruct := underlyingOf(pointee(holder)).(*types.Struct)
@@ -2471,6 +2472,30 @@ func (dc *dupConstChecker) embeddedFieldsBuildWith(holder types.Type, path []int
 
 		holder = pointee(fields.Field(index).Type())
 		if !dc.layoutBuildsWith(holder, use) {
+			return false
+		}
+	}
+
+	iface, isInterface := underlyingOf(holder).(*types.Interface)
+
+	return !isInterface || dc.methodSourcesBuildWith(iface, iface.Method(path[len(path)-1]), use)
+}
+
+// methodSourcesBuildWith reports whether each interface iface embeds that
+// supplies method, and each one those embed in turn, has a layout that builds
+// with use. interface{ platformValuerAlias } takes Value from whichever shared
+// interface each build aliases, so Value can return a string in one build and
+// a Phase in another.
+func (dc *dupConstChecker) methodSourcesBuildWith(iface *types.Interface, method *types.Func, use token.Pos) bool {
+	for embedded := range iface.EmbeddedTypes() {
+		inner, isInterface := underlyingOf(embedded).(*types.Interface)
+		supplied, _, _ := types.LookupFieldOrMethod(embedded, false, method.Pkg(), method.Name())
+
+		if !isInterface || supplied == nil {
+			continue
+		}
+
+		if !dc.layoutBuildsWith(embedded, use) || !dc.methodSourcesBuildWith(inner, method, use) {
 			return false
 		}
 	}
