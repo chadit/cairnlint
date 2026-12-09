@@ -159,3 +159,19 @@ func echo[A, B any](value B) B {
 func echoReady() bool {
 	return echo[int](label) == "label-ready"
 }
+
+// bothValueReadyNow reports: value takes A, which Go infers from name alone,
+// and dispatchWorkers fills only B, the result the blank identifier drops.
+func bothValueReadyNow(name string) bool {
+	value, _ := both(name, dispatchWorkers, identity, identity)
+
+	return value == "dispatch-ready" // want `string literal "dispatch-ready" duplicates constant dispatchReady`
+}
+
+// bothSecondReady keeps its literal: value takes B, which Go infers from
+// label, a Phase outside linux, which labelReady cannot match.
+func bothSecondReady(name string) bool {
+	_, value := both(name, label, identity, identity)
+
+	return value == "label-ready"
+}

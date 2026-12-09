@@ -110,7 +110,7 @@ type dupConstChecker struct {
 	constraints  map[*token.File]string
 	initializers map[*types.Const]ast.Expr
 	typeDefs     map[*types.TypeName]ast.Expr
-	inferred     map[*types.Var]ast.Expr
+	inferred     map[*types.Var]inferredSource
 	fixedConsts  map[*types.Const]bool
 	// elidedNarrower marks each inner literal that omits its type, such as
 	// {"a"} in Rows{{"a"}} or Keys{{"a"}: 1}, inside a literal narrowerValues
@@ -181,27 +181,37 @@ func recordInitializers(info *types.Info, names []*ast.Ident, values []ast.Expr,
 	}
 }
 
+// inferredSource is the expression a variable declared without a type takes
+// its type from. result picks which of value's results the variable takes when
+// value fills several targets, and ranged marks a range clause's expression,
+// whose element type the variable takes instead of value's own.
+type inferredSource struct {
+	value  ast.Expr
+	result int
+	ranged bool
+}
+
 // inferredVarSources maps each variable declared without a type, by :=, a
-// var spec with no type, or a range clause, to the expression it takes its
-// type from. picked := pick() is a string where pick returns one and a Phase
-// where another build's pick returns that, so picked varies with pick.
-func inferredVarSources(info *types.Info, insp *inspector.Inspector) map[*types.Var]ast.Expr {
-	sources := make(map[*types.Var]ast.Expr)
+// var spec with no type, or a range clause, to the source it takes its type
+// from. picked := pick() is a string where pick returns one and a Phase where
+// another build's pick returns that, so picked varies with pick.
+func inferredVarSources(info *types.Info, insp *inspector.Inspector) map[*types.Var]inferredSource {
+	sources := make(map[*types.Var]inferredSource)
 	nodeFilter := []ast.Node{(*ast.AssignStmt)(nil), (*ast.ValueSpec)(nil), (*ast.RangeStmt)(nil)}
 
 	insp.Preorder(nodeFilter, func(node ast.Node) {
 		switch typed := node.(type) {
 		case *ast.AssignStmt:
 			if typed.Tok == token.DEFINE {
-				recordInferred(info, typed.Lhs, typed.Rhs, sources)
+				recordInferred(info, typed.Lhs, typed.Rhs, false, sources)
 			}
 		case *ast.ValueSpec:
 			if typed.Type == nil {
-				recordInferred(info, typed.Names, typed.Values, sources)
+				recordInferred(info, typed.Names, typed.Values, false, sources)
 			}
 		case *ast.RangeStmt:
 			if typed.Tok == token.DEFINE {
-				recordInferred(info, []ast.Expr{typed.Key, typed.Value}, []ast.Expr{typed.X}, sources)
+				recordInferred(info, []ast.Expr{typed.Key, typed.Value}, []ast.Expr{typed.X}, true, sources)
 			}
 		}
 	})
@@ -211,13 +221,15 @@ func inferredVarSources(info *types.Info, insp *inspector.Inspector) map[*types.
 
 // recordInferred maps each variable targets declare to the value it takes its
 // type from. A single call, comma-ok read, or range expression fills every
-// target, so the index stops at the last value. A target := redeclares is
-// left out, since it keeps the type of its first declaration.
-func recordInferred[Target ast.Expr](info *types.Info, targets []Target, values []ast.Expr, sources map[*types.Var]ast.Expr) {
+// target, so the index stops at the last value, and a target's distance past
+// it picks its result. A target := redeclares is left out, since it keeps the
+// type of its first declaration.
+func recordInferred[Target ast.Expr](info *types.Info, targets []Target, values []ast.Expr, ranged bool, sources map[*types.Var]inferredSource) {
 	for index, target := range targets {
 		ident, _ := ast.Expr(target).(*ast.Ident)
 		if variable, isVar := info.Defs[ident].(*types.Var); isVar {
-			sources[variable] = values[min(index, len(values)-1)]
+			valueIndex := min(index, len(values)-1)
+			sources[variable] = inferredSource{value: values[valueIndex], result: index - valueIndex, ranged: ranged}
 		}
 	}
 }
@@ -1954,19 +1966,14 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 				return false
 			}
 
-			// The callee alone can decide the result type, so string(label)
-			// and fmt.Sprint(label) are strings whatever label is in a given
-			// build. The arguments are left unread then, all but those a
-			// generic result infers its type from.
-			deciders, decided := resultDeciders(dc.pass.TypesInfo, typed)
+			// A call nested in an expression can spread every result into
+			// another call's arguments, as f(g()) does.
+			callShared, decided := dc.callSharedWith(typed, everyResult, use, traced)
 			if !decided {
 				return shared
 			}
 
-			shared = shared && dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(typed), use) &&
-				!slices.ContainsFunc(deciders, func(decider ast.Expr) bool {
-					return !dc.namesSharedWith(decider, use, traced)
-				})
+			shared = shared && callShared
 
 			return false
 		case *ast.IndexExpr, *ast.SliceExpr, *ast.StarExpr, *ast.UnaryExpr:
@@ -1984,6 +1991,25 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 	})
 
 	return shared
+}
+
+// callSharedWith reports whether call's result layout, and the names that
+// decide the chosen result's type, build with use. The callee alone decides
+// most calls, so string(label) is a string whatever label is, and a generic
+// result adds only the arguments it infers from. The second result is false
+// when a builtin like min takes the type from every argument.
+func (dc *dupConstChecker) callSharedWith(call *ast.CallExpr, result int, use token.Pos, traced map[*types.Var]bool) (bool, bool) {
+	deciders, decided := resultDeciders(dc.pass.TypesInfo, call, result)
+	if !decided {
+		return false, false
+	}
+
+	shared := dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(call), use) &&
+		!slices.ContainsFunc(deciders, func(decider ast.Expr) bool {
+			return !dc.namesSharedWith(decider, use, traced)
+		})
+
+	return shared, true
 }
 
 // decidingOperand returns the operand whose type alone decides an index,
@@ -2013,10 +2039,11 @@ func decidingOperand(info *types.Info, node ast.Node) ast.Expr {
 	return nil
 }
 
-// operandSharedWith reports whether operand, which decidingOperand found,
-// has a layout and names that build with use. An index or slice reads
-// through a pointer to an array, so with row *labelRow, row[0] takes its type
-// from labelRow, and what operand points to must build with use as well.
+// operandSharedWith reports whether operand, which decidingOperand found or a
+// range clause ranges over, has a layout and names that build with use. An
+// index, slice, or range reads through a pointer to an array, so with row
+// *labelRow, row[0] and range row take their type from labelRow, and what
+// operand points to must build with use as well.
 func (dc *dupConstChecker) operandSharedWith(operand ast.Expr, use token.Pos, traced map[*types.Var]bool) bool {
 	operandType := dc.pass.TypesInfo.TypeOf(operand)
 
@@ -2038,12 +2065,16 @@ func writtenType(node ast.Node) ast.Expr {
 	return nil
 }
 
+// everyResult asks resultDeciders for the parts that decide any of a call's
+// results, as a call spread into another call's arguments needs.
+const everyResult = -1
+
 // resultDeciders returns the parts of call whose types decide its result type,
 // or false when a builtin like min takes it from every argument. The callee
-// alone decides it when calleeDecidesType holds. A generic result adds the
-// arguments go/types unifies to infer each group its results name, so
+// decides it when calleeDecidesType holds. A generic result adds the
+// arguments go/types unifies to infer each group the chosen result names, so
 // first(name, dispatchWorkers) on first[A, B any](A, B) A reads name alone.
-func resultDeciders(info *types.Info, call *ast.CallExpr) ([]ast.Expr, bool) {
+func resultDeciders(info *types.Info, call *ast.CallExpr, result int) ([]ast.Expr, bool) {
 	if calleeDecidesType(info, call) {
 		return []ast.Expr{call.Fun}, true
 	}
@@ -2058,9 +2089,14 @@ func resultDeciders(info *types.Info, call *ast.CallExpr) ([]ast.Expr, bool) {
 	origin := generic.Origin().Signature()
 	groups, groupArgs := callGroups(info, call, origin)
 
+	resultTypes := varTypes(origin.Results().Variables())
+	if result != everyResult {
+		resultTypes = resultTypes[result : result+1]
+	}
+
 	var resultGroups []int
-	for _, result := range varTypes(origin.Results().Variables()) {
-		resultGroups = append(resultGroups, groupsNamed(result, groups)...)
+	for _, resultType := range resultTypes {
+		resultGroups = append(resultGroups, groupsNamed(resultType, groups)...)
 	}
 
 	slices.Sort(resultGroups)
@@ -2191,14 +2227,33 @@ func (dc *dupConstChecker) nameSharedWith(ident *ast.Ident, use token.Pos, trace
 
 	variable, _ := object.(*types.Var)
 
-	initializer, inferred := dc.inferred[variable]
+	source, inferred := dc.inferred[variable]
 	if !inferred || traced[variable] {
 		return true
 	}
 
 	traced[variable] = true
 
-	return dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(initializer), use) && dc.namesSharedWith(initializer, use, traced)
+	return dc.initializerSharedWith(source, use, traced)
+}
+
+// initializerSharedWith reports whether the source a variable takes its type
+// from builds with use. A range variable takes its element type from what the
+// ranged value reads through, and a variable a multi-value call fills takes
+// only its own result, so _, picked := both(name, label, identity, identity)
+// reads label alone.
+func (dc *dupConstChecker) initializerSharedWith(source inferredSource, use token.Pos, traced map[*types.Var]bool) bool {
+	if source.ranged {
+		return dc.operandSharedWith(source.value, use, traced)
+	}
+
+	if call, isCall := ast.Unparen(source.value).(*ast.CallExpr); isCall {
+		if shared, decided := dc.callSharedWith(call, source.result, use, traced); decided {
+			return shared
+		}
+	}
+
+	return dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(source.value), use) && dc.namesSharedWith(source.value, use, traced)
 }
 
 // innermostFit returns the candidate whose type fits, whose file builds with

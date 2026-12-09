@@ -312,3 +312,26 @@ func rowReady(row *labelRow) bool {
 func rowReadyNow(row *[1]string) bool {
 	return row[0] == "label-ready" // want `string literal "label-ready" duplicates constant labelReady`
 }
+
+// rangedRowReady keeps its literal: ranging over row reads through it to a
+// [1]Phase outside linux, so value is a Phase, which labelReady cannot match.
+func rangedRowReady(row *labelRow) bool {
+	for _, value := range row {
+		if value == "label-ready" {
+			return true
+		}
+	}
+
+	return false
+}
+
+// rangedRowReadyNow reports: row points at a [1]string in every build.
+func rangedRowReadyNow(row *[1]string) bool {
+	for _, value := range row {
+		if value == "label-ready" { // want `string literal "label-ready" duplicates constant labelReady`
+			return true
+		}
+	}
+
+	return false
+}
