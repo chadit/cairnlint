@@ -1852,7 +1852,35 @@ func TestReportedWaitOnReplacedResultChannel(t *testing.T) {
 	}(done)
 	done = make(chan error)
 	<-done // want `save that channel in another variable before replacing done and receive from it`
-	<-held // want `receive`
+	<-held // want `save that channel in another variable before replacing done and receive from it and held in one select`
+}
+
+// Not flagged: saved keeps the channel the go statement passed, so the
+// receive from saved reads the worker's result after done gets a new one.
+func TestPassesWaitOnSavedResultChannel(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		out <- fetch(srv)
+	}(done)
+	saved := done
+	done = make(chan error)
+	<-saved
+	<-held
+}
+
+// Flagged: saved copies done after it got a new channel, so the receive waits
+// on a channel no worker sends on.
+func TestReportedWaitOnSaveAfterReplacement(t *testing.T) {
+	srv := newFakeServer(func() {})
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		out <- fetch(srv)
+	}(done)
+	done = make(chan error)
+	saved := done
+	<-saved // want `before replacing done`
 }
 
 // Not flagged: the test reads the worker's result from the original done
@@ -3283,6 +3311,52 @@ func TestReportedSendAfterSelectBreakSkipsReturn(t *testing.T) {
 	<-held // want `receive`
 }
 
+// Flagged: the break leaves the select ahead of the default case's write and
+// return, so on that path the send below the select still reaches done.
+func TestReportedSendAfterSelectBreakSkipsCaseWrite(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	done := make(chan error, resultSlots)
+	retry := testing.Short()
+	go func(out chan<- error) {
+		select {
+		case <-stop:
+			out = nil
+		default:
+			if retry {
+				break
+			}
+			out = nil
+			return
+		}
+		out <- serve()
+	}(done)
+	<-held // want `receive`
+}
+
+// Not flagged: the default case clears out before its break, so no path
+// reaches the send below the select with done.
+func TestPassesSendAfterSelectWriteBeforeBreak(t *testing.T) {
+	held := make(chan struct{})
+	stop := make(chan struct{})
+	done := make(chan error, resultSlots)
+	retry := testing.Short()
+	go func(out chan<- error) {
+		select {
+		case <-stop:
+			out = nil
+		default:
+			out = nil
+			if retry {
+				break
+			}
+			return
+		}
+		out <- serve()
+	}(done)
+	<-held
+}
+
 // Flagged: the labeled break names the select, so it skips the default case's
 // return the same way.
 func TestReportedSendAfterSelectLabeledBreakSkipsReturn(t *testing.T) {
@@ -3484,6 +3558,68 @@ func TestPassesSendAfterNestedSelectEveryCaseReassignment(t *testing.T) {
 			default:
 				out = nil
 			}
+		}
+		out <- serve()
+	}(done)
+	<-held
+}
+
+// The snapshot and the worker both take the channel that done held at launch.
+func TestPassesResultSavedBeforeLaunch(t *testing.T) {
+	done := make(chan error, resultSlots)
+	saved := done
+	go func(out chan<- error) { out <- serve() }(done)
+	done = make(chan error)
+	<-saved
+}
+
+// The worker takes the replacement, so the earlier snapshot has no sender.
+func TestReportedResultReplacedBetweenSaveAndLaunch(t *testing.T) {
+	done := make(chan error, resultSlots)
+	saved := done
+	done = make(chan error, resultSlots)
+	go func(out chan<- error) { out <- serve() }(done)
+	<-saved // want `receive both in one select`
+}
+
+// A write through a pointer can change the channel before the snapshot.
+func TestReportedResultSavedAfterIndirectWrite(t *testing.T) {
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) { out <- serve() }(done)
+	ptr := &done
+	*ptr = make(chan error)
+	saved := done
+	<-saved // want `receive`
+}
+
+// The replacement has its own sender. Selecting it would read the wrong result.
+func TestReportedWaitWithReadyReplacement(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) { out <- serve() }(done)
+	done = make(chan error, resultSlots)
+	done <- nil
+	<-held // want `before replacing done and receive from it and held in one select`
+}
+
+// The inner break reaches return. Only the labeled break reaches the send,
+// and that path clears out first.
+func TestPassesInnerBreakReturnsBeforeSend(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+	outer:
+		select {
+		default:
+			select {
+			default:
+				if testing.Short() {
+					break
+				}
+				out = nil
+				break outer
+			}
+			return
 		}
 		out <- serve()
 	}(done)
