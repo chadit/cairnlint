@@ -175,3 +175,25 @@ func bothSecondReady(name string) bool {
 
 	return value == "label-ready"
 }
+
+// pick returns value, so what fills value decides its result type.
+func pick[T any](_ int, value T) T {
+	return value
+}
+
+// countedName returns a count and a string in every build.
+func countedName() (int, string) {
+	return len(dispatchLabels), dispatchLabels[0]
+}
+
+// pickedNameReadyNow reports: countedName's second result fills value, and it
+// is a string in every build.
+func pickedNameReadyNow() bool {
+	return pick(countedName()) == "dispatch-ready" // want `string literal "dispatch-ready" duplicates constant dispatchReady`
+}
+
+// pickedLabelReady keeps its literal: Go passes pickCounted's second result
+// to value, and it is a Phase outside linux, which labelReady cannot match.
+func pickedLabelReady() bool {
+	return pick(pickCounted()) == "label-ready"
+}
