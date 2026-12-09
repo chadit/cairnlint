@@ -771,7 +771,7 @@ func typeParamArgs(info *types.Info, call *ast.CallExpr) []ast.Expr {
 
 	var args []ast.Expr
 
-	for index, arg := range call.Args {
+	for index, arg := range signatureArgs(info, call) {
 		if !types.Identical(paramType(origin, index, spread), paramType(instantiated, index, spread)) {
 			args = append(args, arg)
 		}
@@ -885,14 +885,25 @@ func inferredTypeArgs(info *types.Info, call *ast.CallExpr) map[ast.Expr]types.T
 	signature := generic.Origin().Signature()
 	typeArgs := make(map[ast.Expr]types.Type)
 
-	for index, arg := range call.Args {
+	for index, arg := range signatureArgs(info, call) {
 		typeParam, isTypeParam := paramType(signature, index, call.Ellipsis.IsValid()).(*types.TypeParam)
-		if isTypeParam && typeParam.Index() >= explicit {
+		if isTypeParam && typeParam.Index() >= explicit && ownTypeParam(signature, typeParam) {
 			typeArgs[arg] = instance.TypeArgs.At(typeParam.Index())
 		}
 	}
 
 	return typeArgs
+}
+
+// ownTypeParam reports whether typeParam is one of signature's own type
+// parameters. A generic method's receiver type parameters number from zero
+// too, yet the receiver's type fixes them and the call's type arguments
+// leave them out, so p.Put(key, value) on a Pair[A, B] must not read B's
+// index there.
+func ownTypeParam(signature *types.Signature, typeParam *types.TypeParam) bool {
+	own := signature.TypeParams()
+
+	return typeParam.Index() < own.Len() && own.At(typeParam.Index()) == typeParam
 }
 
 // narrowerValues maps each element value of composite literal node to whether
@@ -1257,16 +1268,9 @@ func underlyingOf(typ types.Type) types.Type {
 // qualifier and any type arguments stripped, and how many type arguments the
 // call gives explicitly. Those the call leaves out are the ones it infers.
 func calleeIdent(fun ast.Expr) (*ast.Ident, int) {
-	explicit := 0
+	fun, explicit := withoutTypeArgs(fun)
 
-	switch indexed := ast.Unparen(fun).(type) {
-	case *ast.IndexExpr:
-		fun, explicit = indexed.X, 1
-	case *ast.IndexListExpr:
-		fun, explicit = indexed.X, len(indexed.Indices)
-	}
-
-	switch callee := ast.Unparen(fun).(type) {
+	switch callee := fun.(type) {
 	case *ast.Ident:
 		return callee, explicit
 	case *ast.SelectorExpr:
@@ -1274,6 +1278,33 @@ func calleeIdent(fun ast.Expr) (*ast.Ident, int) {
 	}
 
 	return nil, 0
+}
+
+// withoutTypeArgs returns fun with any type arguments stripped, and how many
+// it gives.
+func withoutTypeArgs(fun ast.Expr) (ast.Expr, int) {
+	switch indexed := ast.Unparen(fun).(type) {
+	case *ast.IndexExpr:
+		return ast.Unparen(indexed.X), 1
+	case *ast.IndexListExpr:
+		return ast.Unparen(indexed.X), len(indexed.Indices)
+	}
+
+	return ast.Unparen(fun), 0
+}
+
+// signatureArgs returns the arguments of call that line up with its callee's
+// parameters. A method expression such as Box.Pair(b, x) passes the receiver
+// first, and the method's signature leaves the receiver out.
+func signatureArgs(info *types.Info, call *ast.CallExpr) []ast.Expr {
+	fun, _ := withoutTypeArgs(call.Fun)
+	selector, isSelector := fun.(*ast.SelectorExpr)
+
+	if isSelector && info.Selections[selector] != nil && info.Selections[selector].Kind() == types.MethodExpr {
+		return call.Args[1:]
+	}
+
+	return call.Args
 }
 
 // paramType returns the declared type of the parameter that argument index

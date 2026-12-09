@@ -95,6 +95,17 @@ func pairWithTyped(value any) {
 	pairAll(value, "pair-typed")
 }
 
+// pairBox has a generic method that a method expression can call.
+type pairBox struct{}
+
+func (pairBox) pair[T any](first, second T) {}
+
+// pairWithMethodExpr keeps its literal: the method expression passes the
+// receiver first, and "pair-typed" still fills T, which the call infers as any.
+func pairWithMethodExpr(box pairBox, value any) {
+	pairBox.pair(box, value, "pair-typed")
+}
+
 // pairWithUntyped infers T as any too, and an untyped constant still fits.
 func pairWithUntyped(value any) {
 	pair(value, "pair-untyped") // want `string literal "pair-untyped" duplicates constant pairUntyped`
@@ -104,4 +115,15 @@ func pairWithUntyped(value any) {
 // any other call.
 func pairExplicit(value any) {
 	pair[any](value, "pair-typed") // want `string literal "pair-typed" duplicates constant pairTyped`
+}
+
+// pairSlot is generic in its key types, and put in the value it stores.
+type pairSlot[A, B any] struct{}
+
+func (pairSlot[A, B]) put[V any](key B, value V) {}
+
+// putTyped's receiver fixes B as string before the call, so pairTyped fits
+// the key though put infers V.
+func putTyped(slot pairSlot[int, string], value any) {
+	slot.put("pair-typed", value) // want `string literal "pair-typed" duplicates constant pairTyped`
 }

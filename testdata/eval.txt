@@ -187,8 +187,9 @@ flag doctutorialvoice/example_test.go:52 agentexportedintestfile
 flag doctutorialvoice/example_test.go:8 doctutorialvoice
 flag doctutorialvoice/example_test.go:88 doctutorialvoice
 flag doctutorialvoice/example_test.go:9 benchreportallocs
-flag dupconstliteral/conversion.go:100 dupconstliteral
-flag dupconstliteral/conversion.go:106 dupconstliteral
+flag dupconstliteral/conversion.go:111 dupconstliteral
+flag dupconstliteral/conversion.go:117 dupconstliteral
+flag dupconstliteral/conversion.go:128 dupconstliteral
 flag dupconstliteral/conversion.go:13 dupconstliteral
 flag dupconstliteral/conversion.go:26 dupconstliteral
 flag dupconstliteral/conversion.go:31 dupconstliteral

@@ -7,12 +7,12 @@ type localNumber dep.Number
 
 // Integer division truncates and float division does not, so quotientMark
 // and localQuotientMark are "2" and "6" where dep.Number is an int32 and "3"
-// and "7" where it is a float64. quotientDigit divides nothing, so it is "9"
-// in every build.
+// and "7" where it is a float64. quotientDigit divides nothing, and dep.Mask
+// is an integer at either width, so it is "9" in every build.
 const (
 	quotientMark      = string('0' + rune(dep.Number(3)/2*2))
 	localQuotientMark = string('0' + rune(localNumber(7)/2*2))
-	quotientDigit     = string('0' + rune(dep.Number(3)*3))
+	quotientDigit     = string('0' + rune(dep.Mask(3)*3))
 )
 
 // isQuotientMark and isLocalQuotientMark keep their literals: outside linux,
