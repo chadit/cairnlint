@@ -4085,6 +4085,26 @@ func reportedResultSentThroughTypeParamConversion[C ~chan error](t *testing.T) {
 	}
 }
 
+// Flagged: C's type set is the intersection of its two unions, which leaves
+// only chan error, so C(done) holds the channel done holds and the result sits
+// unread while the helper waits on held.
+func reportedResultSentThroughIntersectedConstraint[C interface {
+	~chan error | ~int
+	~chan error | ~string
+}](t *testing.T) {
+	t.Helper()
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		C(done) <- fetch(srv)
+	}()
+	<-held // want `^bare receive from held can block until the test times out if the goroutine that sends on done ends first; receive both in one select$`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Not flagged: every type C admits is a channel, so saved holds the channel the
 // go statement passed, and the receive from saved reads the worker's result
 // after done gets a new one.
@@ -4155,6 +4175,7 @@ func reportedGenericMixedDirectionResultChannel[C ~chan error | ~chan<- error](t
 func TestGenericHelpersRun(t *testing.T) {
 	reportedResultSentInGenericHelper[chan error](t)
 	reportedResultSentThroughTypeParamConversion[chan error](t)
+	reportedResultSentThroughIntersectedConstraint[chan error](t)
 	passesWaitOnGenericSavedResultChannel[chan error](t)
 	passesGenericResultRangedFirst[chan error](t)
 	reportedGenericSendOnlyResultChannel[chan<- error](t)

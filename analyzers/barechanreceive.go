@@ -496,8 +496,13 @@ func localCopies(scope ast.Node, body *ast.BlockStmt, info *types.Info) localAli
 
 // visit notes the writes, loops, alias declarations, and pointer uses at
 // node. ast.Inspect visits a loop before its contents, so loops holds every
-// loop around a write.
+// loop around a write. It skips constant calls, as collectBodyFacts does, so
+// a write inside unsafe.Sizeof(func() int { ... }()) never counts.
 func (scan *aliasScan) visit(node ast.Node) bool {
+	if constantCall(node, scan.info) {
+		return false
+	}
+
 	switch typed := node.(type) {
 	case *ast.FuncLit:
 		scan.literalEnd = max(scan.literalEnd, typed.End())
@@ -1625,11 +1630,16 @@ func (bf *bareReceiveFacts) passedArgs(stmt *ast.GoStmt, lit *ast.FuncLit) map[t
 // range that assigns to existing variables. A write through *p counts against
 // x while p still holds &x. A write in a for loop's post statement, found in
 // posts from postEnds, takes effect after the body, since Go runs that
-// statement after each pass.
+// statement after each pass. It skips constant calls, as collectBodyFacts
+// does, so a write inside unsafe.Sizeof(func() int { ... }()) never counts.
 func (bf *bareReceiveFacts) writesIn(body *ast.BlockStmt, posts map[ast.Stmt]token.Pos) map[types.Object][]token.Pos {
 	writes := map[types.Object][]token.Pos{}
 
 	ast.Inspect(body, func(node ast.Node) bool {
+		if constantCall(node, bf.info) {
+			return false
+		}
+
 		for _, target := range assignedExprs(node) {
 			if obj := bf.writtenVar(target); obj != nil {
 				writes[obj] = append(writes[obj], effectIn(posts, node.Pos()))
@@ -2996,7 +3006,8 @@ func chanVar(expr ast.Expr, info *types.Info) types.Object {
 // unconvertChan strips parentheses and conversions to a channel type from expr.
 // The spec says a conversion between channel types changes only the type, so
 // (<-chan error)(done) still holds the channel done holds. A type parameter
-// whose constraint admits only channel types counts, so C(done) does too.
+// whose constraint's type set holds only channel types counts, so C(done) does
+// too, including when that set is the intersection of several unions.
 func unconvertChan(expr ast.Expr, info *types.Info) ast.Expr {
 	for {
 		call, isCall := ast.Unparen(expr).(*ast.CallExpr)
@@ -3012,40 +3023,103 @@ func unconvertChan(expr ast.Expr, info *types.Info) ast.Expr {
 	}
 }
 
-// onlyChannels reports whether every type typ admits is a channel that accept
-// approves. A type parameter's underlying type is always an interface, so its
-// constraint is read instead. An interface's type set is the intersection of
-// its elements, so one such element is enough, while any or io.Reader admit
-// others.
+// onlyChannels reports whether typ's type set has members and every one is a
+// channel that accept approves. any or io.Reader bound no term list, so they
+// admit other types.
 func onlyChannels(typ types.Type, accept func(*types.Chan) bool) bool {
-	switch typed := typ.(type) {
-	case *types.TypeParam:
-		return onlyChannels(typed.Constraint(), accept)
-	case *types.Union:
-		return unionOnlyChannels(typed, accept)
-	}
+	terms, bounded := typeTerms(typ)
 
-	switch underlying := typ.Underlying().(type) {
-	case *types.Chan:
-		return accept(underlying)
-	case *types.Interface:
-		return slices.ContainsFunc(slices.Collect(underlying.EmbeddedTypes()), func(embedded types.Type) bool {
-			return onlyChannels(embedded, accept)
-		})
-	}
+	return bounded && len(terms) > 0 && !slices.ContainsFunc(terms, func(term *types.Term) bool {
+		ch, isChan := term.Type().Underlying().(*types.Chan)
 
-	return false
+		return !isChan || !accept(ch)
+	})
 }
 
-// unionOnlyChannels reports whether a union has terms and every one is a
-// channel that accept approves, since a union admits the types of all its
-// terms.
-func unionOnlyChannels(union *types.Union, accept func(*types.Chan) bool) bool {
-	terms := slices.Collect(union.Terms())
+// typeTerms returns the terms whose type sets together make typ's type set,
+// and false when no term list bounds it, as with any, io.Reader, or a union
+// holding any. A type parameter's underlying type is its constraint's
+// interface, so the interface case reads constraints too.
+func typeTerms(typ types.Type) ([]*types.Term, bool) {
+	if union, isUnion := typ.(*types.Union); isUnion {
+		return unionTerms(union)
+	}
 
-	return len(terms) > 0 && !slices.ContainsFunc(terms, func(term *types.Term) bool {
-		return !onlyChannels(term.Type(), accept)
+	if iface, isIface := typ.Underlying().(*types.Interface); isIface {
+		return interfaceTerms(iface)
+	}
+
+	return []*types.Term{types.NewTerm(false, typ)}, true
+}
+
+// unionTerms expands a term that names an interface, such as a named
+// constraint, into that interface's terms, since a union admits the types of
+// all its terms.
+func unionTerms(union *types.Union) ([]*types.Term, bool) {
+	var terms []*types.Term
+
+	for term := range union.Terms() {
+		if term.Tilde() {
+			terms = append(terms, term)
+
+			continue
+		}
+
+		expanded, bounded := typeTerms(term.Type())
+		if !bounded {
+			return nil, false
+		}
+
+		terms = append(terms, expanded...)
+	}
+
+	return terms, true
+}
+
+// interfaceTerms intersects the terms of iface's elements, because the spec
+// defines an interface's type set as the intersection of its elements' type
+// sets. An unbounded element, such as a method list, only narrows the set
+// the others bound, so it is skipped.
+func interfaceTerms(iface *types.Interface) ([]*types.Term, bool) {
+	var terms []*types.Term
+
+	bounded := false
+
+	for embedded := range iface.EmbeddedTypes() {
+		elementTerms, elementBounded := typeTerms(embedded)
+
+		switch {
+		case !elementBounded:
+		case !bounded:
+			terms, bounded = elementTerms, true
+		default:
+			terms = append(coveredTerms(terms, elementTerms), coveredTerms(elementTerms, terms)...)
+		}
+	}
+
+	return terms, bounded
+}
+
+// coveredTerms keeps the terms that some term in by covers. Two terms' type
+// sets are either disjoint or nested, so the intersection of two term lists
+// is the terms of each that the other covers.
+func coveredTerms(terms, by []*types.Term) []*types.Term {
+	return slices.DeleteFunc(slices.Clone(terms), func(narrow *types.Term) bool {
+		return !slices.ContainsFunc(by, func(wide *types.Term) bool {
+			return termCovers(wide, narrow)
+		})
 	})
+}
+
+// termCovers reports whether wide's type set holds narrow's. A ~T admits every
+// type whose underlying type is T, and T is always an underlying type, so one
+// comparison also handles ~T against ~U.
+func termCovers(wide, narrow *types.Term) bool {
+	if wide.Tilde() {
+		return types.Identical(wide.Type(), narrow.Type().Underlying())
+	}
+
+	return !narrow.Tilde() && types.Identical(wide.Type(), narrow.Type())
 }
 
 // anyChan approves every channel, for callers that only need typ to hold one.
