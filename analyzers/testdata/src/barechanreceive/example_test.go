@@ -6118,3 +6118,18 @@ func TestPassesWorkerSendsThroughPointerRepointedOnNextPass(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Not flagged: Go assigns each argument to its parameter when the call runs, so
+// the literal called with started closes started before anything can return.
+func TestPassesStartedClosedThroughCalledLiteral(t *testing.T) {
+	started := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan<- struct{}) { close(ch) }(started)
+		done <- serve()
+	}()
+	<-started
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

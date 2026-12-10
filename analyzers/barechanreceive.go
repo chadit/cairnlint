@@ -6,6 +6,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"maps"
 	"slices"
 	"sync"
 
@@ -1450,6 +1451,7 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	passed := bf.passedArgs(stmt, lit)
 	posts := postEnds(lit.Body)
 	writes := bf.writesIn(lit.Body, posts)
+	called := bf.calledLiteralArgs(lit.Body, writes)
 	own := localCopies(lit, lit.Body, bf.info)
 	deferred := deferredBodies(lit.Body)
 	selects := selectsIn(lit.Body)
@@ -1582,11 +1584,12 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 		// The goroutine runs at a time the body cannot place, as workerChan
 		// notes, so a close through a pointer a later write can repoint counts
 		// only where closedHeld still holds.
-		closed, closedHeld := bf.workerChan(closedArg(node, bf.info), stmt.Pos())
+		closedExpr, closedAt := bf.throughCalledLiterals(closedArg(node, bf.info), node.Pos(), called)
+		closed, closedHeld := bf.workerChan(closedExpr, stmt.Pos())
 
-		ownClosed := ownCopy(closed, node.Pos())
-		if ch, _ := reached(ownClosed, node.Pos()); ch != nil {
-			markFired(goroutineFire{named: ch, launch: stmt, held: closedHeld, viaArg: tookArg(ch, ownClosed, savedArg(closed, node.Pos()))}, node.Pos(), bound)
+		ownClosed := ownCopy(closed, closedAt)
+		if ch, _ := reached(ownClosed, closedAt); ch != nil {
+			markFired(goroutineFire{named: ch, launch: stmt, held: closedHeld, viaArg: tookArg(ch, ownClosed, savedArg(closed, closedAt))}, node.Pos(), bound)
 		}
 	})
 
@@ -1599,6 +1602,24 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 // type, and Go evaluates *p at the go statement, so the parameter holds the
 // channel p points at there.
 func (bf *bareReceiveFacts) passedArgs(stmt *ast.GoStmt, lit *ast.FuncLit) map[types.Object]types.Object {
+	args := bf.paramArgs(stmt.Call, lit)
+	passed := make(map[types.Object]types.Object, len(args))
+
+	for param, arg := range args {
+		named, _ := identObject(unconvertChan(arg, bf.info), bf.info)
+		if held := cmp.Or(named, bf.pointedVar(arg, stmt.Pos())); held != nil {
+			passed[param] = held
+		}
+	}
+
+	return passed
+}
+
+// paramArgs maps each fixed parameter of lit to the argument call passes for
+// it. A variadic parameter collects its arguments into a new slice, so it gets
+// none. A call that spreads a multi-value result passes fewer arguments than
+// parameters, so paramArgs returns nil for it.
+func (bf *bareReceiveFacts) paramArgs(call *ast.CallExpr, lit *ast.FuncLit) map[types.Object]ast.Expr {
 	sig, isSig := bf.info.TypeOf(lit).(*types.Signature)
 	if !isSig {
 		return nil
@@ -1608,25 +1629,66 @@ func (bf *bareReceiveFacts) passedArgs(stmt *ast.GoStmt, lit *ast.FuncLit) map[t
 
 	fixed := params.Len()
 	if sig.Variadic() {
-		// A variadic parameter collects its arguments into a new slice.
 		fixed--
 	}
 
-	// A call that spreads a multi-value result passes fewer arguments.
-	if len(stmt.Call.Args) < fixed {
+	if len(call.Args) < fixed {
 		return nil
 	}
 
-	passed := make(map[types.Object]types.Object, fixed)
-
-	for index, arg := range stmt.Call.Args[:fixed] {
-		named, _ := identObject(unconvertChan(arg, bf.info), bf.info)
-		if held := cmp.Or(named, bf.pointedVar(arg, stmt.Pos())); held != nil {
-			passed[params.At(index)] = held
-		}
+	args := make(map[types.Object]ast.Expr, fixed)
+	for index, arg := range call.Args[:fixed] {
+		args[params.At(index)] = arg
 	}
 
-	return passed
+	return args
+}
+
+// calledLiteralArgs maps the parameters of each function literal body calls
+// where it is written to the argument the call passes, under defer and go as
+// well, since Go evaluates the arguments and assigns them to the parameters
+// at the call in each case. A parameter with a write in writes can hold
+// another channel by the time it is used, so it is left out.
+func (bf *bareReceiveFacts) calledLiteralArgs(body *ast.BlockStmt, writes map[types.Object][]token.Pos) map[types.Object]ast.Expr {
+	called := map[types.Object]ast.Expr{}
+
+	ast.Inspect(body, func(node ast.Node) bool {
+		call, isCall := node.(*ast.CallExpr)
+		if !isCall {
+			return true
+		}
+
+		if lit, isLit := ast.Unparen(call.Fun).(*ast.FuncLit); isLit {
+			maps.Copy(called, bf.paramArgs(call, lit))
+		}
+
+		return true
+	})
+
+	maps.DeleteFunc(called, func(param types.Object, _ ast.Expr) bool {
+		return len(writes[param]) > 0
+	})
+
+	return called
+}
+
+// throughCalledLiterals follows closed, while it names a parameter in called
+// from calledLiteralArgs, out to the argument the call passed, since that
+// parameter holds the channel the argument held at the call. It returns the
+// outermost expression and the position where it was evaluated, pos when
+// closed names no such parameter. Each step moves out of a literal, so the
+// walk ends.
+func (bf *bareReceiveFacts) throughCalledLiterals(closed ast.Expr, pos token.Pos, called map[types.Object]ast.Expr) (ast.Expr, token.Pos) {
+	for {
+		param, _ := identObject(unconvertChan(closed, bf.info), bf.info)
+
+		arg, isCalled := called[param]
+		if !isCalled {
+			return closed, pos
+		}
+
+		closed, pos = arg, arg.Pos()
+	}
 }
 
 // writesIn returns where body writes each object, through an assignment or a
