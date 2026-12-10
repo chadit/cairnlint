@@ -2908,8 +2908,7 @@ func visibleAt(pkg *types.Package, result types.Object, pos token.Pos) types.Obj
 // a receive from a send-only channel and the select the diagnostic asks for
 // would not compile. A result the test can receive from needs none.
 func sendOnlyNote(result types.Object) string {
-	ch, isChan := result.Type().Underlying().(*types.Chan)
-	if !isChan || ch.Dir() != types.SendOnly {
+	if !onlyChannels(result.Type(), sendOnlyChan) {
 		return ""
 	}
 
@@ -2985,7 +2984,7 @@ func chanVar(expr ast.Expr, info *types.Info) types.Object {
 		return nil
 	}
 
-	if _, isChan := source.Type().Underlying().(*types.Chan); !isChan {
+	if !onlyChannels(source.Type(), anyChan) {
 		return nil
 	}
 
@@ -3003,7 +3002,7 @@ func unconvertChan(expr ast.Expr, info *types.Info) ast.Expr {
 			return ast.Unparen(expr)
 		}
 
-		if !onlyChannels(info.Types[call.Fun].Type) {
+		if !onlyChannels(info.Types[call.Fun].Type, anyChan) {
 			return ast.Unparen(expr)
 		}
 
@@ -3011,37 +3010,47 @@ func unconvertChan(expr ast.Expr, info *types.Info) ast.Expr {
 	}
 }
 
-// onlyChannels reports whether every type typ admits is a channel. A type
-// parameter's underlying type is always an interface, so its constraint is
-// read instead. An interface's type set is the intersection of its elements,
-// so one channel-only element is enough, while any or io.Reader admit others.
-func onlyChannels(typ types.Type) bool {
+// onlyChannels reports whether every type typ admits is a channel that accept
+// approves. A type parameter's underlying type is always an interface, so its
+// constraint is read instead. An interface's type set is the intersection of
+// its elements, so one such element is enough, while any or io.Reader admit
+// others.
+func onlyChannels(typ types.Type, accept func(*types.Chan) bool) bool {
 	switch typed := typ.(type) {
 	case *types.TypeParam:
-		return onlyChannels(typed.Constraint())
+		return onlyChannels(typed.Constraint(), accept)
 	case *types.Union:
-		return unionOnlyChannels(typed)
+		return unionOnlyChannels(typed, accept)
 	}
 
 	switch underlying := typ.Underlying().(type) {
 	case *types.Chan:
-		return true
+		return accept(underlying)
 	case *types.Interface:
-		return slices.ContainsFunc(slices.Collect(underlying.EmbeddedTypes()), onlyChannels)
+		return slices.ContainsFunc(slices.Collect(underlying.EmbeddedTypes()), func(embedded types.Type) bool {
+			return onlyChannels(embedded, accept)
+		})
 	}
 
 	return false
 }
 
 // unionOnlyChannels reports whether a union has terms and every one is a
-// channel, since a union admits the types of all its terms.
-func unionOnlyChannels(union *types.Union) bool {
+// channel that accept approves, since a union admits the types of all its
+// terms.
+func unionOnlyChannels(union *types.Union, accept func(*types.Chan) bool) bool {
 	terms := slices.Collect(union.Terms())
 
 	return len(terms) > 0 && !slices.ContainsFunc(terms, func(term *types.Term) bool {
-		return !onlyChannels(term.Type())
+		return !onlyChannels(term.Type(), accept)
 	})
 }
+
+// anyChan approves every channel, for callers that only need typ to hold one.
+func anyChan(*types.Chan) bool { return true }
+
+// sendOnlyChan approves a channel the holder can only send on.
+func sendOnlyChan(ch *types.Chan) bool { return ch.Dir() == types.SendOnly }
 
 // forPassStart skips the init statement because it runs only on entry.
 func forPassStart(stmt *ast.ForStmt) token.Pos {
@@ -3580,7 +3589,7 @@ func rangedChan(stmt *ast.RangeStmt, info *types.Info) types.Object {
 		return nil
 	}
 
-	if _, isChan := obj.Type().Underlying().(*types.Chan); !isChan {
+	if !onlyChannels(obj.Type(), anyChan) {
 		return nil
 	}
 

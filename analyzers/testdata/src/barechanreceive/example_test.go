@@ -4085,11 +4085,64 @@ func reportedResultSentThroughTypeParamConversion[C ~chan error](t *testing.T) {
 	}
 }
 
+// Not flagged: every type C admits is a channel, so saved holds the channel the
+// go statement passed, and the receive from saved reads the worker's result
+// after done gets a new one.
+func passesWaitOnGenericSavedResultChannel[C ~chan error](t *testing.T) {
+	t.Helper()
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(C, resultSlots)
+	go func(out chan<- error) {
+		out <- fetch(srv)
+	}(done)
+	saved := done
+	done = make(C)
+	<-saved
+	<-held
+}
+
+// Not flagged: every type C admits is a channel, so the range reads the
+// worker's result before the helper waits on held.
+func passesGenericResultRangedFirst[C ~chan error](t *testing.T) {
+	t.Helper()
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(C, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	for err := range done {
+		if err != nil {
+			t.Fatal(err)
+		}
+		break
+	}
+	<-held
+}
+
+// Flagged: every type C admits is send-only, so a select on done would not
+// compile, and the diagnostic asks for a channel the helper can receive the
+// result from.
+func reportedGenericSendOnlyResultChannel[C ~chan<- error](t *testing.T) {
+	t.Helper()
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(C, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	<-held // want `receive both in one select; done is send-only, so keep a receive-capable channel for the result to select on`
+}
+
 // Not flagged: this test only gives the generic helpers above a caller,
 // since Go rejects a type parameter on a Test function.
 func TestGenericHelpersRun(t *testing.T) {
 	reportedResultSentInGenericHelper[chan error](t)
 	reportedResultSentThroughTypeParamConversion[chan error](t)
+	passesWaitOnGenericSavedResultChannel[chan error](t)
+	passesGenericResultRangedFirst[chan error](t)
+	reportedGenericSendOnlyResultChannel[chan<- error](t)
 }
 
 // Flagged: the go statement passes done converted in place, so the result
