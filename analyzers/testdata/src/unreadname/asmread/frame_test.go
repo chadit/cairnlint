@@ -34,6 +34,10 @@ type unusedFrame struct{ pc uintptr } // want `^type unusedFrame in a _test.go f
 
 func frameBytes() uint64
 
+// Reported for spareFrame: spare.s gives it a body, but a TEXT line declares
+// the function it names, and nothing calls it.
+func spareFrame() // want `^func spareFrame in a _test.go file is never read by the package's tests; delete it$`
+
 func TestFrameBytes(t *testing.T) {
 	if runtime.GOARCH != "amd64" {
 		t.Skip("frameBytes has a real body only on amd64")

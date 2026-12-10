@@ -13,6 +13,14 @@ const (
 	staleRatio = 0.5 // want `^constant staleRatio is never read; delete it$`
 )
 
+// Quiet for depth and scale: nothing reads or exports either one.
+// asmhidden.s includes stride.h, which could read const_depth, but a
+// possible read only keeps a name quiet, so it does not make the group used.
+const (
+	depth = 4
+	scale = 0.25
+)
+
 // Width returns the width.
 func Width() int {
 	return width

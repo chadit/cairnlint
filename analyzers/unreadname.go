@@ -194,10 +194,10 @@ func packageUses(pass *analysis.Pass) map[types.Object][]token.Pos {
 }
 
 // asmReads reads the .s files of every build variant and the headers they
-// include. An unreadable file is an error, because skipping it would report
+// include. An unreadable file is an error, since skipping it would report
 // the names it reads. It reports false for a file that may hide a .s file,
-// or for an include outside dir and the toolchain's headers, which -asmflags
-// can reach through an -I the pass never sees.
+// or for an include outside dir and the toolchain's headers, which an -I
+// in -asmflags can reach.
 func asmReads(pass *analysis.Pass, dir string) (map[string]bool, bool, error) {
 	names := make(map[string]bool)
 	listed := slices.Concat(pass.OtherFiles, pass.IgnoredFiles)
@@ -229,11 +229,11 @@ func asmReads(pass *analysis.Pass, dir string) (map[string]bool, bool, error) {
 	return names, complete, nil
 }
 
-// mayHideAsm reports whether path may be a .s file vet lists under another
-// name. The vet config names an -overlay replacement by its own path, and go
-// build assembles that path. The go command lists .go files and the ones
-// go/build sorts by extension, so a path of any other kind is a replacement.
-// A path of a known non-Go kind is one only when overlayReplacement says so.
+// mayHideAsm reports whether path may be a .s file that vet lists under an
+// -overlay replacement's own path, which go build assembles. The go command
+// lists only .go files and the kinds go/build sorts by extension, so any
+// other kind is a replacement, and a known non-Go kind is one only when
+// overlayReplacement says so.
 func mayHideAsm(path, dir string) bool {
 	switch filepath.Ext(path) {
 	case ".go", ".s":
@@ -334,13 +334,14 @@ type asmToken struct {
 
 // addAsmIdents records every identifier, because a const_ macro, a struct
 // layout macro, and a package symbol all reach assembly as one. It skips a
-// file-local symbol and returns the names the file's #include lines give.
+// file-local symbol and the function a TEXT line declares, and returns the
+// names the file's #include lines give.
 func addAsmIdents(names map[string]bool, content []byte) []string {
 	var includes []string
 
 	tokens := scanAsmTokens(content)
 	for index, tok := range tokens {
-		if tok.kind == scanner.Ident && !fileLocalSymbol(tokens[index+1:]) {
+		if tok.kind == scanner.Ident && !fileLocalSymbol(tokens[index+1:]) && !textSymbol(tokens[:index]) {
 			names[tok.text] = true
 		}
 
@@ -380,6 +381,13 @@ func scanAsmTokens(content []byte) []asmToken {
 // function.
 func fileLocalSymbol(next []asmToken) bool {
 	return len(next) >= 2 && next[0].text == "<" && next[1].text == ">"
+}
+
+// textSymbol reports whether the tokens before a symbol end in TEXT, whose
+// first operand declares the function the body implements instead of
+// reading it. A CALL or JMP to the function still reads it.
+func textSymbol(previous []asmToken) bool {
+	return len(previous) > 0 && previous[len(previous)-1].text == "TEXT"
 }
 
 // isAsmIdentRune follows cmd/asm, where a middle dot and a division slash
@@ -700,15 +708,16 @@ func unusedConstGroups(fset *token.FileSet, specs []ast.Spec) [][]ast.Spec {
 }
 
 // checkConstRun reports the unexported constants of one unused group that
-// nothing reads, once another member is read or exported. A group with
-// neither is unused's to report.
+// nothing reads, once another member is exported or seen read. A group with
+// neither is unused's to report. A header the pass cannot open only keeps a
+// member it may read quiet, so it never starts the check.
 func (reads *nameReads) checkConstRun(consts []declaredName) {
 	if !slices.ContainsFunc(consts, reads.keptByUnused) {
 		return
 	}
 
 	for _, name := range consts {
-		if !reads.keptByUnused(name) {
+		if !name.ident.IsExported() && !reads.isRead(name) {
 			reads.pass.Reportf(name.ident.Pos(), "constant %s is never read; delete it", name.ident.Name)
 		}
 	}
@@ -717,7 +726,7 @@ func (reads *nameReads) checkConstRun(consts []declaredName) {
 // keptByUnused counts an exported name as used, as golangci-lint's
 // ExportedIsUsed setting makes unused do.
 func (reads *nameReads) keptByUnused(name declaredName) bool {
-	return name.ident.IsExported() || reads.isRead(name)
+	return name.ident.IsExported() || reads.seenRead(name)
 }
 
 func (reads *nameReads) testDeclGroup(wasmExported map[*ast.FuncDecl]bool, decl ast.Decl) []nameGroup {
@@ -902,17 +911,22 @@ func (reads *nameReads) usesIota(valueSpec *ast.ValueSpec) bool {
 	return false
 }
 
-// isRead reports whether anything outside name's own declaration refers to
-// it: the pass, a Go file it does not type-check, or assembly or a header it
-// includes, by any symbol asmSymbols gives. A missing header makes every name
-// with such a symbol read. A //go:linkname local name or target counts as
-// read, since the linker can reach it.
+// isRead also counts a name that a header the pass cannot open may read,
+// which is any name with a symbol asmSymbols gives.
 func (reads *nameReads) isRead(name declaredName) bool {
+	return reads.seenRead(name) || (reads.asmHidden && len(asmSymbols(name.obj)) > 0)
+}
+
+// seenRead reports whether anything outside name's own declaration refers to
+// it: the pass, a Go file it does not type-check, or assembly or a header it
+// includes, by any symbol asmSymbols gives. A //go:linkname local name or
+// target counts as read, since the linker can reach it.
+func (reads *nameReads) seenRead(name declaredName) bool {
 	if reads.unloaded[name.obj.Name()] || reads.linknamed[name.obj.Name()] || (name.ident.IsExported() && reads.external[name.obj.Name()]) {
 		return true
 	}
 
-	if symbols := asmSymbols(name.obj); len(symbols) > 0 && (reads.asmHidden || slices.ContainsFunc(symbols, func(symbol string) bool { return reads.asm[symbol] })) {
+	if slices.ContainsFunc(asmSymbols(name.obj), func(symbol string) bool { return reads.asm[symbol] }) {
 		return true
 	}
 
