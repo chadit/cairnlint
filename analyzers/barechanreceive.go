@@ -1049,7 +1049,9 @@ func (bf *bareReceiveFacts) recordRange(stmt *ast.RangeStmt) {
 
 	// Go receives from a ranged channel before each pass, while any other
 	// range expression runs once, so only a channel starts each pass at for.
-	named := rangedChan(stmt, bf.info)
+	// Go evaluates the range expression once at loop entry, so a range over *p
+	// reads the channel p points at there, as an explicit receive through p does.
+	named := cmp.Or(rangedChan(stmt, bf.info), bf.pointedVar(stmt.X, stmt.Pos()))
 	if obj := bf.original(named, stmt.Pos()); obj != nil {
 		bf.receives = append(bf.receives, chanOp{obj: obj, named: named, ranged: stmt.Body, pos: stmt.Pos(), at: stmt.X.Pos()})
 		bf.passStarts[stmt.Body] = stmt.For
@@ -1552,8 +1554,8 @@ func (bf *bareReceiveFacts) firesBetween(obj types.Object, span fireSpan) []toke
 	}
 
 	for _, fire := range bf.bodyFires {
-		reaches := fire.obj == obj || bf.saveReaches(obj, fire.obj, fire.pos, fire.pos) ||
-			bf.saveReaches(fire.obj, obj, span.until, span.until)
+		reaches := fire.obj == obj || bf.saveReaches(obj, fire.obj, span.until, fire.pos, fire.pos) ||
+			bf.saveReaches(fire.obj, obj, fire.pos, span.until, span.until)
 		if reaches && fire.from > span.from && fire.from < span.until &&
 			!bf.postSkipped(fire.pos, span.until, span.from, span.ran) {
 			fires = append(fires, fire.pos)
@@ -1580,29 +1582,28 @@ func (bf *bareReceiveFacts) firesOn(fire goroutineFire, obj types.Object, until 
 
 	fired := bf.firedChan(fire, until)
 
-	return fired == obj || bf.saveReaches(obj, fired, from, through)
+	return fired == obj || bf.saveReaches(obj, fired, until, from, through)
 }
 
-// saveReaches reports whether save and target share a channel when target's
-// side reads it between from and until. Nothing writes a save, so it keeps
-// the channel its source held at its declaration.
-func (bf *bareReceiveFacts) saveReaches(save, target types.Object, from, until token.Pos) bool {
-	source, isSave := bf.saves[save]
-	if !isSave {
+// saveReaches reports whether save, read at saveAt, and target share a
+// channel when target's side reads it between from and until. A save keeps
+// the channel its source held where heldSave says it took it.
+func (bf *bareReceiveFacts) saveReaches(save, target types.Object, saveAt, from, until token.Pos) bool {
+	source, taken := bf.heldSave(save, saveAt, saveAt)
+	if source == nil {
 		return false
 	}
 
 	// Another save of the same source took the same channel when the source kept
-	// its value between the two declarations, whenever either side reads it.
-	if targetSource, targetIsSave := bf.saves[target]; targetIsSave && targetSource == source {
-		return bf.keepsValue(source, min(save.Pos(), target.Pos()), max(save.Pos(), target.Pos()))
+	// its value between the two takes, whenever either side reads it.
+	if targetSource, targetTaken := bf.heldSave(target, from, until); targetSource == source {
+		return bf.keepsValue(source, min(taken, targetTaken), max(taken, targetTaken))
 	}
 
 	// The source itself shares the channel while it keeps one value from the
-	// earlier of from and the save's declaration through the later of until and
-	// that declaration.
+	// earlier of from and the take through the later of until and the take.
 	return bf.original(source, until) == target &&
-		bf.keepsValue(source, min(from, save.Pos()), max(until, save.Pos()))
+		bf.keepsValue(source, min(from, taken), max(until, taken))
 }
 
 // firedChan returns the channel fire reaches by until. Nothing writes a save,
@@ -1719,9 +1720,9 @@ func (bf *bareReceiveFacts) savesResult(recv chanOp, result pendingResult) bool 
 		return bf.keepsValue(resultSource, resultTaken, recv.heldForResult(result.launch))
 	}
 
-	// A save recv reads took its source where recvSave says, so two saves of
+	// A save recv reads took its source where heldSave says, so two saves of
 	// one source split only when the source changes between the two takes.
-	source, taken := bf.recvSave(recv)
+	source, taken := bf.heldSave(recv.obj, recv.at, recv.heldUntil())
 	if source != nil && source == resultSource {
 		first, second := min(taken, resultTaken), max(taken, resultTaken)
 
@@ -1741,7 +1742,7 @@ func (bf *bareReceiveFacts) savesResult(recv chanOp, result pendingResult) bool 
 }
 
 // resultSave returns the source of the save the worker sends on and where it
-// took that source, as recvSave does. An init save counts only when its init
+// took that source, as heldSave does. An init save counts only when its init
 // runs before the launch and nothing can change it before a send: a bound
 // worker fixed it at launch, but a captured one reads it at each send.
 // Otherwise resultSave returns nil.
@@ -1767,17 +1768,17 @@ func (bf *bareReceiveFacts) resultSave(result pendingResult) (types.Object, toke
 	return pair.source, pair.init.Pos()
 }
 
-// recvSave returns the source of the save recv reads and where it took that
-// source: a declaration save at its declaration, since nothing writes it, and
-// an init save at its init assignment, while it still holds the source for
-// recv. Otherwise recvSave returns nil.
-func (bf *bareReceiveFacts) recvSave(recv chanOp) (types.Object, token.Pos) {
-	if source, isSave := bf.saves[recv.obj]; isSave {
-		return source, recv.obj.Pos()
+// heldSave returns the source of the save obj names and where it took that
+// source, when obj holds it over from..until: a declaration save at
+// its declaration, since nothing writes it, and an init save at its init
+// assignment, up to the save's next write. Otherwise heldSave returns nil.
+func (bf *bareReceiveFacts) heldSave(obj types.Object, from, until token.Pos) (types.Object, token.Pos) {
+	if source, isSave := bf.saves[obj]; isSave {
+		return source, obj.Pos()
 	}
 
-	pair, isInitSave := bf.initSaves[recv.obj]
-	if !isInitSave || !pair.started(recv.at) || !pair.heldAt(recv.heldUntil()) {
+	pair, isInitSave := bf.initSaves[obj]
+	if !isInitSave || !pair.started(from) || !pair.heldAt(until) {
 		return nil, token.NoPos
 	}
 
@@ -1887,18 +1888,18 @@ func (bf *bareReceiveFacts) unreadLaterPass(result pendingResult, loop *ast.Bloc
 // remadeOnNextPass reports whether the pass after point makes the channel
 // wait.until reads again with make before the wait, so a fire on the earlier
 // pass reaches only the old channel. A save declared in point.loop is a new
-// variable each pass, so a make of its source ahead of the declaration gives
-// it a new channel too.
+// variable each pass, so a make of its source ahead of where the save takes it
+// gives it a new channel too.
 func (bf *bareReceiveFacts) remadeOnNextPass(point nextPassPoint, wait pathGoal) bool {
 	if bf.remadeAhead(point, wait, wait.until.obj, *wait.until) {
 		return true
 	}
 
 	save := wait.until.obj
-	source, isSave := bf.saves[save]
+	source, taken := bf.heldSave(save, wait.until.at, wait.until.heldUntil())
 
-	return isSave && spans(point.loop, save.Pos()) &&
-		bf.remadeAhead(point, wait, source, chanOp{pos: save.Pos(), at: save.Pos()})
+	return source != nil && spans(point.loop, save.Pos()) &&
+		bf.remadeAhead(point, wait, source, chanOp{pos: taken, at: taken})
 }
 
 // remadeAhead reports whether the pass after point makes obj again with make

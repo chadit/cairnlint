@@ -4934,6 +4934,32 @@ func TestReportedNextPassRemakesSavedHeldThroughPointer(t *testing.T) {
 	}
 }
 
+// Flagged: each pass makes held again before signal's init assignment takes
+// it, so the body's fill on an earlier pass reaches the old channel and a later
+// pass waits on the new one with done unread.
+func TestReportedNextPassRemakesInitSavedHeld(t *testing.T) {
+	start := make(chan struct{}, resultSlots)
+	done := make(chan error, resultSlots)
+	start <- struct{}{}
+	var held chan struct{}
+	for range resultSlots + 1 {
+		held = make(chan struct{}, resultSlots)
+		var signal chan struct{}
+		signal = held
+		select {
+		default:
+			<-signal // want `receive`
+		case <-start:
+			go func() { done <- serve() }()
+			held <- struct{}{}
+			continue
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Not flagged: signal saves started and started keeps that channel through
 // the wait, so the worker's close of started releases the receive on signal.
 func TestPassesReceiveOnSaveTheWorkerClosesSource(t *testing.T) {
@@ -4961,6 +4987,40 @@ func TestPassesReceiveOnSaveTheBodyFills(t *testing.T) {
 	go func() { done <- serve() }()
 	started <- struct{}{}
 	<-signal
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: signal took started's channel at its init assignment and
+// nothing writes signal again, so the body's fill of started reaches the
+// channel the test waits on through signal.
+func TestPassesReceiveOnInitSaveTheBodyFills(t *testing.T) {
+	var started chan struct{}
+	started = make(chan struct{}, resultSlots)
+	var signal chan struct{}
+	signal = started
+	done := make(chan error, resultSlots)
+	go func() { done <- serve() }()
+	started <- struct{}{}
+	<-signal
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: signal gets a new channel after its init assignment, so the body's
+// fill of started no longer reaches the channel the test waits on.
+func TestReportedReceiveOnInitSaveReplacedBeforeWait(t *testing.T) {
+	var started chan struct{}
+	started = make(chan struct{}, resultSlots)
+	var signal chan struct{}
+	signal = started
+	signal = make(chan struct{}, resultSlots)
+	done := make(chan error, resultSlots)
+	go func() { done <- serve() }()
+	started <- struct{}{}
+	<-signal // want `receive both in one select`
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
@@ -5388,6 +5448,25 @@ func TestPassesResultReadThroughPointer(t *testing.T) {
 	q := &done
 	if err := <-*q; err != nil {
 		t.Fatal(err)
+	}
+	<-held
+}
+
+// Not flagged: *p denotes done when the range evaluates it, so the loop reads
+// the result before the test waits on held.
+func TestPassesResultRangedThroughPointer(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	p := &done
+	go func() {
+		done <- fetch(srv)
+	}()
+	for err := range *p {
+		if err != nil {
+			t.Fatal(err)
+		}
+		break
 	}
 	<-held
 }
