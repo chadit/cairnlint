@@ -2,10 +2,13 @@ package analyzers
 
 import (
 	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/token"
 	"go/types"
 	"maps"
+	"path/filepath"
+	"strconv"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
@@ -52,7 +55,7 @@ func externalTestTypes(pass *analysis.Pass) externalTestDecls {
 			continue
 		}
 
-		source := underTest{pkg: pass.Pkg, alias: importAlias(file, pass.Pkg)}
+		source := underTest{pkg: pass.Pkg, alias: importAlias(file, pass.Pkg, filepath.Dir(path))}
 		for _, decl := range file.Decls {
 			decls.add(decl, source)
 		}
@@ -61,24 +64,62 @@ func externalTestTypes(pass *analysis.Pass) externalTestDecls {
 	return decls
 }
 
-// importAlias returns the name file uses for pkg. Without an explicit name
-// that is pkg's own name. A dot or blank import gives no selector to match.
-func importAlias(file *ast.File, pkg *types.Package) string {
-	for _, spec := range file.Imports {
-		if strings.Trim(spec.Path.Value, "`\"") != pkg.Path() {
-			continue
-		}
-
-		if spec.Name == nil {
-			return pkg.Name()
-		}
-
-		if spec.Name.Name != "." && spec.Name.Name != "_" {
-			return spec.Name.Name
+// importAlias returns the first name file, which sits in dir, uses for pkg.
+// A dot or blank import gives no selector to match.
+func importAlias(file *ast.File, pkg *types.Package, dir string) string {
+	for _, name := range importNames(file, pkg, dir) {
+		if name != "." && name != "_" {
+			return name
 		}
 	}
 
 	return ""
+}
+
+// importNames returns every name file imports pkg under, in import order,
+// since one file can import a package more than once. Without an explicit
+// name that is pkg's own name. dir holds file and is pkg's directory, where a
+// local import such as "." can name pkg.
+func importNames(file *ast.File, pkg *types.Package, dir string) []string {
+	var names []string
+
+	importPath := vendorlessPath(pkg.Path())
+
+	for _, spec := range file.Imports {
+		// A path that does not unquote cannot name pkg, and the parser has
+		// already reported it.
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil || (path != importPath && !importsDir(path, dir)) {
+			continue
+		}
+
+		name := pkg.Name()
+		if spec.Name != nil {
+			name = spec.Name.Name
+		}
+
+		names = append(names, name)
+	}
+
+	return names
+}
+
+// importsDir reports whether path is a local import that resolves to dir.
+// In GOPATH mode the go command joins it to the importing directory without
+// following symlinks, so a lexical join matches the package it loads.
+func importsDir(path, dir string) bool {
+	return build.IsLocalImport(path) && filepath.Join(dir, path) == dir
+}
+
+// vendorlessPath returns the path an import names pkgPath by. A GOPATH
+// package in a vendor directory reports its path as d/vendor/p, and the go
+// command rejects any import spelled that way, so imports always name it p.
+func vendorlessPath(pkgPath string) string {
+	if _, after, found := strings.CutLast(pkgPath, "/vendor/"); found {
+		return after
+	}
+
+	return strings.TrimPrefix(pkgPath, "vendor/")
 }
 
 func (decls externalTestDecls) add(decl ast.Decl, source underTest) {

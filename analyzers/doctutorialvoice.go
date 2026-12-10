@@ -7,8 +7,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/types/typeutil"
@@ -120,7 +118,9 @@ func checkDeclDoc(pass *analysis.Pass, decl ast.Decl, idents map[string]bool) {
 	lines := docLines(doc)
 	reportImperativeOpeners(pass, lines, idents)
 
-	if isTestFile(pass, funcDecl) && isTestRunnerFunc(funcDecl.Name.Name) {
+	// Example functions are left out, because their docs describe printed
+	// output, not how to run them.
+	if isTestFile(pass, funcDecl) && hasGoTestPrefix(funcDecl.Name.Name, testPrefix, benchmarkPrefix, fuzzPrefix) {
 		reportGoTestLines(pass, lines)
 	}
 }
@@ -289,23 +289,6 @@ func reportGoTestLines(pass *analysis.Pass, lines []docLine) {
 					"drop it or move a concise run note to the package doc of a gated test package")
 		}
 	}
-}
-
-// isTestRunnerFunc applies cmd/go's rule for test, benchmark, and fuzz
-// names: a bare prefix such as Test runs, and a lowercase letter after the
-// prefix, as in Testdata, marks a helper. Example functions are left out
-// because their docs describe printed output, not how to run them.
-func isTestRunnerFunc(name string) bool {
-	return slices.ContainsFunc([]string{testPrefix, benchmarkPrefix, fuzzPrefix}, func(prefix string) bool {
-		suffix, found := strings.CutPrefix(name, prefix)
-		if !found {
-			return false
-		}
-
-		first, _ := utf8.DecodeRuneInString(suffix)
-
-		return !unicode.IsLower(first)
-	})
 }
 
 // packageIdents collects every name a doc sentence might refer to. An

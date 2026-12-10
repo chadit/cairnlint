@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/inspect"
@@ -215,6 +217,18 @@ func hasTestFiles(pass *analysis.Pass) bool {
 	}
 
 	return false
+}
+
+// hasGoTestPrefix applies cmd/go's rule for the functions go test runs by
+// name: a bare prefix such as Test counts, and a lowercase letter after the
+// prefix, as in Testdata, marks a helper.
+func hasGoTestPrefix(name string, prefixes ...string) bool {
+	return slices.ContainsFunc(prefixes, func(prefix string) bool {
+		suffix, found := strings.CutPrefix(name, prefix)
+		first, _ := utf8.DecodeRuneInString(suffix)
+
+		return found && !unicode.IsLower(first)
+	})
 }
 
 // isCallTo reports whether call is a call to target's pkgPath.funcName.

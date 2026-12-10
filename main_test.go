@@ -36,6 +36,7 @@ const (
 // Arguments and variables several tests share.
 const (
 	agentModeOn     = "CAIRNLINT_AGENT=1"
+	emptyGoFlags    = "GOFLAGS="
 	integrationTags = "-tags=integration"
 )
 
