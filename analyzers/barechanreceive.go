@@ -55,7 +55,9 @@ func runBareChanReceive(pass *analysis.Pass) (any, error) {
 			return false
 		}
 
-		if body := funcBody(node); body != nil {
+		// Only a goroutine the body starts from a literal can leave a receive
+		// unread, and building the facts costs time quadratic in the loops.
+		if body := funcBody(node); body != nil && startsLiteralGoroutine(body) {
 			reportBareReceives(pass, collectBodyFacts(body, pass.TypesInfo))
 		}
 
@@ -63,6 +65,30 @@ func runBareChanReceive(pass *analysis.Pass) (any, error) {
 	})
 
 	return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
+}
+
+// startsLiteralGoroutine reports whether body holds a go statement that calls a
+// function literal. Nested literals are skipped because the inspector visits
+// each one as a body of its own.
+func startsLiteralGoroutine(body *ast.BlockStmt) bool {
+	found := false
+
+	ast.Inspect(body, func(node ast.Node) bool {
+		if found {
+			return false
+		}
+
+		switch typed := node.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.GoStmt:
+			_, found = ast.Unparen(typed.Call.Fun).(*ast.FuncLit)
+		}
+
+		return !found
+	})
+
+	return found
 }
 
 // chanOp is a receive, written at pos, from a channel an identifier names. at
@@ -2968,7 +2994,8 @@ func chanVar(expr ast.Expr, info *types.Info) types.Object {
 
 // unconvertChan strips parentheses and conversions to a channel type from expr.
 // The spec says a conversion between channel types changes only the type, so
-// (<-chan error)(done) still holds the channel done holds.
+// (<-chan error)(done) still holds the channel done holds. A type parameter
+// whose constraint admits only channel types counts, so C(done) does too.
 func unconvertChan(expr ast.Expr, info *types.Info) ast.Expr {
 	for {
 		call, isCall := ast.Unparen(expr).(*ast.CallExpr)
@@ -2976,12 +3003,44 @@ func unconvertChan(expr ast.Expr, info *types.Info) ast.Expr {
 			return ast.Unparen(expr)
 		}
 
-		if _, isChan := info.Types[call.Fun].Type.Underlying().(*types.Chan); !isChan {
+		if !onlyChannels(info.Types[call.Fun].Type) {
 			return ast.Unparen(expr)
 		}
 
 		expr = call.Args[0]
 	}
+}
+
+// onlyChannels reports whether every type typ admits is a channel. A type
+// parameter's underlying type is always an interface, so its constraint is
+// read instead. An interface's type set is the intersection of its elements,
+// so one channel-only element is enough, while any or io.Reader admit others.
+func onlyChannels(typ types.Type) bool {
+	switch typed := typ.(type) {
+	case *types.TypeParam:
+		return onlyChannels(typed.Constraint())
+	case *types.Union:
+		return unionOnlyChannels(typed)
+	}
+
+	switch underlying := typ.Underlying().(type) {
+	case *types.Chan:
+		return true
+	case *types.Interface:
+		return slices.ContainsFunc(slices.Collect(underlying.EmbeddedTypes()), onlyChannels)
+	}
+
+	return false
+}
+
+// unionOnlyChannels reports whether a union has terms and every one is a
+// channel, since a union admits the types of all its terms.
+func unionOnlyChannels(union *types.Union) bool {
+	terms := slices.Collect(union.Terms())
+
+	return len(terms) > 0 && !slices.ContainsFunc(terms, func(term *types.Term) bool {
+		return !onlyChannels(term.Type())
+	})
 }
 
 // forPassStart skips the init statement because it runs only on entry.

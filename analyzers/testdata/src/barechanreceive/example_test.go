@@ -4052,6 +4052,46 @@ func TestReportedResultSentThroughConversion(t *testing.T) {
 	}
 }
 
+// Flagged: a generic helper sends its result on done, so the result sits
+// unread while the helper waits on held. The helper below converts done to C
+// and must draw the same warning.
+func reportedResultSentInGenericHelper[C ~chan error](t *testing.T) {
+	t.Helper()
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	<-held // want `^bare receive from held can block until the test times out if the goroutine that sends on done ends first; receive both in one select$`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: every type C's constraint admits is a channel, so C(done) holds the
+// channel done holds and the result sits unread while the helper waits on held.
+func reportedResultSentThroughTypeParamConversion[C ~chan error](t *testing.T) {
+	t.Helper()
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		C(done) <- fetch(srv)
+	}()
+	<-held // want `^bare receive from held can block until the test times out if the goroutine that sends on done ends first; receive both in one select$`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: this test only gives the generic helpers above a caller,
+// since Go rejects a type parameter on a Test function.
+func TestGenericHelpersRun(t *testing.T) {
+	reportedResultSentInGenericHelper[chan error](t)
+	reportedResultSentThroughTypeParamConversion[chan error](t)
+}
+
 // Flagged: the go statement passes done converted in place, so the result
 // sent on the parameter sits unread while the test waits on held.
 func TestReportedResultSentThroughConvertedArgument(t *testing.T) {
