@@ -951,9 +951,8 @@ func asmSymbols(obj types.Object) []string {
 	case *types.TypeName:
 		return structLayoutMacros(obj)
 	case *types.Var, *types.Func:
-		// go test builds the _test.go files that declare every var and func
-		// this pass checks, and it hands the assembler the import path as the
-		// package prefix, even for a main package.
+		// The test build passes the import path to the assembler as the
+		// symbol prefix, even for a main package.
 		path := strings.NewReplacer("/", "∕", ".", "·").Replace(obj.Pkg().Path())
 
 		return []string{"·" + obj.Name(), path + "·" + obj.Name()}
@@ -1068,7 +1067,7 @@ func calledByGo(name string) bool {
 // to the func, blank line or not.
 func wasmExports(file *ast.File) map[*ast.FuncDecl]bool {
 	directives := wasmExportGroups(file)
-	exported := make(map[*ast.FuncDecl]bool)
+	exported := make(map[*ast.FuncDecl]bool, min(len(directives), len(file.Decls)))
 	after := file.Name.End()
 
 	for _, decl := range file.Decls {

@@ -259,7 +259,10 @@ flag barechanreceive/example_test.go:917 barechanreceive
 flag barechanreceive/example_test.go:939 barechanreceive
 flag barechanreceive/example_test.go:985 barechanreceive
 flag barechanreceive/linedir/cases.tmpl:15 barechanreceive
+flag barechanreceive/sharedconstraint_test.go:1 externaltestpkg
+flag barechanreceive/sharedconstraint_test.go:144 barechanreceive
 flag barechanreceive/sizeof_test.go:1 externaltestpkg
+flag barechanreceive/sizeof_test.go:129 barechanreceive
 flag barechanreceive/sizeof_test.go:19 barechanreceive
 flag barechanreceive/sizeof_test.go:39 barechanreceive
 flag barechanreceive/sizeof_test.go:59 barechanreceive

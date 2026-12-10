@@ -16,5 +16,7 @@ func TestBareChanReceive(t *testing.T) {
 	const name = "barechanreceive"
 
 	testdata := analysistest.TestData()
-	analysistest.Run(t, testdata, findAnalyzer(name), name, name+"/linedir")
+	// The SSA builder used by other analyzers panics on the comparable
+	// conversion, so run that fixture only with barechanreceive.
+	analysistest.Run(t, testdata, findAnalyzer(name), name, name+"/linedir", name+"/testdata/convertedsend")
 }

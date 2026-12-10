@@ -103,3 +103,50 @@ func TestPassesSaveWriteInsideSizeofNeverRuns(t *testing.T) {
 	<-saved
 	<-held
 }
+
+// genericResult carries a T ahead of err, so err's offset and the struct's
+// size and alignment depend on T.
+type genericResult[T any] struct {
+	value T
+	err   error
+}
+
+// Flagged: unsafe.Alignof, Offsetof, and Sizeof never evaluate their operands,
+// even when T keeps their results from being constants, so no receive inside
+// them reads from done, and the helper still hangs when fetch fails before
+// the server closes held.
+func reportedReceiveInsideGenericUnsafeCallReadsNothing[T any](t *testing.T) {
+	t.Helper()
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan genericResult[T], resultSlots)
+	go func() {
+		done <- genericResult[T]{err: fetch(srv)}
+	}()
+	_ = unsafe.Alignof(<-done)
+	_ = unsafe.Offsetof((<-done).err)
+	_ = unsafe.Sizeof(<-done)
+	<-held // want `receive both in one select$`
+	if result := <-done; result.err != nil {
+		t.Fatal(result.err)
+	}
+}
+
+func TestGenericUnsafeHelpersRun(t *testing.T) {
+	reportedReceiveInsideGenericUnsafeCallReadsNothing[int](t)
+	passesWorkerInsideGenericSizeof(0)
+}
+
+// Sizeof never starts this worker or waits on held, even though the
+// function literal would hang if it ran.
+func passesWorkerInsideGenericSizeof[T any](zero T) {
+	_ = unsafe.Sizeof(func() T {
+		held := make(chan struct{})
+		done := make(chan error, resultSlots)
+		go func() { done <- serve() }()
+		<-held
+		<-done
+
+		return zero
+	}())
+}

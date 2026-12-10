@@ -40,6 +40,7 @@ func runBareChanReceive(pass *analysis.Pass) (any, error) {
 	}
 
 	nodeFilter := []ast.Node{
+		(*ast.CallExpr)(nil),
 		(*ast.FuncDecl)(nil),
 		(*ast.FuncLit)(nil),
 	}
@@ -47,6 +48,10 @@ func runBareChanReceive(pass *analysis.Pass) (any, error) {
 	insp.WithStack(nodeFilter, func(node ast.Node, push bool, stack []ast.Node) bool {
 		if !push {
 			return true
+		}
+
+		if _, isCall := node.(*ast.CallExpr); isCall {
+			return !unevaluatedCall(node, pass.TypesInfo)
 		}
 
 		// A synctest bubble fails the test on deadlock instead of hanging,
@@ -71,7 +76,7 @@ func runBareChanReceive(pass *analysis.Pass) (any, error) {
 // function literal. Nested literals are skipped because the inspector visits
 // each one as a body of its own.
 func startsLiteralGoroutine(body *ast.BlockStmt) bool {
-	found := false
+	var found bool
 
 	ast.Inspect(body, func(node ast.Node) bool {
 		if found {
@@ -496,10 +501,10 @@ func localCopies(scope ast.Node, body *ast.BlockStmt, info *types.Info) localAli
 
 // visit notes the writes, loops, alias declarations, and pointer uses at
 // node. ast.Inspect visits a loop before its contents, so loops holds every
-// loop around a write. It skips constant calls, as collectBodyFacts does, so
-// a write inside unsafe.Sizeof(func() int { ... }()) never counts.
+// loop around a write. It skips unevaluated calls, as collectBodyFacts does,
+// so a write inside unsafe.Sizeof(func() int { ... }()) never counts.
 func (scan *aliasScan) visit(node ast.Node) bool {
-	if constantCall(node, scan.info) {
+	if unevaluatedCall(node, scan.info) {
 		return false
 	}
 
@@ -607,7 +612,7 @@ func (scan *aliasScan) recordInits(node ast.Node) map[types.Object]bool {
 		return nil
 	}
 
-	inits := map[types.Object]bool{}
+	inits := make(map[types.Object]bool, len(assign.Lhs))
 
 	for index, target := range assign.Lhs {
 		alias := scan.info.Uses[identOf(ast.Unparen(target))]
@@ -1038,7 +1043,7 @@ type bareReceiveFacts struct {
 
 // collectBodyFacts walks body without entering nested function literals,
 // so a channel declared in an enclosing function is not local here, or
-// constant calls such as unsafe.Sizeof(<-done), whose operands never run.
+// unevaluated calls such as unsafe.Sizeof(<-done), whose operands never run.
 func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 	aliases := localCopies(body, body, info)
 
@@ -1071,7 +1076,7 @@ func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 			return false
 		}
 
-		if constantCall(node, info) {
+		if unevaluatedCall(node, info) {
 			return false
 		}
 
@@ -1504,10 +1509,8 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 		})
 	}
 
-	// A send or close on a parameter reaches the channel the go statement passed
-	// for it unless a write to the parameter runs first. The first pass reaches
-	// the send before any write that only a later pass runs first, so those
-	// writes are kept apart.
+	// A reassignment can redirect a send or close. Keep writes on later passes
+	// separate because the first pass can still reach the original channel.
 	reached := func(channel types.Object, pos token.Pos) (types.Object, types.Object) {
 		arg, isParam := passed[channel]
 		if !isParam {
@@ -1630,13 +1633,12 @@ func (bf *bareReceiveFacts) passedArgs(stmt *ast.GoStmt, lit *ast.FuncLit) map[t
 // range that assigns to existing variables. A write through *p counts against
 // x while p still holds &x. A write in a for loop's post statement, found in
 // posts from postEnds, takes effect after the body, since Go runs that
-// statement after each pass. It skips constant calls, as collectBodyFacts
-// does, so a write inside unsafe.Sizeof(func() int { ... }()) never counts.
+// statement after each pass.
 func (bf *bareReceiveFacts) writesIn(body *ast.BlockStmt, posts map[ast.Stmt]token.Pos) map[types.Object][]token.Pos {
 	writes := map[types.Object][]token.Pos{}
 
 	ast.Inspect(body, func(node ast.Node) bool {
-		if constantCall(node, bf.info) {
+		if unevaluatedCall(node, bf.info) {
 			return false
 		}
 
@@ -3027,35 +3029,53 @@ func unconvertChan(expr ast.Expr, info *types.Info) ast.Expr {
 // channel that accept approves. any or io.Reader bound no term list, so they
 // admit other types.
 func onlyChannels(typ types.Type, accept func(*types.Chan) bool) bool {
-	terms, bounded := typeTerms(typ)
+	set := typeTerms(typ, map[types.Type]termSet{})
 
-	return bounded && len(terms) > 0 && !slices.ContainsFunc(terms, func(term *types.Term) bool {
+	return set.bounded && len(set.terms) > 0 && !slices.ContainsFunc(set.terms, func(term *types.Term) bool {
 		ch, isChan := term.Type().Underlying().(*types.Chan)
 
 		return !isChan || !accept(ch)
 	})
 }
 
-// typeTerms returns the terms whose type sets together make typ's type set,
-// and false when no term list bounds it, as with any, io.Reader, or a union
-// holding any. A type parameter's underlying type is its constraint's
-// interface, so the interface case reads constraints too.
-func typeTerms(typ types.Type) ([]*types.Term, bool) {
-	if union, isUnion := typ.(*types.Union); isUnion {
-		return unionTerms(union)
+// termSet holds the terms whose type sets together make a type set, with
+// bounded false when no term list bounds it, as with any, io.Reader, or a
+// union holding any.
+type termSet struct {
+	terms   []*types.Term
+	bounded bool
+}
+
+// typeTerms returns typ's term set. A type parameter's underlying type is its
+// constraint's interface, so the interface case reads constraints too. memo
+// holds each set already computed, because a constraint embedded twice in
+// each of a chain of interfaces would otherwise double the work per link.
+// Sets in memo are shared, so callers never modify their terms.
+func typeTerms(typ types.Type, memo map[types.Type]termSet) termSet {
+	if set, seen := memo[typ]; seen {
+		return set
 	}
 
-	if iface, isIface := typ.Underlying().(*types.Interface); isIface {
-		return interfaceTerms(iface)
+	var set termSet
+
+	switch underlying := typ.Underlying().(type) {
+	case *types.Union:
+		set = unionTerms(underlying, memo)
+	case *types.Interface:
+		set = interfaceTerms(underlying, memo)
+	default:
+		set = termSet{terms: []*types.Term{types.NewTerm(false, typ)}, bounded: true}
 	}
 
-	return []*types.Term{types.NewTerm(false, typ)}, true
+	memo[typ] = set
+
+	return set
 }
 
 // unionTerms expands a term that names an interface, such as a named
 // constraint, into that interface's terms, since a union admits the types of
 // all its terms.
-func unionTerms(union *types.Union) ([]*types.Term, bool) {
+func unionTerms(union *types.Union, memo map[types.Type]termSet) termSet {
 	var terms []*types.Term
 
 	for term := range union.Terms() {
@@ -3065,39 +3085,79 @@ func unionTerms(union *types.Union) ([]*types.Term, bool) {
 			continue
 		}
 
-		expanded, bounded := typeTerms(term.Type())
-		if !bounded {
-			return nil, false
+		expanded := typeTerms(term.Type(), memo)
+		if !expanded.bounded {
+			return termSet{}
 		}
 
-		terms = append(terms, expanded...)
+		terms = append(terms, expanded.terms...)
 	}
 
-	return terms, true
+	return termSet{terms: distinctTerms(terms), bounded: true}
 }
 
 // interfaceTerms intersects the terms of iface's elements, because the spec
 // defines an interface's type set as the intersection of its elements' type
 // sets. An unbounded element, such as a method list, only narrows the set
-// the others bound, so it is skipped.
-func interfaceTerms(iface *types.Interface) ([]*types.Term, bool) {
-	var terms []*types.Term
-
-	bounded := false
+// the others bound, so it is skipped, except that comparable drops the terms
+// that are not strictly comparable, as go/types does.
+func interfaceTerms(iface *types.Interface, memo map[types.Type]termSet) termSet {
+	var (
+		set             termSet
+		wantsComparable bool
+	)
 
 	for embedded := range iface.EmbeddedTypes() {
-		elementTerms, elementBounded := typeTerms(embedded)
+		element := typeTerms(embedded, memo)
 
 		switch {
-		case !elementBounded:
-		case !bounded:
-			terms, bounded = elementTerms, true
+		case !element.bounded:
+			wantsComparable = wantsComparable || demandsComparable(embedded)
+		case !set.bounded:
+			set = element
 		default:
-			terms = append(coveredTerms(terms, elementTerms), coveredTerms(elementTerms, terms)...)
+			set.terms = distinctTerms(append(coveredTerms(set.terms, element.terms), coveredTerms(element.terms, set.terms)...))
 		}
 	}
 
-	return terms, bounded
+	if set.bounded && wantsComparable {
+		set.terms = strictlyComparable(set.terms)
+	}
+
+	return set
+}
+
+// demandsComparable reports whether typ is an interface that bounds no term
+// list but still admits only comparable types, as comparable does.
+func demandsComparable(typ types.Type) bool {
+	iface, isIface := typ.Underlying().(*types.Interface)
+
+	return isIface && iface.IsComparable()
+}
+
+// strictlyComparable keeps the terms whose types are strictly comparable.
+// types.Implements checks comparable that way, so a struct holding an
+// interface field is dropped, while types.Comparable would keep it.
+func strictlyComparable(terms []*types.Term) []*types.Term {
+	comparableIface, _ := types.Universe.Lookup("comparable").Type().Underlying().(*types.Interface)
+
+	return slices.DeleteFunc(slices.Clone(terms), func(term *types.Term) bool {
+		return !types.Implements(term.Type(), comparableIface)
+	})
+}
+
+// distinctTerms drops each term an earlier kept term covers, so a constraint
+// that two elements share leaves one copy of its terms instead of two.
+func distinctTerms(terms []*types.Term) []*types.Term {
+	var kept []*types.Term
+
+	for _, term := range terms {
+		if !slices.ContainsFunc(kept, func(wide *types.Term) bool { return termCovers(wide, term) }) {
+			kept = append(kept, term)
+		}
+	}
+
+	return kept
 }
 
 // coveredTerms keeps the terms that some term in by covers. Two terms' type
@@ -3589,13 +3649,13 @@ func ownFirstReturn(body *ast.BlockStmt) token.Pos {
 // inspectBounded calls visit on each node in body and in the function
 // literals nested in it, with bound set to the first return that can end
 // the function holding that node, or the enclosing function's bound when
-// that comes first. It skips constant calls, as collectBodyFacts does, so a
-// close inside unsafe.Sizeof(func() int { ... }()) never counts.
+// that comes first. It skips unevaluated calls, as collectBodyFacts does, so
+// a close inside unsafe.Sizeof(func() int { ... }()) never counts.
 func inspectBounded(body *ast.BlockStmt, bound token.Pos, info *types.Info, visit func(node ast.Node, bound token.Pos)) {
 	bound = min(bound, ownFirstReturn(body))
 
 	ast.Inspect(body, func(node ast.Node) bool {
-		if constantCall(node, info) {
+		if unevaluatedCall(node, info) {
 			return false
 		}
 
@@ -3611,13 +3671,31 @@ func inspectBounded(body *ast.BlockStmt, bound token.Pos, info *types.Info, visi
 	})
 }
 
-// constantCall reports whether node is a call Go evaluates at compile time,
-// such as unsafe.Sizeof, whose operands never run. The spec calls these
-// results compile-time constant expressions.
-func constantCall(node ast.Node, info *types.Info) bool {
+// unevaluatedCall reports whether node is a call whose operands never run: a
+// call the spec makes a compile-time constant, or unsafe.Alignof, Offsetof,
+// or Sizeof, whose value the compiler builds from the operand's type alone
+// even when a type parameter keeps it from being constant.
+func unevaluatedCall(node ast.Node, info *types.Info) bool {
 	call, isCall := node.(*ast.CallExpr)
+	if !isCall {
+		return false
+	}
 
-	return isCall && info.Types[call].Value != nil
+	if info.Types[call].Value != nil {
+		return true
+	}
+
+	builtin, ok := typeutil.Callee(info, call).(*types.Builtin)
+	if !ok {
+		return false
+	}
+
+	switch builtin.Name() {
+	case "Alignof", "Offsetof", "Sizeof":
+		return true
+	default:
+		return false
+	}
 }
 
 // caseOperands returns the expressions a select case evaluates on entering
@@ -3741,18 +3819,18 @@ func firstCheckHolds(stmt *ast.ForStmt, info *types.Info) bool {
 // sets starts with, leaving out any variable given a value that is not
 // constant.
 func initConstants(init ast.Stmt, info *types.Info) map[types.Object]constant.Value {
-	values := map[types.Object]constant.Value{}
-
 	assign, isAssign := init.(*ast.AssignStmt)
 	if !isAssign || len(assign.Lhs) != len(assign.Rhs) {
-		return values
+		return nil
 	}
 
 	// x op= y means x = x op y, and the init statement does not show the value
 	// x held before it.
 	if assign.Tok != token.ASSIGN && assign.Tok != token.DEFINE {
-		return values
+		return nil
 	}
+
+	values := make(map[types.Object]constant.Value, len(assign.Lhs))
 
 	for index, target := range assign.Lhs {
 		obj, _ := identObject(ast.Unparen(target), info)
