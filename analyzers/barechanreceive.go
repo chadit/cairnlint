@@ -1029,10 +1029,13 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 
 	// A save that took a parameter holds the channel the go statement passed,
 	// however the parameter changes later. reached would check those later
-	// writes, so the save resolves past the parameter here. A nil from either
-	// lookup falls through as nil.
-	savedArg := func(alias types.Object) types.Object {
-		return bf.original(passed[own.savedSource(alias, writesAhead)], stmt.Pos())
+	// writes, so the save resolves past the parameter here. A copy of the save
+	// that still holds it at pos resolves the same way. A nil from any lookup
+	// falls through as nil.
+	savedArg := func(alias types.Object, pos token.Pos) types.Object {
+		held := own.heldSource(alias, writesAhead(alias, pos))
+
+		return bf.original(passed[own.savedSource(held, writesAhead)], stmt.Pos())
 	}
 
 	// A copy the literal declares holds its source at pos unless a write to the
@@ -1047,7 +1050,7 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 
 		held := own.heldSource(channel, writesAhead(channel, pos))
 
-		return cmp.Or(savedArg(channel), bf.capturedSave(lit, held, pos, writesAhead), bf.original(held, token.NoPos))
+		return cmp.Or(savedArg(channel, pos), bf.capturedSave(lit, held, pos, writesAhead), bf.original(held, token.NoPos))
 	}
 
 	markFired := func(channel types.Object, pos, bound token.Pos, viaArg bool) {
@@ -1067,7 +1070,7 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 			fires, reachedResult := reached(sent, node.Pos())
 			result := bf.original(reachedResult, token.NoPos)
 			started.sends = append(started.sends, result)
-			saved := savedArg(named)
+			saved := savedArg(named, node.Pos())
 			// A save's channel came through a parameter even though reached sees none.
 			started.bound[result] = started.bound[result] || tookArg(reachedResult, sent, saved)
 			markFired(fires, node.Pos(), bound, tookArg(fires, sent, saved))
@@ -1077,7 +1080,7 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 
 		ownClosed := ownCopy(closed, node.Pos())
 		if ch, _ := reached(ownClosed, node.Pos()); ch != nil {
-			markFired(ch, node.Pos(), bound, tookArg(ch, ownClosed, savedArg(closed)))
+			markFired(ch, node.Pos(), bound, tookArg(ch, ownClosed, savedArg(closed, node.Pos())))
 		}
 	})
 
@@ -2271,14 +2274,26 @@ func reportBareReceives(pass *analysis.Pass, facts *bareReceiveFacts) {
 				result.Name())
 		case facts.mayReplaceResult(started, result, recv):
 			pass.Reportf(recv.pos,
-				"bare receive from %[1]s can block until the test times out if the goroutine ends first, because %[2]s can hold a different channel by the time of the receive; save the channel %[2]s held at launch and select on it and %[1]s",
-				recv.obj.Name(), result.Name())
+				"bare receive from %[1]s can block until the test times out if the goroutine ends first, because %[2]s can hold a different channel by the time of the receive; save the channel %[2]s held at launch and select on it and %[1]s%[3]s",
+				recv.obj.Name(), result.Name(), sendOnlyNote(result))
 		default:
 			pass.Reportf(recv.pos,
-				"bare receive from %s can block until the test times out if the goroutine that sends on %s ends first; receive both in one select",
-				recv.obj.Name(), result.Name())
+				"bare receive from %s can block until the test times out if the goroutine that sends on %s ends first; receive both in one select%s",
+				recv.obj.Name(), result.Name(), sendOnlyNote(result))
 		}
 	}
+}
+
+// sendOnlyNote returns the advice a send-only result needs, since Go rejects
+// a receive from a send-only channel and the select the diagnostic asks for
+// would not compile. A result the test can receive from needs none.
+func sendOnlyNote(result types.Object) string {
+	ch, isChan := result.Type().Underlying().(*types.Chan)
+	if !isChan || ch.Dir() != types.SendOnly {
+		return ""
+	}
+
+	return "; " + result.Name() + " is send-only, so keep a receive-capable channel for the result to select on"
 }
 
 // passedArgs maps each parameter of lit to the identifier the go statement

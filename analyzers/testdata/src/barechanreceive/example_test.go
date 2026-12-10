@@ -1872,6 +1872,31 @@ func TestPassesWaitOnSavedResultChannel(t *testing.T) {
 	<-held
 }
 
+// Flagged: done is send-only, so a select on it would not compile, and the
+// diagnostic asks for a channel the test can receive the result from.
+func TestReportedSendOnlyResultChannel(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan<- error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	<-held // want `receive both in one select; done is send-only, so keep a receive-capable channel for the result to select on`
+}
+
+// Flagged: done is send-only and gets a new channel after launch, so saving
+// the launch channel still leaves nothing the test can receive from.
+func TestReportedReplacedSendOnlyResultChannel(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan<- error, resultSlots)
+	go func(out chan<- error) {
+		out <- fetch(srv)
+	}(done)
+	done = make(chan<- error)
+	<-held // want `select on it and held; done is send-only, so keep a receive-capable channel for the result to select on`
+}
+
 // Flagged: saved copies done after it got a new channel, so the receive waits
 // on a channel no worker sends on.
 func TestReportedWaitOnSaveAfterReplacement(t *testing.T) {
@@ -2198,6 +2223,32 @@ func TestReportedPostReplacesBoundSavedResult(t *testing.T) {
 			c := out
 			out = nil
 			c <- fetch(srv)
+		}(done)
+		pass++
+	}
+}
+
+// Flagged: sink copies c, which took the channel the go statement passed
+// before the worker clears out, so this pass's result still lands on the
+// original done. The post statement then replaces done, and the second pass
+// waits on held with that result unread.
+func TestReportedPostReplacesBoundResultThroughCopyOfSave(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	closedDone := make(chan error)
+	close(closedDone)
+	for pass := 0; ; done = closedDone {
+		if pass > 0 {
+			<-done
+			<-held // want `receive`
+			break
+		}
+		go func(out chan<- error) {
+			c := out
+			sink := c
+			out = nil
+			sink <- fetch(srv)
 		}(done)
 		pass++
 	}
@@ -4281,6 +4332,25 @@ func TestReportedParameterCopySendAfterParameterCleared(t *testing.T) {
 		c := out
 		out = nil
 		c <- fetch(srv)
+	}(done)
+	<-held // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: sink copies c, which took done from out before the worker clears
+// out, so the send through sink still reaches done and the result sits unread
+// while the test waits on held.
+func TestReportedCopyOfParameterSaveSendAfterParameterCleared(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		c := out
+		sink := c
+		out = nil
+		sink <- fetch(srv)
 	}(done)
 	<-held // want `receive both in one select`
 	if err := <-done; err != nil {
