@@ -2005,7 +2005,7 @@ func TestReportedSendOnlyResultChannel(t *testing.T) {
 	go func() {
 		done <- fetch(srv)
 	}()
-	<-held // want `receive both in one select; done is send-only, so keep a receive-capable channel for the result to select on`
+	<-held // want `receive both in one select; Go rejects a receive from done, so keep a receive-capable channel for the result to select on`
 }
 
 // Flagged: done is send-only and gets a new channel after launch, so saving
@@ -2018,7 +2018,7 @@ func TestReportedReplacedSendOnlyResultChannel(t *testing.T) {
 		out <- fetch(srv)
 	}(done)
 	done = make(chan<- error)
-	<-held // want `select on it and held; done is send-only, so keep a receive-capable channel for the result to select on`
+	<-held // want `select on it and held; Go rejects a receive from done, so keep a receive-capable channel for the result to select on`
 }
 
 // Flagged: saved copies done after it got a new channel, so the receive waits
@@ -4132,7 +4132,22 @@ func reportedGenericSendOnlyResultChannel[C ~chan<- error](t *testing.T) {
 	go func() {
 		done <- fetch(srv)
 	}()
-	<-held // want `receive both in one select; done is send-only, so keep a receive-capable channel for the result to select on`
+	<-held // want `receive both in one select; Go rejects a receive from done, so keep a receive-capable channel for the result to select on`
+}
+
+// Flagged: C admits a send-only channel as well as a bidirectional one, and
+// Go accepts a receive only when every channel C admits permits one, so a
+// select on done would not compile and the diagnostic asks for a channel the
+// helper can receive the result from.
+func reportedGenericMixedDirectionResultChannel[C ~chan error | ~chan<- error](t *testing.T) {
+	t.Helper()
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(C, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	<-held // want `receive both in one select; Go rejects a receive from done, so keep a receive-capable channel for the result to select on$`
 }
 
 // Not flagged: this test only gives the generic helpers above a caller,
@@ -4143,6 +4158,7 @@ func TestGenericHelpersRun(t *testing.T) {
 	passesWaitOnGenericSavedResultChannel[chan error](t)
 	passesGenericResultRangedFirst[chan error](t)
 	reportedGenericSendOnlyResultChannel[chan<- error](t)
+	reportedGenericMixedDirectionResultChannel[chan error](t)
 }
 
 // Flagged: the go statement passes done converted in place, so the result

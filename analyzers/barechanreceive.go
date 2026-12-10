@@ -1066,7 +1066,7 @@ func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 			return false
 		}
 
-		if call, isCall := node.(*ast.CallExpr); isCall && info.Types[call].Value != nil {
+		if constantCall(node, info) {
 			return false
 		}
 
@@ -1554,7 +1554,7 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 		}
 	}
 
-	inspectBounded(lit.Body, lit.Body.End(), func(node ast.Node, bound token.Pos) {
+	inspectBounded(lit.Body, lit.Body.End(), bf.info, func(node ast.Node, bound token.Pos) {
 		// ast.Inspect visits nil after each node's children.
 		if node == nil {
 			return
@@ -2863,23 +2863,23 @@ func reportBareReceives(pass *analysis.Pass, facts *bareReceiveFacts) {
 		case facts.mayReplaceResult(started, result, recv):
 			pass.Reportf(recv.pos,
 				"bare receive from %[1]s can block until the test times out if the goroutine ends first, because %[2]s can hold a different channel by the time of the receive; save the channel %[2]s held at launch and select on it and %[1]s%[3]s",
-				waited, result.Name(), sendOnlyNote(result))
+				waited, result.Name(), receiveNote(result))
 		// A select needs a name for the result's channel at the receive, which
 		// the result's own name is not where its scope has ended.
 		case visible == nil:
 			pass.Reportf(recv.pos,
 				"bare receive from %[1]s can block until the test times out if the goroutine that sends on %[2]s ends first; %[2]s is out of scope here, so keep its channel in a variable this receive can see and select on that variable and %[1]s%[3]s",
-				waited, result.Name(), sendOnlyNote(result))
+				waited, result.Name(), receiveNote(result))
 		// A select naming the result where another declaration hides it would
 		// read that declaration instead, and could still hang.
 		case visible != result:
 			pass.Reportf(recv.pos,
 				"bare receive from %[1]s can block until the test times out if the goroutine that sends on an outer %[2]s ends first; another declaration hides that %[2]s here, so save it under a new name before that declaration and select on the new name and %[1]s%[3]s",
-				waited, result.Name(), sendOnlyNote(result))
+				waited, result.Name(), receiveNote(result))
 		default:
 			pass.Reportf(recv.pos,
 				"bare receive from %s can block until the test times out if the goroutine that sends on %s ends first; receive both in one select%s",
-				waited, result.Name(), sendOnlyNote(result))
+				waited, result.Name(), receiveNote(result))
 		}
 	}
 }
@@ -2904,15 +2904,17 @@ func visibleAt(pkg *types.Package, result types.Object, pos token.Pos) types.Obj
 	return found
 }
 
-// sendOnlyNote returns the advice a send-only result needs, since Go rejects
-// a receive from a send-only channel and the select the diagnostic asks for
-// would not compile. A result the test can receive from needs none.
-func sendOnlyNote(result types.Object) string {
-	if !onlyChannels(result.Type(), sendOnlyChan) {
+// receiveNote returns the advice a result Go cannot receive from needs, since
+// the select the diagnostic asks for would not compile. A type parameter's
+// result permits a receive only when every channel its type set admits does,
+// so C ~chan error | ~chan<- error needs the advice too. A result the test can
+// receive from needs none.
+func receiveNote(result types.Object) string {
+	if onlyChannels(result.Type(), permitsReceive) {
 		return ""
 	}
 
-	return "; " + result.Name() + " is send-only, so keep a receive-capable channel for the result to select on"
+	return "; Go rejects a receive from " + result.Name() + ", so keep a receive-capable channel for the result to select on"
 }
 
 // zeroVars returns the variables stmt declares when it is a var declaration
@@ -3049,8 +3051,8 @@ func unionOnlyChannels(union *types.Union, accept func(*types.Chan) bool) bool {
 // anyChan approves every channel, for callers that only need typ to hold one.
 func anyChan(*types.Chan) bool { return true }
 
-// sendOnlyChan approves a channel the holder can only send on.
-func sendOnlyChan(ch *types.Chan) bool { return ch.Dir() == types.SendOnly }
+// permitsReceive approves a channel the holder can receive from.
+func permitsReceive(ch *types.Chan) bool { return ch.Dir() != types.SendOnly }
 
 // forPassStart skips the init statement because it runs only on entry.
 func forPassStart(stmt *ast.ForStmt) token.Pos {
@@ -3513,13 +3515,18 @@ func ownFirstReturn(body *ast.BlockStmt) token.Pos {
 // inspectBounded calls visit on each node in body and in the function
 // literals nested in it, with bound set to the first return that can end
 // the function holding that node, or the enclosing function's bound when
-// that comes first.
-func inspectBounded(body *ast.BlockStmt, bound token.Pos, visit func(node ast.Node, bound token.Pos)) {
+// that comes first. It skips constant calls, as collectBodyFacts does, so a
+// close inside unsafe.Sizeof(func() int { ... }()) never counts.
+func inspectBounded(body *ast.BlockStmt, bound token.Pos, info *types.Info, visit func(node ast.Node, bound token.Pos)) {
 	bound = min(bound, ownFirstReturn(body))
 
 	ast.Inspect(body, func(node ast.Node) bool {
+		if constantCall(node, info) {
+			return false
+		}
+
 		if nested, isLit := node.(*ast.FuncLit); isLit {
-			inspectBounded(nested.Body, bound, visit)
+			inspectBounded(nested.Body, bound, info, visit)
 
 			return false
 		}
@@ -3528,6 +3535,15 @@ func inspectBounded(body *ast.BlockStmt, bound token.Pos, visit func(node ast.No
 
 		return true
 	})
+}
+
+// constantCall reports whether node is a call Go evaluates at compile time,
+// such as unsafe.Sizeof, whose operands never run. The spec calls these
+// results compile-time constant expressions.
+func constantCall(node ast.Node, info *types.Info) bool {
+	call, isCall := node.(*ast.CallExpr)
+
+	return isCall && info.Types[call].Value != nil
 }
 
 // caseOperands returns the expressions a select case evaluates on entering
