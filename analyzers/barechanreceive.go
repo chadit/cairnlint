@@ -2316,7 +2316,8 @@ func sendOnlyNote(result types.Object) string {
 
 // passedArgs maps each parameter of lit to the identifier the go statement
 // passes for it, since Go copies each argument into its parameter when the
-// goroutine starts.
+// goroutine starts. A channel conversion around the identifier changes only
+// its type, so the parameter still holds that channel.
 func passedArgs(stmt *ast.GoStmt, lit *ast.FuncLit, info *types.Info) map[types.Object]types.Object {
 	sig, isSig := info.TypeOf(lit).(*types.Signature)
 	if !isSig {
@@ -2339,7 +2340,7 @@ func passedArgs(stmt *ast.GoStmt, lit *ast.FuncLit, info *types.Info) map[types.
 	passed := make(map[types.Object]types.Object, fixed)
 
 	for index := range fixed {
-		if arg, _ := identObject(ast.Unparen(stmt.Call.Args[index]), info); arg != nil {
+		if arg, _ := identObject(unconvertChan(stmt.Call.Args[index], info), info); arg != nil {
 			passed[params.At(index)] = arg
 		}
 	}
@@ -2789,21 +2790,23 @@ func commReceive(comm ast.Stmt) *ast.UnaryExpr {
 }
 
 // receivedChan returns the channel a receive expression reads from when it
-// names the channel by identifier.
+// names the channel by identifier, looking through channel conversions since
+// they change only the type.
 func receivedChan(expr *ast.UnaryExpr, info *types.Info) types.Object {
 	if expr.Op != token.ARROW {
 		return nil
 	}
 
-	obj, _ := identObject(ast.Unparen(expr.X), info)
+	obj, _ := identObject(unconvertChan(expr.X, info), info)
 
 	return obj
 }
 
 // rangedChan returns the channel a range statement reads from when it
-// names the channel by identifier.
+// names the channel by identifier, looking through channel conversions since
+// they change only the type.
 func rangedChan(stmt *ast.RangeStmt, info *types.Info) types.Object {
-	obj, _ := identObject(ast.Unparen(stmt.X), info)
+	obj, _ := identObject(unconvertChan(stmt.X, info), info)
 	if obj == nil {
 		return nil
 	}
@@ -2816,27 +2819,29 @@ func rangedChan(stmt *ast.RangeStmt, info *types.Info) types.Object {
 }
 
 // sentChan returns the channel node sends on when it is a send statement
-// naming the channel by identifier.
+// naming the channel by identifier, looking through channel conversions since
+// they change only the type.
 func sentChan(node ast.Node, info *types.Info) types.Object {
 	send, isSend := node.(*ast.SendStmt)
 	if !isSend {
 		return nil
 	}
 
-	obj, _ := identObject(ast.Unparen(send.Chan), info)
+	obj, _ := identObject(unconvertChan(send.Chan, info), info)
 
 	return obj
 }
 
 // closedChan returns the channel node closes when it is a call to the
-// builtin close naming the channel by identifier.
+// builtin close naming the channel by identifier, looking through channel
+// conversions since they change only the type.
 func closedChan(node ast.Node, info *types.Info) types.Object {
 	call, isCall := node.(*ast.CallExpr)
 	if !isCall || len(call.Args) != 1 || !isBuiltinCall(call, info, "close") {
 		return nil
 	}
 
-	obj, _ := identObject(ast.Unparen(call.Args[0]), info)
+	obj, _ := identObject(unconvertChan(call.Args[0], info), info)
 
 	return obj
 }

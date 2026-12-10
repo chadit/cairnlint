@@ -3828,6 +3828,99 @@ func TestPassesReceiveThroughConvertedCopyBeforeWait(t *testing.T) {
 	<-held
 }
 
+// Not flagged: a receive from done converted in place still reads the result
+// before the test waits on held.
+func TestPassesInlineConvertedReceiveBeforeWait(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	if err := <-(<-chan error)(done); err != nil {
+		t.Fatal(err)
+	}
+	<-held
+}
+
+// Flagged: converting held in place still waits on held, so the test hangs
+// with the error unread in done.
+func TestReportedInlineConvertedWait(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	<-(<-chan struct{})(held) // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the goroutine sends its result on done converted in place, so the
+// result sits unread while the test waits on held.
+func TestReportedResultSentThroughConversion(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		(chan<- error)(done) <- fetch(srv)
+	}()
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the go statement passes done converted in place, so the result
+// sent on the parameter sits unread while the test waits on held.
+func TestReportedResultSentThroughConvertedArgument(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		out <- fetch(srv)
+	}((chan<- error)(done))
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: closing held converted in place still closes held, so the
+// receive returns at once.
+func TestPassesConvertedClose(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	close((chan<- struct{})(held))
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the range over done converted in place reads the result before
+// the test waits on held.
+func TestPassesResultRangedThroughConversion(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	for err := range (<-chan error)(done) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		break
+	}
+	<-held
+}
+
 // Not flagged: a copy of a copy still holds the channel done holds.
 func TestPassesReceiveThroughCopyOfCopy(t *testing.T) {
 	held := make(chan struct{})
