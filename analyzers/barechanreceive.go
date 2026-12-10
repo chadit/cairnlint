@@ -131,7 +131,17 @@ type chanFire struct {
 type goroutineFire struct {
 	named  types.Object
 	launch *ast.GoStmt
+	// held is the repoint a fire through *p took when a later write can undo it.
+	held   *repoint
 	viaArg bool
+}
+
+// landsIn reports whether fire reaches its channel within span. A fire through
+// a repoint that a later write can undo counts only when span ends at a wait
+// the repoint holds at, since the test writes nothing while it blocks there,
+// but runs on past a pass end and can write the pointer before the fire.
+func (fire goroutineFire) landsIn(span fireSpan) bool {
+	return fire.held == nil || (span.wait && fire.held.heldAt(span.until))
 }
 
 // runPoint is where a receive in a select case or a for loop's post statement
@@ -148,7 +158,21 @@ type runPoint struct {
 type startedGoroutine struct {
 	stmt  *ast.GoStmt
 	bound map[types.Object]bool
-	sends []types.Object
+	sends []workerSend
+}
+
+// workerSend is a channel a started goroutine sends on. held is the repoint a
+// send through *p took when a later write can point p elsewhere, or nil.
+type workerSend struct {
+	obj  types.Object
+	held *repoint
+}
+
+// landsAt reports whether the send reaches obj for a wait at at. One through a
+// repoint that a later write can undo does only while the repoint holds at the
+// wait, since the test writes nothing while it blocks there.
+func (send workerSend) landsAt(at token.Pos) bool {
+	return send.held == nil || send.held.heldAt(at)
 }
 
 // reassignment is an assignment that gives an existing channel variable a
@@ -168,9 +192,11 @@ type pathGoal struct {
 }
 
 // fireSpan is the stretch fireSets and firesBetween search: after from and
-// ahead of until, on a path that ran the statement at ran.
+// ahead of until, on a path that ran the statement at ran. wait marks an until
+// where the test blocks on a receive rather than ending a loop pass.
 type fireSpan struct {
 	from, until, ran token.Pos
+	wait             bool
 }
 
 // selectCase is one case of a select, with the select that holds it.
@@ -1563,9 +1589,9 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 		return cmp.Or(savedArg(channel, pos), bf.capturedSave(lit, held, pos, writesAhead), assigned, bf.original(held, token.NoPos))
 	}
 
-	markFired := func(channel types.Object, pos, bound token.Pos, viaArg bool) {
+	markFired := func(channel types.Object, pos, bound token.Pos, viaArg bool, held *repoint) {
 		if pos < bound {
-			bf.fired = append(bf.fired, goroutineFire{named: channel, launch: stmt, viaArg: viaArg})
+			bf.fired = append(bf.fired, goroutineFire{named: channel, launch: stmt, held: held, viaArg: viaArg})
 		}
 	}
 
@@ -1575,24 +1601,25 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 			return
 		}
 
-		if named := bf.workerSentChan(node, stmt.Pos()); named != nil {
+		if named, held := bf.workerSentChan(node, stmt.Pos()); named != nil {
 			sent := ownCopy(named, node.Pos())
 			fires, reachedResult := reached(sent, node.Pos())
 			result := bf.original(reachedResult, token.NoPos)
-			started.sends = append(started.sends, result)
+			started.sends = append(started.sends, workerSend{obj: result, held: held})
 			saved := savedArg(named, node.Pos())
 			// A save's channel came through a parameter even though reached sees none.
 			started.bound[result] = started.bound[result] || tookArg(reachedResult, sent, saved)
-			markFired(fires, node.Pos(), bound, tookArg(fires, sent, saved))
+			markFired(fires, node.Pos(), bound, tookArg(fires, sent, saved), held)
 		}
 
 		// The goroutine runs at a time the body cannot place, as workerChan
-		// notes, so a pointer it closes through must hold its target from launch on.
-		closed := bf.workerChan(closedArg(node, bf.info), stmt.Pos())
+		// notes, so a close through a pointer a later write can repoint counts
+		// only where closedHeld still holds.
+		closed, closedHeld := bf.workerChan(closedArg(node, bf.info), stmt.Pos())
 
 		ownClosed := ownCopy(closed, node.Pos())
 		if ch, _ := reached(ownClosed, node.Pos()); ch != nil {
-			markFired(ch, node.Pos(), bound, tookArg(ch, ownClosed, savedArg(closed, node.Pos())))
+			markFired(ch, node.Pos(), bound, tookArg(ch, ownClosed, savedArg(closed, node.Pos())), closedHeld)
 		}
 	})
 
@@ -1600,42 +1627,49 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 }
 
 // workerSentChan returns the channel variable a goroutine's send at node
-// sends on, following a tracked pointer as the body's own sends do, or nil.
-// launch is the go statement that started the goroutine.
-func (bf *bareReceiveFacts) workerSentChan(node ast.Node, launch token.Pos) types.Object {
+// sends on, following a tracked pointer as the body's own sends do, with the
+// repoint workerChan returns, or nil. launch is the go statement that started
+// the goroutine.
+func (bf *bareReceiveFacts) workerSentChan(node ast.Node, launch token.Pos) (types.Object, *repoint) {
 	send, isSend := node.(*ast.SendStmt)
 	if !isSend {
-		return nil
+		return nil, nil
 	}
 
 	return bf.workerChan(send.Chan, launch)
 }
 
 // workerChan returns the channel variable expr names, looking through channel
-// conversions, or the one *p denotes from launch on, or nil. A goroutine
-// reads p at a time the body cannot place, so p has to keep its target from
-// the go statement at launch on.
-func (bf *bareReceiveFacts) workerChan(expr ast.Expr, launch token.Pos) types.Object {
+// conversions, or the one *p denotes at launch, or nil. A goroutine reads p at
+// a time the body cannot place, so when a later write can undo the repoint p
+// holds at launch, workerChan returns that repoint too, for each wait to check.
+func (bf *bareReceiveFacts) workerChan(expr ast.Expr, launch token.Pos) (types.Object, *repoint) {
 	if expr == nil {
-		return nil
+		return nil, nil
 	}
 
 	if named, _ := identObject(unconvertChan(expr, bf.info), bf.info); named != nil {
-		return named
+		return named, nil
 	}
 
 	pointer := derefPointer(expr, bf.info)
 	if target := bf.pointee(pointer, token.NoPos); target != nil {
-		return target
+		return target, nil
 	}
 
 	for _, point := range bf.repoints[pointer] {
-		if point.lasting && point.heldAt(launch) {
-			return point.target
+		if !point.heldAt(launch) {
+			continue
 		}
+
+		if point.lasting {
+			return point.target, nil
+		}
+
+		return point.target, &point
 	}
 
-	return nil
+	return nil, nil
 }
 
 // capturedSave returns the variable from outside lit that alias, a save lit
@@ -1768,7 +1802,7 @@ func (bf *bareReceiveFacts) firesBetween(obj types.Object, span fireSpan) []toke
 	var fires []token.Pos
 
 	for _, fire := range bf.fired {
-		if bf.firesOn(fire, obj, span.until) && fire.launch.Pos() > span.from && fire.launch.End() < span.until {
+		if bf.firesOn(fire, obj, span.until) && fire.launch.Pos() > span.from && fire.launch.End() < span.until && fire.landsIn(span) {
 			fires = append(fires, fire.launch.Pos())
 		}
 	}
@@ -1884,7 +1918,7 @@ func (bf *bareReceiveFacts) mayReplaceResult(started startedGoroutine, obj types
 // checked runs the launch, so a loop holding it ran a pass, and its post
 // statement runs unless a break skips it.
 func (bf *bareReceiveFacts) unreadFrom(started startedGoroutine, recv chanOp) types.Object {
-	for _, fires := range bf.fireSets(recv.obj, fireSpan{from: token.NoPos, until: recv.at, ran: started.stmt.Pos()}) {
+	for _, fires := range bf.fireSets(recv.obj, fireSpan{from: token.NoPos, until: recv.at, ran: started.stmt.Pos(), wait: true}) {
 		if result := bf.firstUnread(started, pathGoal{events: fires, until: &recv}); result != nil {
 			return result
 		}
@@ -1902,7 +1936,7 @@ func (bf *bareReceiveFacts) fireSets(obj types.Object, span fireSpan) [][]token.
 
 	for _, change := range bf.reassigned[obj] {
 		if change.at > span.from && change.at < span.until {
-			later := fireSpan{from: change.at, until: span.until, ran: span.ran}
+			later := fireSpan{from: change.at, until: span.until, ran: span.ran, wait: span.wait}
 			sets = append(sets, append(bf.firesBetween(obj, later), bf.casesSkipping(change.start)...))
 		}
 	}
@@ -1914,16 +1948,18 @@ func (bf *bareReceiveFacts) fireSets(obj types.Object, span fireSpan) [][]token.
 // On the launch pass, a receive can use the original variable or a saved copy
 // of the channel passed to the worker. readOnNextPass handles later passes.
 func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, wait pathGoal) types.Object {
-	for _, obj := range started.sends {
-		if !bf.locals[obj] {
+	for _, send := range started.sends {
+		if !bf.locals[send.obj] || !send.landsAt(wait.until.at) {
 			continue
 		}
 
-		result := pendingResult{launch: started.stmt, obj: obj, bound: started.bound[obj]}
+		result := pendingResult{launch: started.stmt, obj: send.obj, bound: started.bound[send.obj]}
 		readsResult := (bf.readBy(result, *wait.until) && !bf.replacedBefore(result, wait.until.at)) || bf.savesResult(*wait.until, result)
 
-		if (!readsResult && bf.unreadSamePass(result, wait)) || bf.unreadNextPass(result, wait) {
-			return obj
+		// A later pass can run the write that undoes a held send's repoint before
+		// its wait, so a held send counts only on the pass that launched it.
+		if (!readsResult && bf.unreadSamePass(result, wait)) || (send.held == nil && bf.unreadNextPass(result, wait)) {
+			return send.obj
 		}
 	}
 
@@ -2872,12 +2908,31 @@ func reportBareReceives(pass *analysis.Pass, facts *bareReceiveFacts) {
 			pass.Reportf(recv.pos,
 				"bare receive from %[1]s can block until the test times out if the goroutine ends first, because %[2]s can hold a different channel by the time of the receive; save the channel %[2]s held at launch and select on it and %[1]s%[3]s",
 				recv.obj.Name(), result.Name(), sendOnlyNote(result))
+		// A select naming the result where another declaration hides it would
+		// read that declaration instead, and could still hang.
+		case nameHidden(pass.Pkg, result, recv.pos):
+			pass.Reportf(recv.pos,
+				"bare receive from %[1]s can block until the test times out if the goroutine that sends on an outer %[2]s ends first; another declaration hides that %[2]s here, so save it under a new name before that declaration and select on the new name and %[1]s%[3]s",
+				recv.obj.Name(), result.Name(), sendOnlyNote(result))
 		default:
 			pass.Reportf(recv.pos,
 				"bare receive from %s can block until the test times out if the goroutine that sends on %s ends first; receive both in one select%s",
 				recv.obj.Name(), result.Name(), sendOnlyNote(result))
 		}
 	}
+}
+
+// nameHidden reports whether result's name, looked up at pos, finds another
+// object, as it does inside a block that declares the same name again.
+func nameHidden(pkg *types.Package, result types.Object, pos token.Pos) bool {
+	scope := pkg.Scope().Innermost(pos)
+	if scope == nil {
+		return false
+	}
+
+	_, found := scope.LookupParent(result.Name(), pos)
+
+	return found != result
 }
 
 // sendOnlyNote returns the advice a send-only result needs, since Go rejects

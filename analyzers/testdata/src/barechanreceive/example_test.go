@@ -5761,11 +5761,10 @@ func TestReportedStartedClosedThroughPointerRepointedAfterLaunch(t *testing.T) {
 	}
 }
 
-// Flagged, though this loop cannot hang: the test waits on started before
-// the next pass points p at spare, but the check does not follow that wait,
-// so a write to p ahead of the assignment in the loop leaves the close
-// unresolved.
-func TestReportedStartedClosedThroughPointerRepointedAheadEachPass(t *testing.T) {
+// Not flagged: each pass points p at started before the go statement and
+// writes p again only on the next pass, after the wait, so while the test
+// waits on started the goroutine's close through p can land nowhere else.
+func TestPassesStartedClosedThroughPointerRepointedAheadEachPass(t *testing.T) {
 	spare := make(chan struct{})
 	var p *chan struct{}
 	for range 2 {
@@ -5777,9 +5776,122 @@ func TestReportedStartedClosedThroughPointerRepointedAheadEachPass(t *testing.T)
 			close(*p)
 			done <- serve()
 		}()
-		<-started // want `receive`
+		<-started
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// Flagged: the test clears p only after it reads done, so nothing writes p
+// between the go statement and the wait on held, and the result sits unread
+// on done while the test waits.
+func TestReportedWorkerSendsThroughAssignedPointerClearedAfterWait(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	var p *chan error
+	p = &done
+	go func() {
+		*p <- fetch(srv)
+	}()
+	<-held // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	p = nil
+}
+
+// Flagged: the second pass waits on started ahead of its own go statement,
+// so only the first pass's goroutine can close it, and that goroutine can run
+// while the second pass points p at spare and close spare instead.
+func TestReportedStartedClosedThroughPointerRepointedBeforeNextPassWait(t *testing.T) {
+	started := make(chan struct{})
+	spare := make(chan struct{})
+	done := make(chan error, 2*resultSlots)
+	var p *chan struct{}
+	for i := range 2 {
+		p = &spare
+		p = &started
+		if i == 1 {
+			<-started // want `receive`
+		}
+		go func() {
+			close(*p)
+			done <- serve()
+		}()
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the block's done is the channel the test waits on and hides the
+// outer done the goroutine sends on, so a select naming done in both cases
+// would read the block's channel twice. The diagnostic asks for the outer
+// done under a new name.
+func TestReportedWaitOnNameHidingResult(t *testing.T) {
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	{
+		done := make(chan struct{})
+		srv := newFakeServer(func() { close(done) })
+		go func() {
+			if err := fetch(srv); err != nil {
+				t.Error(err)
+			}
+		}()
+		<-done // want `goroutine that sends on an outer done ends first; another declaration hides that done here, so save it under a new name before that declaration and select on the new name and done`
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged, though this wait can hang: if fetch ends before it reaches
+// held, nothing closes held. The test points p at spare between the go
+// statement and the wait, so the result may sit on done or on spare, and
+// advice naming done could send the reader to the wrong channel.
+func TestPassesWorkerSendsThroughPointerRepointedBeforeWait(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	spare := make(chan error, resultSlots)
+	var p *chan error
+	p = &done
+	go func() {
+		*p <- fetch(srv)
+	}()
+	p = &spare
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged, though this wait can hang: if fetch ends before it reaches
+// held, nothing closes held. The second pass points p at spare before its
+// wait, so the first pass's result may sit on done or on spare, and advice
+// naming done could send the reader to the wrong channel.
+func TestPassesWorkerSendsThroughPointerRepointedOnNextPass(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, 2*resultSlots)
+	spare := make(chan error, resultSlots)
+	var p *chan error
+	for i := range 2 {
+		p = &spare
+		p = &done
+		if i == 1 {
+			<-held
+		}
+		go func() {
+			*p <- fetch(srv)
+		}()
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
