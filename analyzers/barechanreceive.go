@@ -555,7 +555,7 @@ func (scan *aliasScan) placePointerWrites(pointer, pointee types.Object) {
 // made, so it stays apart. A go statement's literal takes its parameters into
 // scope, since reached maps each one to the channel the statement passes.
 func (scan *aliasScan) bodyChannel(expr ast.Expr) types.Object {
-	ident, isIdent := ast.Unparen(expr).(*ast.Ident)
+	ident, isIdent := unconvertChan(expr, scan.info).(*ast.Ident)
 	if !isIdent {
 		return nil
 	}
@@ -570,6 +570,24 @@ func (scan *aliasScan) bodyChannel(expr ast.Expr) types.Object {
 	}
 
 	return source
+}
+
+// unconvertChan strips parentheses and conversions to a channel type from expr.
+// The spec says a conversion between channel types changes only the type, so
+// (<-chan error)(done) still holds the channel done holds.
+func unconvertChan(expr ast.Expr, info *types.Info) ast.Expr {
+	for {
+		call, isCall := ast.Unparen(expr).(*ast.CallExpr)
+		if !isCall || len(call.Args) != 1 || !info.Types[call.Fun].IsType() {
+			return ast.Unparen(expr)
+		}
+
+		if _, isChan := info.Types[call.Fun].Type.Underlying().(*types.Chan); !isChan {
+			return ast.Unparen(expr)
+		}
+
+		expr = call.Args[0]
+	}
 }
 
 // aliases sorts the declared pairs. A copy keeps its source only while that

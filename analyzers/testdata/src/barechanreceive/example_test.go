@@ -3812,6 +3812,22 @@ func TestPassesReceiveThroughTypedCopyBeforeWait(t *testing.T) {
 	<-held
 }
 
+// Not flagged: converting done to a receive-only channel changes only its
+// type, so the converted copy still holds the channel done holds.
+func TestPassesReceiveThroughConvertedCopyBeforeWait(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	result := (<-chan error)(done)
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	<-held
+}
+
 // Not flagged: a copy of a copy still holds the channel done holds.
 func TestPassesReceiveThroughCopyOfCopy(t *testing.T) {
 	held := make(chan struct{})
