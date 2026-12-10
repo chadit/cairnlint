@@ -254,10 +254,11 @@ func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 // channelCopy records a variable initialized with a channel or its address.
 // limit is the first write to the alias, or token.NoPos if it stays unchanged.
 // init is the assignment that gives the source to an alias var declared
-// without a value, or token.NoPos when the declaration gives it.
+// without a value, or nil when the declaration gives it.
 type channelCopy struct {
 	alias, source types.Object
-	limit, init   token.Pos
+	init          *ast.AssignStmt
+	limit         token.Pos
 }
 
 // heldAt reports whether the alias holds its source at the given position. An
@@ -268,9 +269,21 @@ func (found channelCopy) heldAt(at token.Pos) bool {
 }
 
 // started reports whether the alias has its source at the given position. A
-// var declared without a value holds nil until its init assignment runs.
+// var declared without a value holds nil until its init assignment ends, since
+// an assignment evaluates its operands, a receive from the alias included,
+// before it assigns.
 func (found channelCopy) started(at token.Pos) bool {
-	return !found.init.IsValid() || (at.IsValid() && at > found.init)
+	return found.init == nil || (at.IsValid() && at >= found.init.End())
+}
+
+// keptAt reports whether the alias holds its source at the given position
+// when ahead lists the writes to the alias that run first. Any write but the
+// init assignment can give the alias another channel. writesIn records a write
+// where its statement starts, so the init is matched by its start.
+func (found channelCopy) keptAt(at token.Pos, ahead []token.Pos) bool {
+	return found.started(at) && !slices.ContainsFunc(ahead, func(writtenAt token.Pos) bool {
+		return found.init == nil || writtenAt != found.init.Pos()
+	})
 }
 
 // original returns the source of a copy that still holds its initial channel
@@ -292,6 +305,10 @@ type localAliases struct {
 	copies   map[types.Object]channelCopy
 	saves    map[types.Object]types.Object
 	pointers map[types.Object]channelCopy
+	// initSaves holds the copies an init assignment takes of a source written
+	// later. Go copies the channel reference when it assigns, so such an alias
+	// keeps that channel until its own next write.
+	initSaves map[types.Object]channelCopy
 }
 
 // heldSource returns the source a copy in found holds at position at when ahead, the
@@ -299,33 +316,48 @@ type localAliases struct {
 // assignment. Otherwise it returns alias.
 func (found localAliases) heldSource(alias types.Object, at token.Pos, ahead []token.Pos) types.Object {
 	pair, isCopy := found.copies[alias]
-	if !isCopy || !pair.started(at) {
-		return alias
-	}
-
-	if slices.ContainsFunc(ahead, func(writtenAt token.Pos) bool { return writtenAt != pair.init }) {
+	if !isCopy || !pair.keptAt(at, ahead) {
 		return alias
 	}
 
 	return pair.source
 }
 
-// savedSource returns the variable whose value a save in found took at its
-// declaration, following a copy the save took, when aheadOf finds no write to
-// either running before that declaration. Nothing writes a save, so it keeps
-// that value. Otherwise savedSource returns nil.
-func (found localAliases) savedSource(alias types.Object, aheadOf func(types.Object, token.Pos) []token.Pos) types.Object {
-	source, isSave := found.saves[alias]
-	if !isSave || len(aheadOf(source, alias.Pos())) > 0 {
+// savedSource returns the variable whose value the save alias names took,
+// following a copy the save took, when aheadOf finds no write to either
+// running before the save took it. A later write to the source leaves the save
+// alone, since Go copies the channel reference. Otherwise savedSource returns
+// nil. usedAt is the send or close that uses the save.
+func (found localAliases) savedSource(alias types.Object, usedAt token.Pos, aheadOf func(types.Object, token.Pos) []token.Pos) types.Object {
+	source, taken := found.saveTaken(alias, usedAt, aheadOf)
+	if source == nil || len(aheadOf(source, taken)) > 0 {
 		return nil
 	}
 
-	held := found.heldSource(source, alias.Pos(), nil)
-	if len(aheadOf(held, alias.Pos())) > 0 {
+	held := found.heldSource(source, taken, nil)
+	if len(aheadOf(held, taken)) > 0 {
 		return nil
 	}
 
 	return held
+}
+
+// saveTaken returns the source the save alias names and where it took the
+// source's value. Nothing writes a declaration save, so it took the value at
+// its declaration. An init save took it at its init assignment, and counts
+// only while that assignment is the one write to alias running before usedAt.
+// Otherwise saveTaken returns nil.
+func (found localAliases) saveTaken(alias types.Object, usedAt token.Pos, aheadOf func(types.Object, token.Pos) []token.Pos) (types.Object, token.Pos) {
+	if source, isSave := found.saves[alias]; isSave {
+		return source, alias.Pos()
+	}
+
+	pair, isInitSave := found.initSaves[alias]
+	if !isInitSave || !pair.keptAt(usedAt, aheadOf(alias, usedAt)) {
+		return nil, token.NoPos
+	}
+
+	return pair.source, pair.init.Pos()
 }
 
 // aliasScan gathers what localCopies needs in one walk of body. A write it
@@ -333,9 +365,6 @@ func (found localAliases) savedSource(alias types.Object, aheadOf func(types.Obj
 // follow, marks its variable untracked. limits holds where each placeable
 // write first takes effect. A pointer declared as &x and only dereferenced
 // keeps x tracked, so its writes in pointerWrites count as writes to x.
-// stmtLists maps each statement to the block or case holding it, and
-// zeroDecls each variable var declares without a value to the one holding
-// its declaration.
 type aliasScan struct {
 	info          *types.Info
 	scope         ast.Node
@@ -504,12 +533,11 @@ func objectsOf(names []*ast.Ident, info *types.Info) []types.Object {
 	return vars
 }
 
-// recordInits records each copy node starts as an init assignment, and
-// returns the aliases it starts. An init assignment gives a channel variable
-// in scope to a variable var declared without a value, as its first write and
-// from the statement list holding that declaration, so the code after it in
-// that list runs with the copy holding its source. A goto could jump past it,
-// so aliases drops these copies when the scan finds one.
+// recordInits records and returns the aliases node starts with an init
+// assignment: the first write of an in-scope channel variable to a var
+// declared without a value, from that declaration's statement list, so later
+// code in the list sees the copy hold its source. aliases drops these copies
+// when the scan finds a goto, which could skip the assignment.
 func (scan *aliasScan) recordInits(node ast.Node) map[types.Object]bool {
 	assign, isAssign := node.(*ast.AssignStmt)
 	if !isAssign || assign.Tok != token.ASSIGN || len(assign.Lhs) != len(assign.Rhs) || !scan.writeEffect(assign).IsValid() {
@@ -528,7 +556,7 @@ func (scan *aliasScan) recordInits(node ast.Node) map[types.Object]bool {
 		}
 
 		inits[alias] = true
-		scan.pairs = append(scan.pairs, channelCopy{alias: alias, source: source, init: assign.Pos()})
+		scan.pairs = append(scan.pairs, channelCopy{alias: alias, source: source, init: assign})
 	}
 
 	return inits
@@ -717,9 +745,10 @@ func unconvertChan(expr ast.Expr, info *types.Info) ast.Expr {
 // pointer that never changes.
 func (scan *aliasScan) aliases() localAliases {
 	found := localAliases{
-		copies:   map[types.Object]channelCopy{},
-		saves:    map[types.Object]types.Object{},
-		pointers: map[types.Object]channelCopy{},
+		copies:    map[types.Object]channelCopy{},
+		saves:     map[types.Object]types.Object{},
+		pointers:  map[types.Object]channelCopy{},
+		initSaves: map[types.Object]channelCopy{},
 	}
 
 	for pointer, pointee := range scan.pointees {
@@ -732,13 +761,17 @@ func (scan *aliasScan) aliases() localAliases {
 		switch {
 		case scan.untracked[pair.alias] || scan.untracked[pair.source]:
 			continue
-		case scan.backwardGoto && scan.written[pair.alias], pair.init.IsValid() && scan.hasGoto:
+		case scan.backwardGoto && scan.written[pair.alias], pair.init != nil && scan.hasGoto:
 			// A backward jump can reach an earlier receive after the write, and a
 			// forward one can skip an init assignment.
 			continue
 		case !scan.written[pair.source]:
 			first := cmp.Or(found.copies[pair.source].source, pair.source)
 			found.copies[pair.alias] = channelCopy{alias: pair.alias, source: first, limit: scan.limits[pair.alias], init: pair.init}
+		case pair.init != nil:
+			// The source changes later, but the alias took its channel at the init
+			// assignment and keeps it until the alias's own next write.
+			found.initSaves[pair.alias] = channelCopy{alias: pair.alias, source: pair.source, limit: scan.limits[pair.alias], init: pair.init}
 		case !scan.written[pair.alias]:
 			found.saves[pair.alias] = pair.source
 		}
@@ -807,7 +840,7 @@ func (bf *bareReceiveFacts) record(node ast.Node) {
 	case *ast.RangeStmt:
 		bf.recordRange(typed)
 	case *ast.SendStmt:
-		if obj := bf.original(sentChan(typed, bf.info), typed.Pos()); obj != nil {
+		if obj := bf.original(cmp.Or(sentChan(typed, bf.info), bf.pointedVar(typed.Chan, typed.Pos())), typed.Pos()); obj != nil {
 			bf.bodyFires = append(bf.bodyFires, bf.sendFire(obj, typed))
 		}
 	case *ast.DeferStmt:
@@ -1083,7 +1116,15 @@ func (bf *bareReceiveFacts) receivedVar(expr *ast.UnaryExpr, pos token.Pos) type
 		return named
 	}
 
-	star, isStar := unconvertChan(expr.X, bf.info).(*ast.StarExpr)
+	return bf.pointedVar(expr.X, pos)
+}
+
+// pointedVar returns the channel variable a tracked pointer still points at
+// pos when expr is *p, since *p denotes the variable p points to. A send and
+// a receive through p then reach that variable's channel. Otherwise pointedVar
+// returns nil.
+func (bf *bareReceiveFacts) pointedVar(expr ast.Expr, pos token.Pos) types.Object {
+	star, isStar := unconvertChan(expr, bf.info).(*ast.StarExpr)
 	if !isStar {
 		return nil
 	}
@@ -1191,7 +1232,7 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	savedArg := func(alias types.Object, pos token.Pos) types.Object {
 		held := own.heldSource(alias, pos, writesAhead(alias, pos))
 
-		return bf.original(passed[own.savedSource(held, writesAhead)], stmt.Pos())
+		return bf.original(passed[own.savedSource(held, pos, writesAhead)], stmt.Pos())
 	}
 
 	// A copy the literal declares holds its source at pos unless a write to the

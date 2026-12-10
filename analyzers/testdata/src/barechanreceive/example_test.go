@@ -5170,6 +5170,54 @@ func TestPassesParameterSplitCopySkippedByGoto(t *testing.T) {
 	}
 }
 
+// Flagged: c took done from out before the worker clears out, so the send
+// through c still reaches done and sits unread while the test waits on held.
+func TestReportedParameterSplitCopySendAfterParameterCleared(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		var c chan<- error
+		c = out
+		out = nil
+		c <- fetch(srv)
+	}(done)
+	<-held // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: c took done from out, but the worker points c at sink before
+// it sends, so nothing it sends reaches done.
+func TestPassesParameterSplitCopyReplacedAfterParameterCleared(t *testing.T) {
+	held := make(chan struct{})
+	sink := make(chan error, resultSlots)
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		var c chan<- error
+		c = out
+		out = nil
+		c = sink
+		c <- serve()
+	}(done)
+	<-held
+}
+
+// Flagged: Go evaluates <-c before the assignment gives c the channel done
+// holds, so the receive waits on a nil channel while the result sits unread.
+func TestReportedSplitCopyReceiveBeforeInit(t *testing.T) {
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	var c chan error
+	c, _ = done, <-c // want `receive both in one select`
+	if err := <-c; err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Flagged: *p denotes held, so the receive through p waits on held while the
 // worker's result sits unread on done.
 func TestReportedWaitThroughPointer(t *testing.T) {
@@ -5196,4 +5244,20 @@ func TestPassesResultReadThroughPointer(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-held
+}
+
+// Not flagged: *p denotes tmp, so the send through p fills the buffered
+// channel the receive through p reads one line later.
+func TestPassesBodyFillsBufferedChannelThroughPointer(t *testing.T) {
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	tmp := make(chan bool, resultSlots)
+	p := &tmp
+	*p <- true
+	<-*p
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 }
