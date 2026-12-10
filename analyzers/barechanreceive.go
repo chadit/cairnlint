@@ -325,6 +325,30 @@ type outsideAssign struct {
 	list          ast.Node
 }
 
+// runsFirst reports whether every path to usedAt runs the assignment: it
+// comes first in a statement list holding usedAt. Go runs a deferred literal
+// as its holder returns, so one first in a list holding the holder's closing
+// brace counts too, unless a return in the holder's own body comes ahead of it.
+func (assign outsideAssign) runsFirst(usedAt token.Pos, deferred *deferredCall) bool {
+	if assign.precedes(usedAt) {
+		return true
+	}
+
+	if deferred == nil || !assign.precedes(deferred.runAt-1) {
+		return false
+	}
+
+	holder, isBlock := assign.list.(*ast.BlockStmt)
+
+	return !isBlock || holder.End() != deferred.runAt || ownFirstReturn(holder) >= assign.stmt.End()
+}
+
+// precedes reports whether the assignment sits in a statement list holding
+// point and ends before it.
+func (assign outsideAssign) precedes(point token.Pos) bool {
+	return assign.list != nil && spans(assign.list, point) && assign.stmt.End() <= point
+}
+
 // heldSource returns the source a copy in found holds at position at when ahead, the
 // writes to that copy that run first, holds nothing but the copy's init
 // assignment. Otherwise it returns alias.
@@ -376,12 +400,12 @@ func (found localAliases) saveTaken(alias types.Object, usedAt token.Pos, aheadO
 
 // capturedAssign returns the variable from outside the scope whose channel a
 // recorded assignment gave alias, when ahead, the writes to alias that run
-// before usedAt, holds that assignment and nothing after it. The assignment
-// sits in a statement list holding usedAt and comes first, so every path to
-// usedAt runs it. Otherwise capturedAssign returns nil.
-func (found localAliases) capturedAssign(alias types.Object, usedAt token.Pos, ahead []token.Pos) types.Object {
+// before usedAt, holds that assignment and nothing after it, and runsFirst
+// shows every path to usedAt runs it. deferred is the deferred literal that
+// decides when usedAt runs, or nil. Otherwise capturedAssign returns nil.
+func (found localAliases) capturedAssign(alias types.Object, usedAt token.Pos, deferred *deferredCall, ahead []token.Pos) types.Object {
 	for _, assign := range found.assigns[alias] {
-		if assign.list == nil || !spans(assign.list, usedAt) || assign.stmt.End() > usedAt {
+		if !assign.runsFirst(usedAt, deferred) {
 			continue
 		}
 
@@ -944,7 +968,7 @@ func (bf *bareReceiveFacts) record(node ast.Node) {
 			return
 		}
 
-		if obj := bf.original(closedChan(typed, bf.info), typed.Pos()); obj != nil {
+		if obj := bf.original(bf.closedVar(typed, typed.Pos()), typed.Pos()); obj != nil {
 			bf.bodyFires = append(bf.bodyFires, chanFire{obj: obj, pos: typed.Pos(), from: bf.effectAt(typed)})
 		}
 	}
@@ -1338,7 +1362,7 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 		}
 
 		held := own.heldSource(channel, pos, writesAhead(channel, pos))
-		assigned := bf.original(own.capturedAssign(channel, pos, writesAhead(channel, pos)), token.NoPos)
+		assigned := bf.original(own.capturedAssign(channel, pos, outermostDeferredIn(deferred, nil, pos), writesAhead(channel, pos)), token.NoPos)
 
 		return cmp.Or(savedArg(channel, pos), bf.capturedSave(lit, held, pos, writesAhead), assigned, bf.original(held, token.NoPos))
 	}
@@ -1366,7 +1390,9 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 			markFired(fires, node.Pos(), bound, tookArg(fires, sent, saved))
 		}
 
-		closed := closedChan(node, bf.info)
+		// The goroutine runs at a time the body cannot place, as workerSentChan
+		// notes, so a pointer it closes through must hold its target throughout.
+		closed := bf.closedVar(node, token.NoPos)
 
 		ownClosed := ownCopy(closed, node.Pos())
 		if ch, _ := reached(ownClosed, node.Pos()); ch != nil {
@@ -1688,15 +1714,16 @@ func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, wait pathGoal)
 // for a captured worker, splits them, as does a recv.obj write after the
 // worker's save or an init save's next write.
 func (bf *bareReceiveFacts) savesResult(recv chanOp, result pendingResult) bool {
-	if source, isSave := bf.saves[result.obj]; isSave && source == recv.obj {
-		return bf.keepsValue(source, result.obj.Pos(), recv.heldForResult(result.launch))
+	resultSource, resultTaken := bf.resultSave(result)
+	if resultSource != nil && resultSource == recv.obj {
+		return bf.keepsValue(resultSource, resultTaken, recv.heldForResult(result.launch))
 	}
 
 	// A save recv reads took its source where recvSave says, so two saves of
 	// one source split only when the source changes between the two takes.
 	source, taken := bf.recvSave(recv)
-	if resultSource, resultIsSave := bf.saves[result.obj]; source != nil && resultIsSave && source == resultSource {
-		first, second := min(taken, result.obj.Pos()), max(taken, result.obj.Pos())
+	if source != nil && source == resultSource {
+		first, second := min(taken, resultTaken), max(taken, resultTaken)
 
 		return bf.keepsValue(source, first, second)
 	}
@@ -1711,6 +1738,33 @@ func (bf *bareReceiveFacts) savesResult(recv chanOp, result pendingResult) bool 
 	}
 
 	return bf.keepsValue(source, from, until)
+}
+
+// resultSave returns the source of the save the worker sends on and where it
+// took that source, as recvSave does. An init save counts only when its init
+// runs before the launch and nothing can change it before a send: a bound
+// worker fixed it at launch, but a captured one reads it at each send.
+// Otherwise resultSave returns nil.
+func (bf *bareReceiveFacts) resultSave(result pendingResult) (types.Object, token.Pos) {
+	if source, isSave := bf.saves[result.obj]; isSave {
+		return source, result.obj.Pos()
+	}
+
+	pair, isInitSave := bf.initSaves[result.obj]
+	if !isInitSave || !pair.started(result.launch.Pos()) {
+		return nil, token.NoPos
+	}
+
+	holds := !pair.limit.IsValid()
+	if result.bound {
+		holds = pair.heldAt(result.launch.Pos())
+	}
+
+	if !holds {
+		return nil, token.NoPos
+	}
+
+	return pair.source, pair.init.Pos()
 }
 
 // recvSave returns the source of the save recv reads and where it took that
@@ -3134,18 +3188,19 @@ func sentChan(node ast.Node, info *types.Info) types.Object {
 	return obj
 }
 
-// closedChan returns the channel node closes when it is a call to the
-// builtin close naming the channel by identifier, looking through channel
-// conversions since they change only the type.
-func closedChan(node ast.Node, info *types.Info) types.Object {
+// closedVar returns the channel variable node closes at pos when it is a call
+// to the builtin close: the one it names, looking through channel conversions
+// since they change only the type, or the one a tracked pointer still points
+// at when it closes *p, as a send through p does.
+func (bf *bareReceiveFacts) closedVar(node ast.Node, pos token.Pos) types.Object {
 	call, isCall := node.(*ast.CallExpr)
-	if !isCall || len(call.Args) != 1 || !isBuiltinCall(call, info, "close") {
+	if !isCall || len(call.Args) != 1 || !isBuiltinCall(call, bf.info, "close") {
 		return nil
 	}
 
-	obj, _ := identObject(unconvertChan(call.Args[0], info), info)
+	named, _ := identObject(unconvertChan(call.Args[0], bf.info), bf.info)
 
-	return obj
+	return cmp.Or(named, bf.pointedVar(call.Args[0], pos))
 }
 
 // rangesOnceAtMost reports whether stmt ranges over an integer constant of one

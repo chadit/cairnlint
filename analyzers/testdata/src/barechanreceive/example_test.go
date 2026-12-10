@@ -89,6 +89,38 @@ func TestPassesStartedClosedFirst(t *testing.T) {
 	}
 }
 
+// Not flagged: *p denotes started, so the goroutine's close through p fires
+// started before anything can return.
+func TestPassesStartedClosedThroughPointer(t *testing.T) {
+	started := make(chan struct{})
+	p := &started
+	done := make(chan error, resultSlots)
+	go func() {
+		close(*p)
+		done <- serve()
+	}()
+	<-started
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: *p denotes held, so the test closes held through p before it
+// waits on it.
+func TestPassesBodyClosesThroughPointer(t *testing.T) {
+	held := make(chan struct{})
+	p := &held
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- serve()
+	}()
+	close(*p)
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Not flagged: a second goroutine always closes stop.
 func TestPassesOtherGoroutineFires(t *testing.T) {
 	stop := make(chan struct{})
@@ -3651,6 +3683,61 @@ func TestPassesReceiveFromSourceOfSavedCapturedChannel(t *testing.T) {
 	}
 }
 
+// Not flagged: the worker sends on result, which took done's channel at its
+// assignment before the launch, and nothing assigns either one afterward, so
+// the receive reads the worker's result.
+func TestPassesReceiveFromSourceOfSplitSavedCapturedChannel(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	var done chan error
+	done = make(chan error, resultSlots)
+	var result chan error
+	result = done
+	go func() {
+		result <- fetch(srv)
+	}()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: result and saved each take the channel done holds, and nothing
+// assigns done between the two, so the receive from saved reads the worker's
+// result.
+func TestPassesReceiveFromSaveSharedWithSplitSavedCapturedChannel(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	var done chan error
+	done = make(chan error, resultSlots)
+	var result chan error
+	result = done
+	go func() {
+		result <- fetch(srv)
+	}()
+	saved := done
+	if err := <-saved; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the test points result at a new channel after the launch, so the
+// captured worker can send there while the receive waits on done.
+func TestReportedSplitSavedCapturedChannelReplacedAfterLaunch(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	var done chan error
+	done = make(chan error, resultSlots)
+	var result chan error
+	result = done
+	go func() {
+		result <- fetch(srv)
+	}()
+	result = make(chan error, resultSlots)
+	if err := <-done; err != nil { // want `bare receive from done`
+		t.Fatal(err)
+	}
+}
+
 // Flagged: the worker saves done and sends on the save, and nothing changes
 // done, so the send lands on done while the test waits on held.
 func TestReportedWorkerSaveOfCapturedChannel(t *testing.T) {
@@ -5218,6 +5305,49 @@ func TestPassesParameterSplitCopyReplacedWithWorkerChannel(t *testing.T) {
 		c <- serve()
 	}(done)
 	<-held
+}
+
+// Flagged: Go runs the deferred send as the worker returns, after c takes the
+// channel done holds, so the result sits unread on done while the test waits
+// on held.
+func TestReportedDeferredSendAfterCapturedAssign(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		var c chan error
+		var err error
+		defer func() { c <- err }()
+		c = done
+		err = fetch(srv)
+	}()
+	<-held // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the return can run the deferred send before the assignment
+// gives c the channel done holds, leaving c nil, so the analyzer cannot show
+// the send reaches done.
+func TestPassesDeferredSendReturnBeforeCapturedAssign(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		var c chan error
+		var err error
+		defer func() { c <- err }()
+		if srv == nil {
+			return
+		}
+		c = done
+		err = fetch(srv)
+	}()
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 }
 
 // Flagged: Go evaluates <-c before the assignment gives c the channel done
