@@ -5188,13 +5188,29 @@ func TestReportedParameterSplitCopySendAfterParameterCleared(t *testing.T) {
 	}
 }
 
-// Not flagged: c took done from out, but the worker points c at sink before
-// it sends, so nothing it sends reaches done.
-func TestPassesParameterSplitCopyReplacedAfterParameterCleared(t *testing.T) {
+// Flagged: the worker points c at sink, a channel the test made, so the
+// result sits unread on sink while the test waits on held.
+func TestReportedParameterSplitCopyReplacedWithTestChannel(t *testing.T) {
 	held := make(chan struct{})
 	sink := make(chan error, resultSlots)
 	done := make(chan error, resultSlots)
 	go func(out chan<- error) {
+		var c chan<- error
+		c = out
+		out = nil
+		c = sink
+		c <- serve()
+	}(done)
+	<-held // want `goroutine that sends on sink ends first`
+}
+
+// Not flagged: sink is the worker's own channel, so no channel of the test
+// holds the result.
+func TestPassesParameterSplitCopyReplacedWithWorkerChannel(t *testing.T) {
+	held := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		sink := make(chan error, resultSlots)
 		var c chan<- error
 		c = out
 		out = nil
@@ -5257,6 +5273,55 @@ func TestPassesBodyFillsBufferedChannelThroughPointer(t *testing.T) {
 	p := &tmp
 	*p <- true
 	<-*p
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: saved takes the channel the go statement passed before done
+// gets a new one, so the receive from saved reads the worker's result.
+func TestPassesWaitOnSplitSavedResultChannel(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		out <- fetch(srv)
+	}(done)
+	var saved chan error
+	saved = done
+	done = make(chan error)
+	<-saved
+	<-held
+}
+
+// Flagged: saved took the channel the go statement passed, but the test
+// points saved at a new channel before it waits, so the result sits unread.
+func TestReportedSplitSaveReplacedBeforeWait(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		out <- fetch(srv)
+	}(done)
+	var saved chan error
+	saved = done
+	done = make(chan error)
+	saved = make(chan error)
+	<-saved // want `because done can hold a different channel by the time of the receive; save the channel done held at launch and select on it and saved`
+	<-held  // want `because done can hold a different channel by the time of the receive; save the channel done held at launch and select on it and held`
+}
+
+// Flagged: *p denotes done, so the worker's result sits unread on done while
+// the test waits on held.
+func TestReportedWorkerSendsThroughPointer(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	p := &done
+	go func() {
+		*p <- fetch(srv)
+	}()
+	<-held // want `receive both in one select`
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}

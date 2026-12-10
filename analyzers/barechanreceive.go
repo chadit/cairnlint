@@ -186,6 +186,7 @@ type bareReceiveFacts struct {
 	copies        map[types.Object]channelCopy
 	saves         map[types.Object]types.Object
 	pointers      map[types.Object]channelCopy
+	initSaves     map[types.Object]channelCopy
 	fired         []goroutineFire
 	selectRecv    map[*ast.UnaryExpr]bool
 	runsAt        map[*ast.UnaryExpr]runPoint
@@ -222,6 +223,7 @@ func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 		copies:        aliases.copies,
 		saves:         aliases.saves,
 		pointers:      aliases.pointers,
+		initSaves:     aliases.initSaves,
 		selectRecv:    map[*ast.UnaryExpr]bool{},
 		runsAt:        map[*ast.UnaryExpr]runPoint{},
 		caseSends:     map[*ast.SendStmt]*ast.CommClause{},
@@ -309,6 +311,18 @@ type localAliases struct {
 	// later. Go copies the channel reference when it assigns, so such an alias
 	// keeps that channel until its own next write.
 	initSaves map[types.Object]channelCopy
+	// assigns holds, per alias, the plain assignments that give it the channel
+	// a variable from outside the scope holds.
+	assigns map[types.Object][]outsideAssign
+}
+
+// outsideAssign is a plain assignment, stmt, that gives alias, a variable the
+// scope declares, the channel source holds, a variable from outside that
+// scope. list is the block or case clause holding stmt directly.
+type outsideAssign struct {
+	alias, source types.Object
+	stmt          *ast.AssignStmt
+	list          ast.Node
 }
 
 // heldSource returns the source a copy in found holds at position at when ahead, the
@@ -360,6 +374,27 @@ func (found localAliases) saveTaken(alias types.Object, usedAt token.Pos, aheadO
 	return pair.source, pair.init.Pos()
 }
 
+// capturedAssign returns the variable from outside the scope whose channel a
+// recorded assignment gave alias, when ahead, the writes to alias that run
+// before usedAt, holds that assignment and nothing after it. The assignment
+// sits in a statement list holding usedAt and comes first, so every path to
+// usedAt runs it. Otherwise capturedAssign returns nil.
+func (found localAliases) capturedAssign(alias types.Object, usedAt token.Pos, ahead []token.Pos) types.Object {
+	for _, assign := range found.assigns[alias] {
+		if assign.list == nil || !spans(assign.list, usedAt) || assign.stmt.End() > usedAt {
+			continue
+		}
+
+		// writesIn records a write where its statement starts.
+		taken := assign.stmt.Pos()
+		if slices.Contains(ahead, taken) && !slices.ContainsFunc(ahead, func(writtenAt token.Pos) bool { return writtenAt > taken }) {
+			return assign.source
+		}
+	}
+
+	return nil
+}
+
 // aliasScan gathers what localCopies needs in one walk of body. A write it
 // cannot place, inside a function literal or through an address it cannot
 // follow, marks its variable untracked. limits holds where each placeable
@@ -381,6 +416,7 @@ type aliasScan struct {
 	loops         []aliasLoop
 	pairs         []channelCopy
 	pointerPairs  []channelCopy
+	assigns       []outsideAssign
 	literalEnd    token.Pos
 	backwardGoto  bool
 	hasGoto       bool
@@ -453,6 +489,7 @@ func (scan *aliasScan) visit(node ast.Node) bool {
 	}
 
 	scan.recordWrites(node)
+	scan.recordOutsideAssigns(node)
 
 	targets, values := assignedValues(node)
 	if len(targets) != len(values) {
@@ -560,6 +597,33 @@ func (scan *aliasScan) recordInits(node ast.Node) map[types.Object]bool {
 	}
 
 	return inits
+}
+
+// recordOutsideAssigns records each plain assignment at node that gives a
+// variable declared in scope the channel a variable from outside scope holds.
+// One inside a function literal runs at a time the scan cannot place, so it
+// is left out.
+func (scan *aliasScan) recordOutsideAssigns(node ast.Node) {
+	assign, isAssign := node.(*ast.AssignStmt)
+	if !isAssign || assign.Tok != token.ASSIGN || len(assign.Lhs) != len(assign.Rhs) || !scan.writeEffect(assign).IsValid() {
+		return
+	}
+
+	for index, target := range assign.Lhs {
+		ident, isIdent := ast.Unparen(target).(*ast.Ident)
+		if !isIdent {
+			continue
+		}
+
+		alias, isVar := scan.info.Uses[ident].(*types.Var)
+		source := chanVar(assign.Rhs[index], scan.info)
+
+		if !isVar || !spans(scan.scope, alias.Pos()) || source == nil || spans(scan.scope, source.Pos()) {
+			continue
+		}
+
+		scan.assigns = append(scan.assigns, outsideAssign{alias: alias, source: source, stmt: assign, list: scan.stmtLists[assign]})
+	}
 }
 
 // writeEffect returns where a write at node takes effect, or token.NoPos
@@ -704,13 +768,24 @@ func (scan *aliasScan) placePointerWrites(pointer, pointee types.Object) {
 // made, so it stays apart. A go statement's literal takes its parameters into
 // scope, since reached maps each one to the channel the statement passes.
 func (scan *aliasScan) bodyChannel(expr ast.Expr) types.Object {
-	ident, isIdent := unconvertChan(expr, scan.info).(*ast.Ident)
+	source := chanVar(expr, scan.info)
+	if source == nil || !spans(scan.scope, source.Pos()) {
+		return nil
+	}
+
+	return source
+}
+
+// chanVar returns the channel variable expr names through any channel
+// conversion, or nil.
+func chanVar(expr ast.Expr, info *types.Info) types.Object {
+	ident, isIdent := unconvertChan(expr, info).(*ast.Ident)
 	if !isIdent {
 		return nil
 	}
 
-	source, isVar := scan.info.Uses[ident].(*types.Var)
-	if !isVar || !spans(scan.scope, source.Pos()) {
+	source, isVar := info.Uses[ident].(*types.Var)
+	if !isVar {
 		return nil
 	}
 
@@ -749,6 +824,7 @@ func (scan *aliasScan) aliases() localAliases {
 		saves:     map[types.Object]types.Object{},
 		pointers:  map[types.Object]channelCopy{},
 		initSaves: map[types.Object]channelCopy{},
+		assigns:   map[types.Object][]outsideAssign{},
 	}
 
 	for pointer, pointee := range scan.pointees {
@@ -786,8 +862,24 @@ func (scan *aliasScan) aliases() localAliases {
 	}
 
 	scan.placePointerCopies(found.pointers)
+	scan.placeOutsideAssigns(found.assigns)
 
 	return found
+}
+
+// placeOutsideAssigns keeps the outside assignments to an alias every write
+// to which the scan can place. A goto can skip an assignment, as it can an
+// init assignment, so a scan that finds one keeps none.
+func (scan *aliasScan) placeOutsideAssigns(assigns map[types.Object][]outsideAssign) {
+	if scan.hasGoto {
+		return
+	}
+
+	for _, assign := range scan.assigns {
+		if !scan.untracked[assign.alias] {
+			assigns[assign.alias] = append(assigns[assign.alias], assign)
+		}
+	}
 }
 
 // placePointerCopies maps each copy of a tracked pointer to that pointer's
@@ -1236,18 +1328,19 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	}
 
 	// A copy the literal declares holds its source at pos unless a write to the
-	// copy runs first, so reached can follow a parameter the copy took. A save
-	// of a captured variable, or a copy holding one, resolves to that variable,
-	// so the captured-worker checks cover the send. A copy from outside waits
-	// for firesBetween, which knows the wait.
+	// copy runs first, so reached can follow a parameter it took. A save of a
+	// captured variable, a copy holding one, or a variable last assigned one
+	// before pos resolves to that variable for the captured-worker checks. A
+	// copy from outside waits for firesBetween.
 	ownCopy := func(channel types.Object, pos token.Pos) types.Object {
 		if channel == nil || !spans(lit, channel.Pos()) {
 			return channel
 		}
 
 		held := own.heldSource(channel, pos, writesAhead(channel, pos))
+		assigned := bf.original(own.capturedAssign(channel, pos, writesAhead(channel, pos)), token.NoPos)
 
-		return cmp.Or(savedArg(channel, pos), bf.capturedSave(lit, held, pos, writesAhead), bf.original(held, token.NoPos))
+		return cmp.Or(savedArg(channel, pos), bf.capturedSave(lit, held, pos, writesAhead), assigned, bf.original(held, token.NoPos))
 	}
 
 	markFired := func(channel types.Object, pos, bound token.Pos, viaArg bool) {
@@ -1262,7 +1355,7 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 			return
 		}
 
-		if named := sentChan(node, bf.info); named != nil {
+		if named := bf.workerSentChan(node); named != nil {
 			sent := ownCopy(named, node.Pos())
 			fires, reachedResult := reached(sent, node.Pos())
 			result := bf.original(reachedResult, token.NoPos)
@@ -1282,6 +1375,19 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	})
 
 	bf.goroutines = append(bf.goroutines, started)
+}
+
+// workerSentChan returns the channel variable a goroutine's send at node
+// sends on, following a tracked pointer as the body's own sends do, or nil.
+// The goroutine runs at a time the body cannot place, so the pointer has to
+// hold its target from its declaration on.
+func (bf *bareReceiveFacts) workerSentChan(node ast.Node) types.Object {
+	send, isSend := node.(*ast.SendStmt)
+	if !isSend {
+		return nil
+	}
+
+	return cmp.Or(sentChan(send, bf.info), bf.pointedVar(send.Chan, token.NoPos))
 }
 
 // capturedSave returns the variable from outside lit that alias, a save lit
@@ -1578,33 +1684,50 @@ func (bf *bareReceiveFacts) firstUnread(started startedGoroutine, wait pathGoal)
 
 // savesResult reports whether recv and the worker share a channel through a
 // save: one side's save of the other's variable, or two saves of one
-// variable. A write between a save recv reads and the launch splits them, as
-// can one before recv for a captured worker. A write to recv.obj between the
-// worker's save and recv's read does too.
+// variable. A source write between recv's save and the launch, or before recv
+// for a captured worker, splits them, as does a recv.obj write after the
+// worker's save or an init save's next write.
 func (bf *bareReceiveFacts) savesResult(recv chanOp, result pendingResult) bool {
 	if source, isSave := bf.saves[result.obj]; isSave && source == recv.obj {
 		return bf.keepsValue(source, result.obj.Pos(), recv.heldForResult(result.launch))
 	}
 
-	// Nothing writes a save, so two saves of one source split only when the
-	// source changes between the two declarations.
-	source, isSave := bf.saves[recv.obj]
-	if resultSource, resultIsSave := bf.saves[result.obj]; isSave && resultIsSave && source == resultSource {
-		first, second := min(recv.obj.Pos(), result.obj.Pos()), max(recv.obj.Pos(), result.obj.Pos())
+	// A save recv reads took its source where recvSave says, so two saves of
+	// one source split only when the source changes between the two takes.
+	source, taken := bf.recvSave(recv)
+	if resultSource, resultIsSave := bf.saves[result.obj]; source != nil && resultIsSave && source == resultSource {
+		first, second := min(taken, result.obj.Pos()), max(taken, result.obj.Pos())
 
 		return bf.keepsValue(source, first, second)
 	}
 
-	if !isSave || source != result.obj {
+	if source == nil || source != result.obj {
 		return false
 	}
 
-	from, until := min(recv.obj.Pos(), result.launch.End()), max(recv.obj.Pos(), result.launch.End())
+	from, until := min(taken, result.launch.End()), max(taken, result.launch.End())
 	if !result.bound {
 		until = max(until, recv.heldForResult(result.launch))
 	}
 
 	return bf.keepsValue(source, from, until)
+}
+
+// recvSave returns the source of the save recv reads and where it took that
+// source: a declaration save at its declaration, since nothing writes it, and
+// an init save at its init assignment, while it still holds the source for
+// recv. Otherwise recvSave returns nil.
+func (bf *bareReceiveFacts) recvSave(recv chanOp) (types.Object, token.Pos) {
+	if source, isSave := bf.saves[recv.obj]; isSave {
+		return source, recv.obj.Pos()
+	}
+
+	pair, isInitSave := bf.initSaves[recv.obj]
+	if !isInitSave || !pair.started(recv.at) || !pair.heldAt(recv.heldUntil()) {
+		return nil, token.NoPos
+	}
+
+	return pair.source, pair.init.Pos()
 }
 
 // keepsValue reports whether source holds one channel between from and until:
