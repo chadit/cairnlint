@@ -315,6 +315,40 @@ func TestReportedResultSentThroughParameter(t *testing.T) {
 	}
 }
 
+// Flagged: *p denotes done at the go statement, so the parameter takes done
+// and the result sits unread while the test waits on held.
+func TestReportedResultSentThroughPointerArgument(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	p := &done
+	go func(out chan<- error) {
+		out <- fetch(srv)
+	}(*p)
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: p points at spare at the go statement, so the parameter takes
+// spare, and the test reads the result there before waiting on held.
+func TestPassesResultSentThroughRepointedPointer(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	spare := make(chan error, resultSlots)
+	p := &done
+	p = &spare
+	go func(out chan<- error) {
+		out <- fetch(srv)
+	}(*p)
+	if err := <-spare; err != nil {
+		t.Fatal(err)
+	}
+	<-held
+}
+
 // Not flagged: the goroutine closes started through its parameter before
 // anything can return.
 func TestPassesStartedClosedThroughParameter(t *testing.T) {
@@ -4795,6 +4829,43 @@ func TestPassesSaveOfChannelMadeAfterDeclaration(t *testing.T) {
 		done <- serve()
 	}()
 	<-started
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: signal takes started at its init assignment, and nothing
+// writes either one through the wait, so the worker's close releases it.
+func TestPassesInitSaveOfChannelMadeAfterDeclaration(t *testing.T) {
+	var started chan struct{}
+	started = make(chan struct{})
+	var signal chan struct{}
+	signal = started
+	done := make(chan error, resultSlots)
+	go func() {
+		close(signal)
+		done <- serve()
+	}()
+	<-started
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: started gets a new channel after signal takes it, so the worker's
+// close of signal never reaches the channel the test waits on.
+func TestReportedInitSaveOfChannelReplacedBeforeWait(t *testing.T) {
+	var started chan struct{}
+	started = make(chan struct{})
+	var signal chan struct{}
+	signal = started
+	started = make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func() {
+		close(signal)
+		done <- serve()
+	}()
+	<-started // want `receive both in one select`
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}

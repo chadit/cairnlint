@@ -1260,7 +1260,7 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	}
 
 	started := startedGoroutine{stmt: stmt, bound: map[types.Object]bool{}}
-	passed := passedArgs(stmt, lit, bf.info)
+	passed := bf.passedArgs(stmt, lit)
 	posts := postEnds(lit.Body)
 	writes := bf.writesIn(lit.Body, posts)
 	own := localCopies(lit, lit.Body, bf.info)
@@ -1580,7 +1580,7 @@ func (bf *bareReceiveFacts) firesOn(fire goroutineFire, obj types.Object, until 
 		from, through = fire.launch.End(), fire.launch.End()
 	}
 
-	fired := bf.firedChan(fire, until)
+	fired := bf.firedChan(fire, from, through, until)
 
 	return fired == obj || bf.saveReaches(obj, fired, until, from, through)
 }
@@ -1606,13 +1606,13 @@ func (bf *bareReceiveFacts) saveReaches(save, target types.Object, saveAt, from,
 		bf.keepsValue(source, min(from, taken), max(until, taken))
 }
 
-// firedChan returns the channel fire reaches by until. Nothing writes a save,
-// so one reaches its source while the source keeps its value from the save
-// through until. A copy still holding its source at until has held it since
-// its declaration. A copy declared in a loop is new each pass, so it resolves
-// only when nothing writes it.
-func (bf *bareReceiveFacts) firedChan(fire goroutineFire, until token.Pos) types.Object {
-	if source, isSave := bf.saves[fire.named]; isSave && bf.keepsValue(source, fire.named.Pos(), until) {
+// firedChan returns the channel fire reaches by until. A save the worker reads
+// between from and through reaches its source while the source keeps its
+// value from the take through until. A copy still holding its source at until
+// has held it since its declaration. A copy declared in a loop is new each
+// pass, so it resolves only when nothing writes it.
+func (bf *bareReceiveFacts) firedChan(fire goroutineFire, from, through, until token.Pos) types.Object {
+	if source, taken := bf.heldSave(fire.named, from, through); source != nil && bf.keepsValue(source, taken, until) {
 		return bf.original(source, until)
 	}
 
@@ -2671,12 +2671,13 @@ func sendOnlyNote(result types.Object) string {
 	return "; " + result.Name() + " is send-only, so keep a receive-capable channel for the result to select on"
 }
 
-// passedArgs maps each parameter of lit to the identifier the go statement
+// passedArgs maps each parameter of lit to the variable the go statement
 // passes for it, since Go copies each argument into its parameter when the
-// goroutine starts. A channel conversion around the identifier changes only
-// its type, so the parameter still holds that channel.
-func passedArgs(stmt *ast.GoStmt, lit *ast.FuncLit, info *types.Info) map[types.Object]types.Object {
-	sig, isSig := info.TypeOf(lit).(*types.Signature)
+// goroutine starts. A channel conversion around the argument changes only its
+// type, and Go evaluates *p at the go statement, so the parameter holds the
+// channel p points at there.
+func (bf *bareReceiveFacts) passedArgs(stmt *ast.GoStmt, lit *ast.FuncLit) map[types.Object]types.Object {
+	sig, isSig := bf.info.TypeOf(lit).(*types.Signature)
 	if !isSig {
 		return nil
 	}
@@ -2696,9 +2697,10 @@ func passedArgs(stmt *ast.GoStmt, lit *ast.FuncLit, info *types.Info) map[types.
 
 	passed := make(map[types.Object]types.Object, fixed)
 
-	for index := range fixed {
-		if arg, _ := identObject(unconvertChan(stmt.Call.Args[index], info), info); arg != nil {
-			passed[params.At(index)] = arg
+	for index, arg := range stmt.Call.Args[:fixed] {
+		named, _ := identObject(unconvertChan(arg, bf.info), bf.info)
+		if held := cmp.Or(named, bf.pointedVar(arg, stmt.Pos())); held != nil {
+			passed[params.At(index)] = held
 		}
 	}
 
