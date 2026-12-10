@@ -9,7 +9,11 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, labeled]
+    # A label must not start CI, because the PR automation adds labels after
+    # CI passes and each new run would make it remove them again. An outside
+    # contributor's pull request is released by adding `ci-approved` and then
+    # pushing or reopening.
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
