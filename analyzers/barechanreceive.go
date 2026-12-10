@@ -253,15 +253,24 @@ func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 
 // channelCopy records a variable initialized with a channel or its address.
 // limit is the first write to the alias, or token.NoPos if it stays unchanged.
+// init is the assignment that gives the source to an alias var declared
+// without a value, or token.NoPos when the declaration gives it.
 type channelCopy struct {
 	alias, source types.Object
-	limit         token.Pos
+	limit, init   token.Pos
 }
 
-// heldAt reports whether the alias still holds its initial value at the given
-// position. An unknown position requires an alias that is never reassigned.
+// heldAt reports whether the alias holds its source at the given position. An
+// unknown position requires an alias that holds it from its declaration on and
+// is never reassigned.
 func (found channelCopy) heldAt(at token.Pos) bool {
-	return !found.limit.IsValid() || (at.IsValid() && at < found.limit)
+	return found.started(at) && (!found.limit.IsValid() || (at.IsValid() && at < found.limit))
+}
+
+// started reports whether the alias has its source at the given position. A
+// var declared without a value holds nil until its init assignment runs.
+func (found channelCopy) started(at token.Pos) bool {
+	return !found.init.IsValid() || (at.IsValid() && at > found.init)
 }
 
 // original returns the source of a copy that still holds its initial channel
@@ -285,14 +294,20 @@ type localAliases struct {
 	pointers map[types.Object]channelCopy
 }
 
-// heldSource returns the source a copy in found still holds when ahead, the
-// writes to that copy that run first, is empty. Otherwise it returns alias.
-func (found localAliases) heldSource(alias types.Object, ahead []token.Pos) types.Object {
-	if pair, isCopy := found.copies[alias]; isCopy && len(ahead) == 0 {
-		return pair.source
+// heldSource returns the source a copy in found holds at position at when ahead, the
+// writes to that copy that run first, holds nothing but the copy's init
+// assignment. Otherwise it returns alias.
+func (found localAliases) heldSource(alias types.Object, at token.Pos, ahead []token.Pos) types.Object {
+	pair, isCopy := found.copies[alias]
+	if !isCopy || !pair.started(at) {
+		return alias
 	}
 
-	return alias
+	if slices.ContainsFunc(ahead, func(writtenAt token.Pos) bool { return writtenAt != pair.init }) {
+		return alias
+	}
+
+	return pair.source
 }
 
 // savedSource returns the variable whose value a save in found took at its
@@ -305,7 +320,7 @@ func (found localAliases) savedSource(alias types.Object, aheadOf func(types.Obj
 		return nil
 	}
 
-	held := found.heldSource(source, nil)
+	held := found.heldSource(source, alias.Pos(), nil)
 	if len(aheadOf(held, alias.Pos())) > 0 {
 		return nil
 	}
@@ -318,6 +333,9 @@ func (found localAliases) savedSource(alias types.Object, aheadOf func(types.Obj
 // follow, marks its variable untracked. limits holds where each placeable
 // write first takes effect. A pointer declared as &x and only dereferenced
 // keeps x tracked, so its writes in pointerWrites count as writes to x.
+// stmtLists maps each statement to the block or case holding it, and
+// zeroDecls each variable var declares without a value to the one holding
+// its declaration.
 type aliasScan struct {
 	info          *types.Info
 	scope         ast.Node
@@ -329,11 +347,14 @@ type aliasScan struct {
 	escaped       map[types.Object]bool
 	declaredAddrs map[*ast.UnaryExpr]bool
 	derefs        map[*ast.Ident]bool
+	stmtLists     map[ast.Stmt]ast.Node
+	zeroDecls     map[types.Object]ast.Node
 	loops         []aliasLoop
 	pairs         []channelCopy
 	pointerPairs  []channelCopy
 	literalEnd    token.Pos
 	backwardGoto  bool
+	hasGoto       bool
 }
 
 // aliasLoop starts where an iteration can revisit code with a changed alias.
@@ -358,6 +379,8 @@ func localCopies(scope ast.Node, body *ast.BlockStmt, info *types.Info) localAli
 		escaped:       map[types.Object]bool{},
 		declaredAddrs: map[*ast.UnaryExpr]bool{},
 		derefs:        map[*ast.Ident]bool{},
+		stmtLists:     map[ast.Stmt]ast.Node{},
+		zeroDecls:     map[types.Object]ast.Node{},
 	}
 
 	ast.Inspect(body, scan.visit)
@@ -372,8 +395,11 @@ func (scan *aliasScan) visit(node ast.Node) bool {
 	switch typed := node.(type) {
 	case *ast.FuncLit:
 		scan.literalEnd = max(scan.literalEnd, typed.End())
+	case *ast.BlockStmt, *ast.CaseClause, *ast.CommClause:
+		scan.noteList(typed)
 	case *ast.BranchStmt:
 		if typed.Tok == token.GOTO && typed.Pos() >= scan.literalEnd {
+			scan.hasGoto = true
 			scan.backwardGoto = scan.backwardGoto || scan.info.Uses[typed.Label].Pos() < typed.Pos()
 		}
 	case *ast.ForStmt:
@@ -397,9 +423,7 @@ func (scan *aliasScan) visit(node ast.Node) bool {
 		}
 	}
 
-	for _, target := range assignedExprs(node) {
-		scan.markWritten(target, scan.writeEffect(node))
-	}
+	scan.recordWrites(node)
 
 	targets, values := assignedValues(node)
 	if len(targets) != len(values) {
@@ -411,6 +435,103 @@ func (scan *aliasScan) visit(node ast.Node) bool {
 	}
 
 	return true
+}
+
+// recordWrites marks each variable node assigns as written, after starting
+// the copies node gives their init assignment.
+func (scan *aliasScan) recordWrites(node ast.Node) {
+	inits := scan.recordInits(node)
+
+	for _, target := range assignedExprs(node) {
+		// An init assignment starts its copy, so the copy's limit is the next write.
+		if alias := scan.info.Uses[identOf(ast.Unparen(target))]; inits[alias] {
+			scan.written[alias] = true
+
+			continue
+		}
+
+		scan.markWritten(target, scan.writeEffect(node))
+	}
+}
+
+// noteList records the block or case clause holding each statement node holds
+// directly, and the one holding each declaration of a variable var declares
+// without a value.
+func (scan *aliasScan) noteList(node ast.Node) {
+	for _, stmt := range stmtList(node) {
+		scan.stmtLists[stmt] = node
+
+		for _, obj := range zeroVars(stmt, scan.info) {
+			scan.zeroDecls[obj] = node
+		}
+	}
+}
+
+// zeroVars returns the variables stmt declares when it is a var declaration
+// that gives them no value, so each starts as its type's zero value.
+func zeroVars(stmt ast.Stmt, info *types.Info) []types.Object {
+	decl, isDecl := stmt.(*ast.DeclStmt)
+	if !isDecl {
+		return nil
+	}
+
+	gen, isGen := decl.Decl.(*ast.GenDecl)
+	if !isGen || gen.Tok != token.VAR {
+		return nil
+	}
+
+	var vars []types.Object
+
+	for _, spec := range gen.Specs {
+		if value, isValue := spec.(*ast.ValueSpec); isValue && len(value.Values) == 0 {
+			vars = append(vars, objectsOf(value.Names, info)...)
+		}
+	}
+
+	return vars
+}
+
+// objectsOf returns the variables names declare, skipping a blank name.
+func objectsOf(names []*ast.Ident, info *types.Info) []types.Object {
+	var vars []types.Object
+
+	for _, name := range names {
+		if obj := info.Defs[name]; obj != nil {
+			vars = append(vars, obj)
+		}
+	}
+
+	return vars
+}
+
+// recordInits records each copy node starts as an init assignment, and
+// returns the aliases it starts. An init assignment gives a channel variable
+// in scope to a variable var declared without a value, as its first write and
+// from the statement list holding that declaration, so the code after it in
+// that list runs with the copy holding its source. A goto could jump past it,
+// so aliases drops these copies when the scan finds one.
+func (scan *aliasScan) recordInits(node ast.Node) map[types.Object]bool {
+	assign, isAssign := node.(*ast.AssignStmt)
+	if !isAssign || assign.Tok != token.ASSIGN || len(assign.Lhs) != len(assign.Rhs) || !scan.writeEffect(assign).IsValid() {
+		return nil
+	}
+
+	inits := map[types.Object]bool{}
+
+	for index, target := range assign.Lhs {
+		alias := scan.info.Uses[identOf(ast.Unparen(target))]
+		source := scan.bodyChannel(assign.Rhs[index])
+
+		decl := scan.zeroDecls[alias]
+		if decl == nil || source == nil || scan.written[alias] || decl != scan.stmtLists[assign] {
+			continue
+		}
+
+		inits[alias] = true
+		scan.pairs = append(scan.pairs, channelCopy{alias: alias, source: source, init: assign.Pos()})
+	}
+
+	return inits
 }
 
 // writeEffect returns where a write at node takes effect, or token.NoPos
@@ -611,12 +732,13 @@ func (scan *aliasScan) aliases() localAliases {
 		switch {
 		case scan.untracked[pair.alias] || scan.untracked[pair.source]:
 			continue
-		case scan.backwardGoto && scan.written[pair.alias]:
-			// A backward jump can reach an earlier receive after the write.
+		case scan.backwardGoto && scan.written[pair.alias], pair.init.IsValid() && scan.hasGoto:
+			// A backward jump can reach an earlier receive after the write, and a
+			// forward one can skip an init assignment.
 			continue
 		case !scan.written[pair.source]:
 			first := cmp.Or(found.copies[pair.source].source, pair.source)
-			found.copies[pair.alias] = channelCopy{alias: pair.alias, source: first, limit: scan.limits[pair.alias]}
+			found.copies[pair.alias] = channelCopy{alias: pair.alias, source: first, limit: scan.limits[pair.alias], init: pair.init}
 		case !scan.written[pair.alias]:
 			found.saves[pair.alias] = pair.source
 		}
@@ -936,7 +1058,7 @@ func (bf *bareReceiveFacts) recordReceive(expr *ast.UnaryExpr) {
 		point = runPoint{at: expr.Pos()}
 	}
 
-	named := receivedChan(expr, bf.info)
+	named := bf.receivedVar(expr, point.at)
 
 	obj := bf.original(named, point.at)
 	if obj == nil {
@@ -951,6 +1073,22 @@ func (bf *bareReceiveFacts) recordReceive(expr *ast.UnaryExpr) {
 		seq:   point.seq,
 		bare:  !bf.selectRecv[expr],
 	})
+}
+
+// receivedVar returns the channel variable expr receives from at pos: the one
+// receivedChan finds, or the one a tracked pointer still points at when expr
+// receives through it, since *p denotes the variable p points to.
+func (bf *bareReceiveFacts) receivedVar(expr *ast.UnaryExpr, pos token.Pos) types.Object {
+	if named := receivedChan(expr, bf.info); named != nil || expr.Op != token.ARROW {
+		return named
+	}
+
+	star, isStar := unconvertChan(expr.X, bf.info).(*ast.StarExpr)
+	if !isStar {
+		return nil
+	}
+
+	return bf.pointee(bf.info.Uses[identOf(ast.Unparen(star.X))], pos)
 }
 
 // recordGoroutine notes the channels a go statement's function literal sends
@@ -1051,7 +1189,7 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	// that still holds it at pos resolves the same way. A nil from any lookup
 	// falls through as nil.
 	savedArg := func(alias types.Object, pos token.Pos) types.Object {
-		held := own.heldSource(alias, writesAhead(alias, pos))
+		held := own.heldSource(alias, pos, writesAhead(alias, pos))
 
 		return bf.original(passed[own.savedSource(held, writesAhead)], stmt.Pos())
 	}
@@ -1066,7 +1204,7 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 			return channel
 		}
 
-		held := own.heldSource(channel, writesAhead(channel, pos))
+		held := own.heldSource(channel, pos, writesAhead(channel, pos))
 
 		return cmp.Or(savedArg(channel, pos), bf.capturedSave(lit, held, pos, writesAhead), bf.original(held, token.NoPos))
 	}

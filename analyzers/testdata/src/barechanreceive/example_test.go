@@ -5096,3 +5096,104 @@ func TestReportedBodyFillsSiblingSaveOfReplacedSource(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Flagged: c is declared without a value and then takes done from out, so the
+// send through c reaches done and sits unread while the test waits on held.
+func TestReportedParameterSplitCopySend(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		var c chan<- error
+		c = out
+		c <- fetch(srv)
+	}(done)
+	<-held // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: c takes started from ready after its declaration, so the close
+// through c reaches started before anything can return.
+func TestPassesParameterSplitCopyClosed(t *testing.T) {
+	started := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(ready chan<- struct{}) {
+		var c chan<- struct{}
+		c = ready
+		close(c)
+		done <- serve()
+	}(started)
+	<-started
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: c takes started from ready and then a new channel, so the close
+// never reaches started and the wait hangs.
+func TestReportedParameterSplitCopyReplacedBeforeClose(t *testing.T) {
+	started := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func(ready chan<- struct{}) {
+		var c chan<- struct{}
+		c = ready
+		c = make(chan struct{})
+		close(c)
+		done <- serve()
+	}(started)
+	<-started // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the goto can skip the assignment that gives c the channel out
+// holds, leaving c nil, so the analyzer cannot show the send reaches done.
+func TestPassesParameterSplitCopySkippedByGoto(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) {
+		var c chan<- error
+		if srv == nil {
+			goto send
+		}
+		c = out
+	send:
+		c <- fetch(srv)
+	}(done)
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: *p denotes held, so the receive through p waits on held while the
+// worker's result sits unread on done.
+func TestReportedWaitThroughPointer(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) { out <- fetch(srv) }(done)
+	p := &held
+	<-(*p) // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: *q denotes done, so the receive through q reads the worker's
+// result before the test waits on held.
+func TestPassesResultReadThroughPointer(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(out chan<- error) { out <- fetch(srv) }(done)
+	q := &done
+	if err := <-*q; err != nil {
+		t.Fatal(err)
+	}
+	<-held
+}
