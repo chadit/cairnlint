@@ -5802,6 +5802,45 @@ func TestReportedWorkerSendsThroughAssignedPointerClearedAfterWait(t *testing.T)
 	p = nil
 }
 
+// Flagged: p holds done's address from its declaration, and the test clears p
+// only after it reads done, so nothing writes p between the go statement and
+// the wait on held, and the result sits unread on done while the test waits.
+func TestReportedWorkerSendsThroughDeclaredPointerClearedAfterWait(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	p := &done
+	go func() {
+		*p <- fetch(srv)
+	}()
+	<-held // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	p = nil
+}
+
+// Not flagged, though this wait can hang: if fetch ends before it reaches
+// held, nothing closes held. p holds done's address from its declaration, but
+// the test points p at spare between the go statement and the wait, so the
+// result may sit on done or on spare, and advice naming done could send the
+// reader to the wrong channel.
+func TestPassesWorkerSendsThroughDeclaredPointerRepointedBeforeWait(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	spare := make(chan error, resultSlots)
+	p := &done
+	go func() {
+		*p <- fetch(srv)
+	}()
+	p = &spare
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Flagged: the second pass waits on started ahead of its own go statement,
 // so only the first pass's goroutine can close it, and that goroutine can run
 // while the second pass points p at spare and close spare instead.
@@ -5844,6 +5883,42 @@ func TestReportedWaitOnNameHidingResult(t *testing.T) {
 			}
 		}()
 		<-done // want `goroutine that sends on an outer done ends first; another declaration hides that done here, so save it under a new name before that declaration and select on the new name and done`
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: done goes out of scope with the block that starts the worker, so
+// the wait on held after the block cannot name done in a select. The
+// diagnostic asks for a variable this receive can see to hold done's channel.
+func TestReportedWaitAfterResultScopeEnds(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	{
+		done := make(chan error, resultSlots)
+		go func() {
+			done <- fetch(srv)
+		}()
+	}
+	<-held // want `goroutine that sends on done ends first; done is out of scope here, so keep its channel in a variable this receive can see and select on that variable and held`
+}
+
+// Flagged: ready copies held, and the block around the wait declares another
+// held. The diagnostic names ready, the channel this receive reads, since a
+// select naming held there would read the block's channel instead.
+func TestReportedWaitThroughCopyWhereSourceIsHidden(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	ready := held
+	done := make(chan error, resultSlots)
+	go func() {
+		done <- fetch(srv)
+	}()
+	{
+		held := make(chan struct{})
+		defer close(held)
+		<-ready // want `bare receive from ready can block until the test times out if the goroutine that sends on done ends first; receive both in one select`
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
