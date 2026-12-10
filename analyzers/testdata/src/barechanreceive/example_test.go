@@ -5904,6 +5904,24 @@ func TestReportedWaitAfterResultScopeEnds(t *testing.T) {
 	<-held // want `goroutine that sends on done ends first; done is out of scope here, so keep its channel in a variable this receive can see and select on that variable and held`
 }
 
+// Flagged: the outer done is declared before the block, so it is the done in
+// scope at the wait, while the worker sends on the block's done. The
+// diagnostic says the block's done is out of scope, since saving it before
+// the outer declaration would come before that channel exists.
+func TestReportedWaitAfterResultScopeEndsUnderOuterName(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	defer close(done)
+	{
+		done := make(chan error, resultSlots)
+		go func() {
+			done <- fetch(srv)
+		}()
+	}
+	<-held // want `goroutine that sends on done ends first; done is out of scope here, so keep its channel in a variable this receive can see and select on that variable and held`
+}
+
 // Flagged: ready copies held, and the block around the wait declares another
 // held. The diagnostic names ready, the channel this receive reads, since a
 // select naming held there would read the block's channel instead.

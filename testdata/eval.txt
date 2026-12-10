@@ -240,7 +240,8 @@ flag barechanreceive/example_test.go:5856 barechanreceive
 flag barechanreceive/example_test.go:586 barechanreceive
 flag barechanreceive/example_test.go:5885 barechanreceive
 flag barechanreceive/example_test.go:5904 barechanreceive
-flag barechanreceive/example_test.go:5921 barechanreceive
+flag barechanreceive/example_test.go:5922 barechanreceive
+flag barechanreceive/example_test.go:5939 barechanreceive
 flag barechanreceive/example_test.go:602 barechanreceive
 flag barechanreceive/example_test.go:654 barechanreceive
 flag barechanreceive/example_test.go:674 barechanreceive
@@ -253,6 +254,8 @@ flag barechanreceive/example_test.go:917 barechanreceive
 flag barechanreceive/example_test.go:939 barechanreceive
 flag barechanreceive/example_test.go:985 barechanreceive
 flag barechanreceive/linedir/cases.tmpl:15 barechanreceive
+flag barechanreceive/sizeof_test.go:1 externaltestpkg
+flag barechanreceive/sizeof_test.go:19 barechanreceive
 flag benchreportallocs/example_test.go:1 externaltestpkg
 flag benchreportallocs/example_test.go:16 literalsize
 flag benchreportallocs/example_test.go:6 benchreportallocs

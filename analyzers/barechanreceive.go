@@ -1006,7 +1006,8 @@ type bareReceiveFacts struct {
 }
 
 // collectBodyFacts walks body without entering nested function literals,
-// so a channel declared in an enclosing function is not local here.
+// so a channel declared in an enclosing function is not local here, or
+// constant calls such as unsafe.Sizeof(<-done), whose operands never run.
 func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 	aliases := localCopies(body, body, info)
 
@@ -1036,6 +1037,10 @@ func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 
 	ast.Inspect(body, func(node ast.Node) bool {
 		if _, isLit := node.(*ast.FuncLit); isLit {
+			return false
+		}
+
+		if call, isCall := node.(*ast.CallExpr); isCall && info.Types[call].Value != nil {
 			return false
 		}
 
@@ -1642,9 +1647,9 @@ func (bf *bareReceiveFacts) revisitsSelect(body *ast.BlockStmt, sel *ast.SelectS
 
 // revisitsWrite reports whether a loop in body, the body bf describes,
 // holding writtenAt and runsAt can go on from the write to another pass, where
-// the write runs ahead of the code at runsAt. When a statement list at any
-// depth in the innermost such loop holds a plain statement at runsAt above the
-// write, each pass runs that statement first.
+// the write runs ahead of runsAt. When a statement list at any depth in the
+// innermost such loop holds a plain statement at runsAt above the write, each
+// pass runs that statement first.
 func (bf *bareReceiveFacts) revisitsWrite(body *ast.BlockStmt, writtenAt, runsAt token.Pos) bool {
 	loops := slices.DeleteFunc(loopsIn(body, bf.info), func(loop *ast.BlockStmt) bool {
 		return !spans(loop, writtenAt) || !spans(loop, runsAt)
@@ -2854,13 +2859,18 @@ func reportBareReceives(pass *analysis.Pass, facts *bareReceiveFacts) {
 }
 
 // visibleAt returns the object result's name finds at pos: result itself,
-// another declaration that hides it, or nil where result's scope has ended,
-// which LookupParent reports by finding nothing. An unknown scope returns
-// result, so the plain advice stands.
+// another declaration that hides it, or nil where result is out of scope,
+// including past the end of its declaring scope, where the name can find an
+// outer declaration that cannot hide it. An unknown scope returns result, so
+// the plain advice stands.
 func visibleAt(pkg *types.Package, result types.Object, pos token.Pos) types.Object {
 	scope := pkg.Scope().Innermost(pos)
 	if scope == nil {
 		return result
+	}
+
+	if declared := result.Parent(); declared != nil && !declared.Contains(pos) {
+		return nil
 	}
 
 	_, found := scope.LookupParent(result.Name(), pos)
