@@ -5664,3 +5664,120 @@ func TestReportedWorkerSendsThroughPointer(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Flagged: p takes done's address in an assignment after its declaration, and
+// nothing writes p after the go statement, so *p denotes done when the worker
+// sends and the result sits unread while the test waits on held.
+func TestReportedWorkerSendsThroughAssignedPointer(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	var p *chan error
+	p = &done
+	go func() {
+		*p <- fetch(srv)
+	}()
+	<-held // want `receive both in one select`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: nothing writes through p, so taking spare's address leaves
+// spare alone, and saved holds the channel the go statement passed through p
+// when the test reads the result from saved before waiting on held.
+func TestPassesResultReadThroughCopyOfRepointedTarget(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	spare := make(chan error, resultSlots)
+	p := &done
+	p = &spare
+	go func(out chan<- error) {
+		out <- fetch(srv)
+	}(*p)
+	saved := spare
+	if err := <-saved; err != nil {
+		t.Fatal(err)
+	}
+	<-held
+}
+
+// Flagged: the write through p gives spare a new channel before saved copies
+// it, so saved holds that new channel and the result sits unread on the one
+// the go statement passed.
+func TestReportedCopyTakenAfterWriteThroughRepointedPointer(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	spare := make(chan error, resultSlots)
+	p := &done
+	p = &spare
+	go func(out chan<- error) {
+		out <- fetch(srv)
+	}(*p)
+	*p = make(chan error, resultSlots)
+	saved := spare
+	if err := <-saved; err != nil { // want `receive`
+		t.Fatal(err)
+	}
+	<-held // want `receive`
+}
+
+// Not flagged: p takes started's address in an assignment after its
+// declaration, and nothing writes p after the go statement, so the
+// goroutine's close through p fires started before anything can return.
+func TestPassesStartedClosedThroughAssignedPointer(t *testing.T) {
+	started := make(chan struct{})
+	var p *chan struct{}
+	p = &started
+	done := make(chan error, resultSlots)
+	go func() {
+		close(*p)
+		done <- serve()
+	}()
+	<-started
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the test points p at spare after the go statement, so the
+// goroutine's close through p can land on spare and leave started open.
+func TestReportedStartedClosedThroughPointerRepointedAfterLaunch(t *testing.T) {
+	started := make(chan struct{})
+	spare := make(chan struct{})
+	var p *chan struct{}
+	p = &started
+	done := make(chan error, resultSlots)
+	go func() {
+		close(*p)
+		done <- serve()
+	}()
+	p = &spare
+	<-started // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the next pass points p at spare before it points p at its own
+// started, so an earlier goroutine's close through p can land on spare.
+func TestReportedStartedClosedThroughPointerRepointedAheadEachPass(t *testing.T) {
+	spare := make(chan struct{})
+	var p *chan struct{}
+	for range 2 {
+		started := make(chan struct{})
+		p = &spare
+		p = &started
+		done := make(chan error, resultSlots)
+		go func() {
+			close(*p)
+			done <- serve()
+		}()
+		<-started // want `receive`
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+}

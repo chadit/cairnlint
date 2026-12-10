@@ -362,6 +362,8 @@ type repoint struct {
 	stmt            *ast.AssignStmt
 	list            ast.Node
 	limit           token.Pos
+	// lasting is set when no other write to pointer can run after stmt on any pass.
+	lasting bool
 }
 
 // heldAt reports whether pointer points at target at the given position. Like
@@ -455,8 +457,9 @@ type aliasScan struct {
 	pointees      map[types.Object]types.Object
 	pointerWrites map[types.Object][]token.Pos
 	escaped       map[types.Object]bool
-	declaredAddrs map[*ast.UnaryExpr]bool
+	pointerAddrs  map[*ast.UnaryExpr]bool
 	derefs        map[*ast.Ident]bool
+	assignedNames map[*ast.Ident]bool
 	stmtLists     map[ast.Stmt]ast.Node
 	zeroDecls     map[types.Object]ast.Node
 	writeAts      map[types.Object][]token.Pos
@@ -491,8 +494,9 @@ func localCopies(scope ast.Node, body *ast.BlockStmt, info *types.Info) localAli
 		pointees:      map[types.Object]types.Object{},
 		pointerWrites: map[types.Object][]token.Pos{},
 		escaped:       map[types.Object]bool{},
-		declaredAddrs: map[*ast.UnaryExpr]bool{},
+		pointerAddrs:  map[*ast.UnaryExpr]bool{},
 		derefs:        map[*ast.Ident]bool{},
+		assignedNames: map[*ast.Ident]bool{},
 		stmtLists:     map[ast.Stmt]ast.Node{},
 		zeroDecls:     map[types.Object]ast.Node{},
 	}
@@ -523,7 +527,7 @@ func (scan *aliasScan) visit(node ast.Node) bool {
 			scan.loops = append(scan.loops, aliasLoop{body: typed.Body, start: typed.Body.Pos()})
 		}
 	case *ast.UnaryExpr:
-		if typed.Op == token.AND && !scan.declaredAddrs[typed] {
+		if typed.Op == token.AND && !scan.pointerAddrs[typed] {
 			scan.markWritten(typed.X, token.NoPos)
 		}
 	case *ast.StarExpr:
@@ -531,10 +535,7 @@ func (scan *aliasScan) visit(node ast.Node) bool {
 			scan.derefs[ident] = true
 		}
 	case *ast.Ident:
-		// ast.Inspect visits a *p before its p, so derefs already holds it.
-		if pointer := scan.info.Uses[typed]; scan.pointees[pointer] != nil && !scan.derefs[typed] {
-			scan.escaped[pointer] = true
-		}
+		scan.noteEscape(typed)
 	}
 
 	scan.recordWrites(node)
@@ -553,12 +554,31 @@ func (scan *aliasScan) visit(node ast.Node) bool {
 	return true
 }
 
+// noteEscape marks the pointer ident names as escaped unless ident
+// dereferences it or is an assignment's target. ast.Inspect visits a *p before
+// its p, and an assignment before its targets, so derefs and assignedNames
+// already hold them. Writing p itself changes where p points, which aliases
+// learns from written.
+func (scan *aliasScan) noteEscape(ident *ast.Ident) {
+	if scan.derefs[ident] || scan.assignedNames[ident] {
+		return
+	}
+
+	if pointer := pointerVar(ident, scan.info); pointer != nil {
+		scan.escaped[pointer] = true
+	}
+}
+
 // recordWrites marks each variable node assigns as written, after starting
 // the copies node gives their init assignment.
 func (scan *aliasScan) recordWrites(node ast.Node) {
 	inits := scan.recordInits(node)
 
 	for _, target := range assignedExprs(node) {
+		if name, isName := ast.Unparen(target).(*ast.Ident); isName {
+			scan.assignedNames[name] = true
+		}
+
 		// An init assignment starts its copy, so the copy's limit is the next write.
 		if alias := scan.info.Uses[identOf(ast.Unparen(target))]; inits[alias] {
 			scan.written[alias] = true
@@ -687,7 +707,9 @@ func (scan *aliasScan) recordOutsideAssigns(node ast.Node) {
 }
 
 // recordRepoints records each plain assignment at node that points a pointer
-// variable declared in scope at a channel variable declared in scope.
+// variable declared in scope at a channel variable declared in scope. Its
+// address waits in pointerAddrs for aliases to learn whether anything writes
+// through the pointer.
 func (scan *aliasScan) recordRepoints(node ast.Node) {
 	assign := scan.placedAssign(node)
 	if assign == nil {
@@ -696,25 +718,26 @@ func (scan *aliasScan) recordRepoints(node ast.Node) {
 
 	for index, target := range assign.Lhs {
 		pointer := pointerVar(target, scan.info)
-		pointee := scan.addressedChannel(assign.Rhs[index])
+		addr, pointee := scan.addressedChannel(assign.Rhs[index])
 
 		if pointer == nil || !spans(scan.scope, pointer.Pos()) || pointee == nil {
 			continue
 		}
 
+		scan.pointerAddrs[addr] = true
 		scan.repoints = append(scan.repoints, repoint{pointer: pointer, target: pointee, stmt: assign, list: scan.stmtLists[assign]})
 	}
 }
 
-// addressedChannel returns the channel variable declared in scope whose
-// address expr takes, or nil.
-func (scan *aliasScan) addressedChannel(expr ast.Expr) types.Object {
+// addressedChannel returns the address expression expr is and the channel
+// variable declared in scope whose address it takes, or nil for that variable.
+func (scan *aliasScan) addressedChannel(expr ast.Expr) (*ast.UnaryExpr, types.Object) {
 	addr, isUnary := ast.Unparen(expr).(*ast.UnaryExpr)
 	if !isUnary || addr.Op != token.AND {
-		return nil
+		return nil, nil
 	}
 
-	return scan.bodyChannel(addr.X)
+	return addr, scan.bodyChannel(addr.X)
 }
 
 // writeEffect returns where a write at node takes effect, or token.NoPos
@@ -751,15 +774,16 @@ func (scan *aliasScan) markWritten(expr ast.Expr, effect token.Pos) {
 	scan.noteWrite(scan.info.Uses[ident], effect)
 }
 
-// markPointerWrite holds a write through a pointer declared as &x until
-// aliases knows whether every write through that pointer shows up in body.
+// markPointerWrite holds a write through a pointer until aliases knows which
+// variables the pointer reaches and whether every write through it shows up
+// in body.
 func (scan *aliasScan) markPointerWrite(star *ast.StarExpr, effect token.Pos) {
 	ident, isIdent := ast.Unparen(star.X).(*ast.Ident)
 	if !isIdent {
 		return
 	}
 
-	if pointer := scan.info.Uses[ident]; scan.pointees[pointer] != nil {
+	if pointer := scan.info.Uses[ident]; pointer != nil {
 		scan.pointerWrites[pointer] = append(scan.pointerWrites[pointer], effect)
 	}
 }
@@ -815,7 +839,7 @@ func (scan *aliasScan) recordAlias(target, value ast.Expr) {
 
 	if addr, isUnary := ast.Unparen(value).(*ast.UnaryExpr); isUnary && addr.Op == token.AND {
 		scan.pointees[alias] = scan.bodyChannel(addr.X)
-		scan.declaredAddrs[addr] = scan.pointees[alias] != nil
+		scan.pointerAddrs[addr] = scan.pointees[alias] != nil
 	}
 
 	if source := pointerVar(value, scan.info); source != nil {
@@ -844,16 +868,19 @@ func pointerVar(expr ast.Expr, info *types.Info) types.Object {
 
 // placePointerWrites counts the writes through pointer as writes to pointee
 // when pointer is only dereferenced and never changes, since body then shows
-// every write it makes. Otherwise a write can come from code body never sees.
+// every write it makes. A pointer that changes and that nothing writes
+// through only reads pointee, so it leaves pointee alone. Otherwise the scan
+// cannot place every write that reaches pointee.
 func (scan *aliasScan) placePointerWrites(pointer, pointee types.Object) {
-	if scan.escaped[pointer] || scan.written[pointer] {
+	switch {
+	case scan.escaped[pointer]:
 		scan.untracked[pointee] = true
-
-		return
-	}
-
-	for _, effect := range scan.pointerWrites[pointer] {
-		scan.noteWrite(pointee, effect)
+	case !scan.written[pointer]:
+		for _, effect := range scan.pointerWrites[pointer] {
+			scan.noteWrite(pointee, effect)
+		}
+	case len(scan.pointerWrites[pointer]) > 0:
+		scan.untracked[pointee] = true
 	}
 }
 
@@ -928,6 +955,10 @@ func (scan *aliasScan) aliases() localAliases {
 		}
 	}
 
+	for _, point := range scan.repoints {
+		scan.placePointerWrites(point.pointer, point.target)
+	}
+
 	for _, pair := range scan.pairs {
 		switch {
 		case scan.untracked[pair.alias] || scan.untracked[pair.source]:
@@ -977,8 +1008,28 @@ func (scan *aliasScan) placeRepoints(repoints map[types.Object][]repoint) {
 		}
 
 		point.limit = scan.repointLimit(point)
+		point.lasting = scan.lastsAfter(point)
 		repoints[point.pointer] = append(repoints[point.pointer], point)
 	}
+}
+
+// lastsAfter reports whether no write to point's pointer but point's own can
+// run after point's assignment. A write ahead of the assignment runs after it
+// on a later pass of a loop holding both, though the assignment runs again
+// before code after it in its list.
+func (scan *aliasScan) lastsAfter(point repoint) bool {
+	end := point.stmt.End()
+
+	return !slices.ContainsFunc(scan.writeAts[point.pointer], func(effect token.Pos) bool {
+		return effect > end || (effect < end && scan.shareLoop(effect, point.stmt.Pos()))
+	})
+}
+
+// shareLoop reports whether a pass of one loop can reach both positions.
+func (scan *aliasScan) shareLoop(first, second token.Pos) bool {
+	return slices.ContainsFunc(scan.loops, func(loop aliasLoop) bool {
+		return loop.holds(first) && loop.holds(second)
+	})
 }
 
 // repointLimit returns the first point after point's assignment where a later
@@ -1379,12 +1430,18 @@ func (bf *bareReceiveFacts) receivedVar(expr *ast.UnaryExpr, pos token.Pos) type
 // a receive through p then reach that variable's channel. Otherwise pointedVar
 // returns nil.
 func (bf *bareReceiveFacts) pointedVar(expr ast.Expr, pos token.Pos) types.Object {
-	star, isStar := unconvertChan(expr, bf.info).(*ast.StarExpr)
+	return bf.pointee(derefPointer(expr, bf.info), pos)
+}
+
+// derefPointer returns the variable p when expr is *p, looking through channel
+// conversions, or nil.
+func derefPointer(expr ast.Expr, info *types.Info) types.Object {
+	star, isStar := unconvertChan(expr, info).(*ast.StarExpr)
 	if !isStar {
 		return nil
 	}
 
-	return bf.pointee(bf.info.Uses[identOf(ast.Unparen(star.X))], pos)
+	return info.Uses[identOf(ast.Unparen(star.X))]
 }
 
 // recordGoroutine notes the channels a go statement's function literal sends
@@ -1518,7 +1575,7 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 			return
 		}
 
-		if named := bf.workerSentChan(node); named != nil {
+		if named := bf.workerSentChan(node, stmt.Pos()); named != nil {
 			sent := ownCopy(named, node.Pos())
 			fires, reachedResult := reached(sent, node.Pos())
 			result := bf.original(reachedResult, token.NoPos)
@@ -1529,9 +1586,9 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 			markFired(fires, node.Pos(), bound, tookArg(fires, sent, saved))
 		}
 
-		// The goroutine runs at a time the body cannot place, as workerSentChan
-		// notes, so a pointer it closes through must hold its target throughout.
-		closed := bf.closedVar(node, token.NoPos)
+		// The goroutine runs at a time the body cannot place, as workerChan
+		// notes, so a pointer it closes through must hold its target from launch on.
+		closed := bf.workerChan(closedArg(node, bf.info), stmt.Pos())
 
 		ownClosed := ownCopy(closed, node.Pos())
 		if ch, _ := reached(ownClosed, node.Pos()); ch != nil {
@@ -1544,15 +1601,41 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 
 // workerSentChan returns the channel variable a goroutine's send at node
 // sends on, following a tracked pointer as the body's own sends do, or nil.
-// The goroutine runs at a time the body cannot place, so the pointer has to
-// hold its target from its declaration on.
-func (bf *bareReceiveFacts) workerSentChan(node ast.Node) types.Object {
+// launch is the go statement that started the goroutine.
+func (bf *bareReceiveFacts) workerSentChan(node ast.Node, launch token.Pos) types.Object {
 	send, isSend := node.(*ast.SendStmt)
 	if !isSend {
 		return nil
 	}
 
-	return cmp.Or(sentChan(send, bf.info), bf.pointedVar(send.Chan, token.NoPos))
+	return bf.workerChan(send.Chan, launch)
+}
+
+// workerChan returns the channel variable expr names, looking through channel
+// conversions, or the one *p denotes from launch on, or nil. A goroutine
+// reads p at a time the body cannot place, so p has to keep its target from
+// the go statement at launch on.
+func (bf *bareReceiveFacts) workerChan(expr ast.Expr, launch token.Pos) types.Object {
+	if expr == nil {
+		return nil
+	}
+
+	if named, _ := identObject(unconvertChan(expr, bf.info), bf.info); named != nil {
+		return named
+	}
+
+	pointer := derefPointer(expr, bf.info)
+	if target := bf.pointee(pointer, token.NoPos); target != nil {
+		return target
+	}
+
+	for _, point := range bf.repoints[pointer] {
+		if point.lasting && point.heldAt(launch) {
+			return point.target
+		}
+	}
+
+	return nil
 }
 
 // capturedSave returns the variable from outside lit that alias, a save lit
@@ -3334,14 +3417,25 @@ func sentChan(node ast.Node, info *types.Info) types.Object {
 // since they change only the type, or the one a tracked pointer still points
 // at when it closes *p, as a send through p does.
 func (bf *bareReceiveFacts) closedVar(node ast.Node, pos token.Pos) types.Object {
-	call, isCall := node.(*ast.CallExpr)
-	if !isCall || len(call.Args) != 1 || !isBuiltinCall(call, bf.info, "close") {
+	arg := closedArg(node, bf.info)
+	if arg == nil {
 		return nil
 	}
 
-	named, _ := identObject(unconvertChan(call.Args[0], bf.info), bf.info)
+	named, _ := identObject(unconvertChan(arg, bf.info), bf.info)
 
-	return cmp.Or(named, bf.pointedVar(call.Args[0], pos))
+	return cmp.Or(named, bf.pointedVar(arg, pos))
+}
+
+// closedArg returns the channel node closes when it is a call to the builtin
+// close, or nil.
+func closedArg(node ast.Node, info *types.Info) ast.Expr {
+	call, isCall := node.(*ast.CallExpr)
+	if !isCall || len(call.Args) != 1 || !isBuiltinCall(call, info, "close") {
+		return nil
+	}
+
+	return call.Args[0]
 }
 
 // rangesOnceAtMost reports whether stmt ranges over an integer constant of one
