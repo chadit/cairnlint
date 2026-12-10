@@ -5761,8 +5761,10 @@ func TestReportedStartedClosedThroughPointerRepointedAfterLaunch(t *testing.T) {
 	}
 }
 
-// Flagged: the next pass points p at spare before it points p at its own
-// started, so an earlier goroutine's close through p can land on spare.
+// Flagged, though this loop cannot hang: the test waits on started before
+// the next pass points p at spare, but the check does not follow that wait,
+// so a write to p ahead of the assignment in the loop leaves the close
+// unresolved.
 func TestReportedStartedClosedThroughPointerRepointedAheadEachPass(t *testing.T) {
 	spare := make(chan struct{})
 	var p *chan struct{}
