@@ -349,6 +349,64 @@ func TestPassesResultSentThroughRepointedPointer(t *testing.T) {
 	<-held
 }
 
+// Flagged: p points at spare at the go statement, so the parameter takes
+// spare and the result sits unread while the test waits on held.
+func TestReportedResultSentThroughRepointedPointer(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	spare := make(chan error, resultSlots)
+	p := &done
+	p = &spare
+	go func(out chan<- error) {
+		out <- fetch(srv)
+	}(*p)
+	<-held // want `goroutine that sends on spare`
+	if err := <-spare; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the last repoint before the go statement points p at done,
+// and the test reads done before waiting.
+func TestPassesResultSentThroughPointerRepointedBack(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	spare := make(chan error, resultSlots)
+	p := &done
+	p = &spare
+	p = &done
+	go func(out chan<- error) {
+		out <- fetch(srv)
+	}(*p)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	<-held
+}
+
+// Flagged: each pass points p at spare before its go statement, and the
+// write at the end of the pass runs before the next pass repoints p.
+func TestReportedResultSentThroughPointerRepointedEachPass(t *testing.T) {
+	done := make(chan error, resultSlots)
+	spare := make(chan error, resultSlots)
+	var p *chan error
+	for range 2 {
+		held := make(chan struct{})
+		srv := newFakeServer(func() { close(held) })
+		p = &spare
+		go func(out chan<- error) {
+			out <- fetch(srv)
+		}(*p)
+		<-held // want `goroutine that sends on spare`
+		if err := <-spare; err != nil {
+			t.Fatal(err)
+		}
+		p = &done
+	}
+}
+
 // Not flagged: the goroutine closes started through its parameter before
 // anything can return.
 func TestPassesStartedClosedThroughParameter(t *testing.T) {

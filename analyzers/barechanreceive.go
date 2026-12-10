@@ -186,6 +186,7 @@ type bareReceiveFacts struct {
 	copies        map[types.Object]channelCopy
 	saves         map[types.Object]types.Object
 	pointers      map[types.Object]channelCopy
+	repoints      map[types.Object][]repoint
 	initSaves     map[types.Object]channelCopy
 	fired         []goroutineFire
 	selectRecv    map[*ast.UnaryExpr]bool
@@ -223,6 +224,7 @@ func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 		copies:        aliases.copies,
 		saves:         aliases.saves,
 		pointers:      aliases.pointers,
+		repoints:      aliases.repoints,
 		initSaves:     aliases.initSaves,
 		selectRecv:    map[*ast.UnaryExpr]bool{},
 		runsAt:        map[*ast.UnaryExpr]runPoint{},
@@ -302,11 +304,13 @@ func (bf *bareReceiveFacts) original(obj types.Object, at token.Pos) types.Objec
 // localAliases holds the channel variables body declares from other channel
 // variables in scope: copies, snapshots of reassigned sources in saves, and in
 // pointers each pointer declared as &x or as a copy of one, mapped to x up to
-// its first write.
+// its first write. repoints holds the later assignments that point a pointer
+// at another such variable.
 type localAliases struct {
 	copies   map[types.Object]channelCopy
 	saves    map[types.Object]types.Object
 	pointers map[types.Object]channelCopy
+	repoints map[types.Object][]repoint
 	// initSaves holds the copies an init assignment takes of a source written
 	// later. Go copies the channel reference when it assigns, so such an alias
 	// keeps that channel until its own next write.
@@ -347,6 +351,24 @@ func (assign outsideAssign) runsFirst(usedAt token.Pos, deferred *deferredCall) 
 // point and ends before it.
 func (assign outsideAssign) precedes(point token.Pos) bool {
 	return assign.list != nil && spans(assign.list, point) && assign.stmt.End() <= point
+}
+
+// repoint is a plain assignment, stmt, that points pointer, a pointer variable
+// the scope declares, at target, a channel variable the scope declares. list
+// is the block or case clause holding stmt directly. limit is the first point
+// after stmt where a later write to pointer can take effect, or token.NoPos.
+type repoint struct {
+	pointer, target types.Object
+	stmt            *ast.AssignStmt
+	list            ast.Node
+	limit           token.Pos
+}
+
+// heldAt reports whether pointer points at target at the given position. Like
+// outsideAssign.precedes, it needs stmt to sit in a statement list holding at,
+// so every path to at runs it, and no later write to pointer can come first.
+func (point repoint) heldAt(at token.Pos) bool {
+	return point.list != nil && spans(point.list, at) && point.stmt.End() <= at && (!point.limit.IsValid() || at < point.limit)
 }
 
 // heldSource returns the source a copy in found holds at position at when ahead, the
@@ -437,10 +459,12 @@ type aliasScan struct {
 	derefs        map[*ast.Ident]bool
 	stmtLists     map[ast.Stmt]ast.Node
 	zeroDecls     map[types.Object]ast.Node
+	writeAts      map[types.Object][]token.Pos
 	loops         []aliasLoop
 	pairs         []channelCopy
 	pointerPairs  []channelCopy
 	assigns       []outsideAssign
+	repoints      []repoint
 	literalEnd    token.Pos
 	backwardGoto  bool
 	hasGoto       bool
@@ -463,6 +487,7 @@ func localCopies(scope ast.Node, body *ast.BlockStmt, info *types.Info) localAli
 		written:       map[types.Object]bool{},
 		untracked:     map[types.Object]bool{},
 		limits:        map[types.Object]token.Pos{},
+		writeAts:      map[types.Object][]token.Pos{},
 		pointees:      map[types.Object]types.Object{},
 		pointerWrites: map[types.Object][]token.Pos{},
 		escaped:       map[types.Object]bool{},
@@ -514,6 +539,7 @@ func (scan *aliasScan) visit(node ast.Node) bool {
 
 	scan.recordWrites(node)
 	scan.recordOutsideAssigns(node)
+	scan.recordRepoints(node)
 
 	targets, values := assignedValues(node)
 	if len(targets) != len(values) {
@@ -600,8 +626,8 @@ func objectsOf(names []*ast.Ident, info *types.Info) []types.Object {
 // code in the list sees the copy hold its source. aliases drops these copies
 // when the scan finds a goto, which could skip the assignment.
 func (scan *aliasScan) recordInits(node ast.Node) map[types.Object]bool {
-	assign, isAssign := node.(*ast.AssignStmt)
-	if !isAssign || assign.Tok != token.ASSIGN || len(assign.Lhs) != len(assign.Rhs) || !scan.writeEffect(assign).IsValid() {
+	assign := scan.placedAssign(node)
+	if assign == nil {
 		return nil
 	}
 
@@ -623,13 +649,23 @@ func (scan *aliasScan) recordInits(node ast.Node) map[types.Object]bool {
 	return inits
 }
 
-// recordOutsideAssigns records each plain assignment at node that gives a
-// variable declared in scope the channel a variable from outside scope holds.
-// One inside a function literal runs at a time the scan cannot place, so it
-// is left out.
-func (scan *aliasScan) recordOutsideAssigns(node ast.Node) {
+// placedAssign returns node when it is a plain assignment giving each target
+// one value, or nil. One inside a function literal runs at a time the scan
+// cannot place, so it is left out too.
+func (scan *aliasScan) placedAssign(node ast.Node) *ast.AssignStmt {
 	assign, isAssign := node.(*ast.AssignStmt)
 	if !isAssign || assign.Tok != token.ASSIGN || len(assign.Lhs) != len(assign.Rhs) || !scan.writeEffect(assign).IsValid() {
+		return nil
+	}
+
+	return assign
+}
+
+// recordOutsideAssigns records each plain assignment at node that gives a
+// variable declared in scope the channel a variable from outside scope holds.
+func (scan *aliasScan) recordOutsideAssigns(node ast.Node) {
+	assign := scan.placedAssign(node)
+	if assign == nil {
 		return
 	}
 
@@ -648,6 +684,37 @@ func (scan *aliasScan) recordOutsideAssigns(node ast.Node) {
 
 		scan.assigns = append(scan.assigns, outsideAssign{alias: alias, source: source, stmt: assign, list: scan.stmtLists[assign]})
 	}
+}
+
+// recordRepoints records each plain assignment at node that points a pointer
+// variable declared in scope at a channel variable declared in scope.
+func (scan *aliasScan) recordRepoints(node ast.Node) {
+	assign := scan.placedAssign(node)
+	if assign == nil {
+		return
+	}
+
+	for index, target := range assign.Lhs {
+		pointer := pointerVar(target, scan.info)
+		pointee := scan.addressedChannel(assign.Rhs[index])
+
+		if pointer == nil || !spans(scan.scope, pointer.Pos()) || pointee == nil {
+			continue
+		}
+
+		scan.repoints = append(scan.repoints, repoint{pointer: pointer, target: pointee, stmt: assign, list: scan.stmtLists[assign]})
+	}
+}
+
+// addressedChannel returns the channel variable declared in scope whose
+// address expr takes, or nil.
+func (scan *aliasScan) addressedChannel(expr ast.Expr) types.Object {
+	addr, isUnary := ast.Unparen(expr).(*ast.UnaryExpr)
+	if !isUnary || addr.Op != token.AND {
+		return nil
+	}
+
+	return scan.bodyChannel(addr.X)
 }
 
 // writeEffect returns where a write at node takes effect, or token.NoPos
@@ -698,7 +765,8 @@ func (scan *aliasScan) markPointerWrite(star *ast.StarExpr, effect token.Pos) {
 }
 
 // noteWrite records a write to obj taking effect at effect, or marks obj
-// untracked when effect is token.NoPos.
+// untracked when effect is token.NoPos. writeAts keeps the effect as it is,
+// since repointLimit places a write against its loops apart from loopStart.
 func (scan *aliasScan) noteWrite(obj types.Object, effect token.Pos) {
 	scan.written[obj] = true
 
@@ -707,6 +775,8 @@ func (scan *aliasScan) noteWrite(obj types.Object, effect token.Pos) {
 
 		return
 	}
+
+	scan.writeAts[obj] = append(scan.writeAts[obj], effect)
 
 	limit := scan.loopStart(obj, effect)
 	if first, seen := scan.limits[obj]; !seen || limit < first {
@@ -847,6 +917,7 @@ func (scan *aliasScan) aliases() localAliases {
 		copies:    map[types.Object]channelCopy{},
 		saves:     map[types.Object]types.Object{},
 		pointers:  map[types.Object]channelCopy{},
+		repoints:  map[types.Object][]repoint{},
 		initSaves: map[types.Object]channelCopy{},
 		assigns:   map[types.Object][]outsideAssign{},
 	}
@@ -887,8 +958,67 @@ func (scan *aliasScan) aliases() localAliases {
 
 	scan.placePointerCopies(found.pointers)
 	scan.placeOutsideAssigns(found.assigns)
+	scan.placeRepoints(found.repoints)
 
 	return found
+}
+
+// placeRepoints keeps the repoints of each pointer every write to which the
+// scan can place, each limited by the pointer's next write. A goto can skip a
+// repoint, as it can an init assignment, so a scan that finds one keeps none.
+func (scan *aliasScan) placeRepoints(repoints map[types.Object][]repoint) {
+	if scan.hasGoto {
+		return
+	}
+
+	for _, point := range scan.repoints {
+		if scan.untracked[point.pointer] {
+			continue
+		}
+
+		point.limit = scan.repointLimit(point)
+		repoints[point.pointer] = append(repoints[point.pointer], point)
+	}
+}
+
+// repointLimit returns the first point after point's assignment where a later
+// write to its pointer can take effect, or token.NoPos. A write ending by the
+// assignment cannot run before a later point in its list without the
+// assignment running again.
+func (scan *aliasScan) repointLimit(point repoint) token.Pos {
+	var limit token.Pos
+
+	for _, effect := range scan.writeAts[point.pointer] {
+		if effect <= point.stmt.End() {
+			continue
+		}
+
+		if reached := scan.passStartOutside(effect, point.stmt); !limit.IsValid() || reached < limit {
+			limit = reached
+		}
+	}
+
+	return limit
+}
+
+// passStartOutside returns the start of the outermost loop holding effect but
+// not stmt, or effect when none does. A later pass of that loop can run the
+// write before a use after stmt, which loopStart misses because it ignores
+// stmt. loops lists outer loops first.
+func (scan *aliasScan) passStartOutside(effect token.Pos, stmt ast.Stmt) token.Pos {
+	for _, loop := range scan.loops {
+		if loop.holds(effect) && !loop.holds(stmt.Pos()) {
+			return loop.start
+		}
+	}
+
+	return effect
+}
+
+// holds reports whether a pass of loop can reach pos, which covers a for
+// loop's condition and post statement as well as its body.
+func (loop aliasLoop) holds(pos token.Pos) bool {
+	return loop.start <= pos && pos < loop.body.End()
 }
 
 // placeOutsideAssigns keeps the outside assignments to an alias every write
@@ -1111,15 +1241,22 @@ func (bf *bareReceiveFacts) writtenVar(target ast.Expr) types.Object {
 	return nil
 }
 
-// pointee returns the original target if the pointer still holds its address
-// at the given position. Otherwise it returns nil.
-func (bf *bareReceiveFacts) pointee(pointer types.Object, at token.Pos) types.Object {
-	target, isPointer := bf.pointers[pointer]
-	if !isPointer || !target.heldAt(at) {
-		return nil
+// pointee returns the variable pointer points at the given position: its
+// declared target while it still holds that address, or else the target of a
+// repoint held there. Otherwise it returns nil. An unknown position resolves
+// only the declared target, since no repoint holds there.
+func (bf *bareReceiveFacts) pointee(pointer types.Object, pos token.Pos) types.Object {
+	if target, isPointer := bf.pointers[pointer]; isPointer && target.heldAt(pos) {
+		return target.source
 	}
 
-	return target.source
+	for _, point := range bf.repoints[pointer] {
+		if point.heldAt(pos) {
+			return point.target
+		}
+	}
+
+	return nil
 }
 
 // recordMakes notes where an assignment or var declaration gives a variable a
@@ -1609,13 +1746,14 @@ func (bf *bareReceiveFacts) saveReaches(save, target types.Object, saveAt, from,
 // firedChan returns the channel fire reaches by until. A save the worker reads
 // between from and through reaches its source while the source keeps its
 // value from the take through until. A copy still holding its source at until
-// has held it since its declaration. A copy declared in a loop is new each
-// pass, so it resolves only when nothing writes it.
+// has held it since its declaration.
 func (bf *bareReceiveFacts) firedChan(fire goroutineFire, from, through, until token.Pos) types.Object {
 	if source, taken := bf.heldSave(fire.named, from, through); source != nil && bf.keepsValue(source, taken, until) {
 		return bf.original(source, until)
 	}
 
+	// A copy declared in a loop is new each pass, so it resolves only when
+	// nothing writes it.
 	if slices.ContainsFunc(bf.loopBodies, func(loop *ast.BlockStmt) bool { return spans(loop, fire.named.Pos()) }) {
 		return bf.original(fire.named, token.NoPos)
 	}

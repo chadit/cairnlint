@@ -194,9 +194,11 @@ func matchesAny(call *ast.CallExpr, info *types.Info, matchers []callMatcher) bo
 	return false
 }
 
-// isTestFile reports whether the position is inside a _test.go file.
+// isTestFile reports whether the position is inside a _test.go file. It reads
+// the file's real name, because go test picks files by that name and a //line
+// directive can give the position another file's name.
 func isTestFile(pass *analysis.Pass, pos ast.Node) bool {
-	return strings.HasSuffix(pass.Fset.Position(pos.Pos()).Filename, "_test.go")
+	return strings.HasSuffix(pass.Fset.PositionFor(pos.Pos(), false).Filename, "_test.go")
 }
 
 // isMockPath reports whether filename lives in a directory named `mocks`.
@@ -211,13 +213,7 @@ func isMockPath(filename string) bool {
 
 // hasTestFiles reports whether the pass contains any _test.go files.
 func hasTestFiles(pass *analysis.Pass) bool {
-	for _, file := range pass.Files {
-		if strings.HasSuffix(pass.Fset.Position(file.Pos()).Filename, "_test.go") {
-			return true
-		}
-	}
-
-	return false
+	return slices.ContainsFunc(pass.Files, func(file *ast.File) bool { return isTestFile(pass, file) })
 }
 
 // hasGoTestPrefix applies cmd/go's rule for the functions go test runs by
