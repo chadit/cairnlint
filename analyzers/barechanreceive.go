@@ -1557,10 +1557,8 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 
 	// A copy inside a called literal holds that literal's parameter, so the
 	// lookup resolves the copy first.
-	calledArg := func(channel types.Object, pos token.Pos) (ast.Expr, bool) {
-		arg, isCalled := called[ownCopy(channel, pos)]
-
-		return arg, isCalled
+	calledArg := func(channel types.Object, pos token.Pos) (ast.Expr, token.Pos, bool) {
+		return calledArgAt(called, ownCopy(channel, pos), pos, writeRunsFirst)
 	}
 
 	// markFired keeps fire, the send or close at pos, when pos comes before
@@ -1656,52 +1654,89 @@ func (bf *bareReceiveFacts) paramArgs(call *ast.CallExpr, lit *ast.FuncLit) map[
 	return args
 }
 
+// calledParam is the argument a call passes for one parameter of the function
+// literal it calls. Go evaluates the argument before the literal's body runs,
+// so evaluatedAt is the call's start, ahead of every write in that body.
+// addressedAt lists each &param in the body, from which other code can point
+// the parameter at another channel.
+type calledParam struct {
+	arg         ast.Expr
+	addressedAt []token.Pos
+	evaluatedAt token.Pos
+}
+
 // calledLiteralArgs maps each parameter of a function literal body calls
 // where it is written, under defer and go too, to the argument the call
 // passes, since Go assigns arguments to parameters at the call. A parameter
-// that body writes or takes the address of can hold another channel by the
-// time it is used, so it is left out.
-func (bf *bareReceiveFacts) calledLiteralArgs(body *ast.BlockStmt, writes map[types.Object][]token.Pos) map[types.Object]ast.Expr {
-	called := map[types.Object]ast.Expr{}
-	addressed := map[types.Object]bool{}
+// that body writes can hold another channel by the time it is used, so it is
+// left out.
+func (bf *bareReceiveFacts) calledLiteralArgs(body *ast.BlockStmt, writes map[types.Object][]token.Pos) map[types.Object]calledParam {
+	called := map[types.Object]calledParam{}
+	addressed := map[types.Object][]token.Pos{}
 
 	ast.Inspect(body, func(node ast.Node) bool {
 		switch typed := node.(type) {
 		case *ast.UnaryExpr:
 			if obj, isIdent := identObject(ast.Unparen(typed.X), bf.info); isIdent && typed.Op == token.AND {
-				addressed[obj] = true
+				addressed[obj] = append(addressed[obj], typed.Pos())
 			}
 		case *ast.CallExpr:
 			if lit, isLit := ast.Unparen(typed.Fun).(*ast.FuncLit); isLit {
-				maps.Copy(called, bf.paramArgs(typed, lit))
+				for param, arg := range bf.paramArgs(typed, lit) {
+					called[param] = calledParam{arg: arg, evaluatedAt: typed.Pos()}
+				}
 			}
 		}
 
 		return true
 	})
 
-	maps.DeleteFunc(called, func(param types.Object, _ ast.Expr) bool {
-		return len(writes[param]) > 0 || addressed[param]
+	maps.DeleteFunc(called, func(param types.Object, _ calledParam) bool {
+		return len(writes[param]) > 0
 	})
+
+	for param, passed := range called {
+		passed.addressedAt = addressed[param]
+		called[param] = passed
+	}
 
 	return called
 }
 
+// calledArgAt returns the argument a called literal passed for param and
+// where Go evaluates it. It gives none when runsFirst puts an &param ahead of
+// pos, on this pass or a later loop pass, since code handed that address can
+// point param at another channel first.
+func calledArgAt(called map[types.Object]calledParam, param types.Object, pos token.Pos, runsFirst func(writtenAt, firesAt token.Pos) (bool, bool)) (ast.Expr, token.Pos, bool) {
+	passed, isCalled := called[param]
+	addressedFirst := slices.ContainsFunc(passed.addressedAt, func(addressedAt token.Pos) bool {
+		samePass, laterPass := runsFirst(addressedAt, pos)
+
+		return samePass || laterPass
+	})
+
+	if !isCalled || addressedFirst {
+		return nil, token.NoPos, false
+	}
+
+	return passed.arg, passed.evaluatedAt, true
+}
+
 // throughCalledLiterals returns the channel variable expr at pos names, its
 // pointer hold, and where it stopped. While argOf gives the argument a literal
-// called where written passed for that variable, it moves there, since Go
-// assigns arguments to parameters at the call. That argument sits outside the
-// literal, so each step leaves for an enclosing literal and the walk ends.
-func (bf *bareReceiveFacts) throughCalledLiterals(expr ast.Expr, pos, launch token.Pos, argOf func(types.Object, token.Pos) (ast.Expr, bool)) (types.Object, pointerHold, token.Pos) {
+// called where written passed for that variable, it moves to that argument
+// where Go evaluates it. The argument sits outside the literal, so each step
+// leaves for an enclosing literal and the walk ends.
+func (bf *bareReceiveFacts) throughCalledLiterals(expr ast.Expr, pos, launch token.Pos, argOf func(types.Object, token.Pos) (ast.Expr, token.Pos, bool)) (types.Object, pointerHold, token.Pos) {
 	for {
 		named, held := bf.workerChan(expr, launch)
 
-		arg, isCalled := argOf(named, pos)
+		arg, evaluatedAt, isCalled := argOf(named, pos)
 		if !isCalled {
 			return named, held, pos
 		}
 
-		expr, pos = arg, arg.Pos()
+		expr, pos = arg, evaluatedAt
 	}
 }
 

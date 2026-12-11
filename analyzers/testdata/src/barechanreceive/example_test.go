@@ -6184,3 +6184,39 @@ func TestReportedHeldClosedAfterCalledLiteralParamAddressTaken(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Flagged: Go evaluates the argument p before the called literal's body runs,
+// so out holds done at the send even though the body sets p to nil first.
+func TestReportedWorkerSendsThroughCalledLiteralAfterArgCleared(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func(p chan<- error) {
+		func(out chan<- error) {
+			p = nil
+			out <- fetch(srv)
+		}(p)
+	}(done)
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the called literal closes held before replaceChan takes ch's
+// address, so the close reaches held whatever replaceChan does after it.
+func TestPassesHeldClosedBeforeCalledLiteralParamAddressTaken(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			close(ch)
+			replaceChan(&ch)
+		}(held)
+		done <- serve()
+	}()
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
