@@ -104,8 +104,8 @@ func startsLiteralGoroutine(body *ast.BlockStmt) bool {
 // implicit receive this is, or nil.
 type chanOp struct {
 	obj types.Object
-	// A captured send can use the same variable even when obj refers
-	// to the channel from which the variable was copied.
+	// named is the variable the receive names. A captured send can use it
+	// even when obj refers to the channel it was copied from.
 	named  types.Object
 	ranged *ast.BlockStmt
 	pos    token.Pos
@@ -930,7 +930,6 @@ func (scan *aliasScan) lastsAfter(point repoint) bool {
 	})
 }
 
-// shareLoop reports whether a pass of one loop can reach both positions.
 func (scan *aliasScan) shareLoop(first, second token.Pos) bool {
 	return slices.ContainsFunc(scan.loops, func(loop aliasLoop) bool {
 		return loop.holds(first) && loop.holds(second)
@@ -1042,9 +1041,9 @@ type bareReceiveFacts struct {
 	bodyFires  []chanFire
 }
 
-// collectBodyFacts walks body without entering nested function literals,
-// so a channel declared in an enclosing function is not local here, or
-// unevaluated calls such as unsafe.Sizeof(<-done), whose operands never run.
+// collectBodyFacts walks body without entering nested function literals or
+// unevaluated calls such as unsafe.Sizeof(<-done), whose operands never run,
+// so a channel declared in an enclosing function is not local here.
 func collectBodyFacts(body *ast.BlockStmt, info *types.Info) *bareReceiveFacts {
 	aliases := localCopies(body, body, info)
 
@@ -1170,8 +1169,8 @@ func (bf *bareReceiveFacts) recordLocal(node ast.Node) {
 	}
 }
 
-// recordBranch notes every branch, and apart from those each continue and
-// break, the branches that can cut a loop's pass short.
+// recordBranch notes every branch, and also lists each continue and break on
+// its own, since those are the branches that can cut a loop's pass short.
 func (bf *bareReceiveFacts) recordBranch(branch *ast.BranchStmt) {
 	bf.branches = append(bf.branches, branch)
 
@@ -1556,8 +1555,16 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 		return cmp.Or(savedArg(channel, pos), bf.capturedSave(lit, held, pos, writesAhead), assigned, bf.original(held, token.NoPos))
 	}
 
-	// markFired keeps fire, the send or close at pos, when no return that can
-	// end the literal comes before bound.
+	// A copy inside a called literal holds that literal's parameter, so the
+	// lookup resolves the copy first.
+	calledArg := func(channel types.Object, pos token.Pos) (ast.Expr, bool) {
+		arg, isCalled := called[ownCopy(channel, pos)]
+
+		return arg, isCalled
+	}
+
+	// markFired keeps fire, the send or close at pos, when pos comes before
+	// bound, the first return that can end the literal.
 	markFired := func(fire goroutineFire, pos, bound token.Pos) {
 		if pos < bound {
 			bf.fired = append(bf.fired, fire)
@@ -1570,12 +1577,12 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 			return
 		}
 
-		if named, held := bf.workerSentChan(node, stmt.Pos()); named != nil {
-			sent := ownCopy(named, node.Pos())
-			fires, reachedResult := reached(sent, node.Pos())
+		if named, held, sentAt := bf.throughCalledLiterals(sentArg(node), node.Pos(), stmt.Pos(), calledArg); named != nil {
+			sent := ownCopy(named, sentAt)
+			fires, reachedResult := reached(sent, sentAt)
 			result := bf.original(reachedResult, token.NoPos)
 			started.sends = append(started.sends, workerSend{obj: result, held: held})
-			saved := savedArg(named, node.Pos())
+			saved := savedArg(named, sentAt)
 			// A save's channel came through a parameter even though reached sees none.
 			started.bound[result] = started.bound[result] || tookArg(reachedResult, sent, saved)
 			markFired(goroutineFire{named: fires, launch: stmt, held: held, viaArg: tookArg(fires, sent, saved)}, node.Pos(), bound)
@@ -1584,8 +1591,7 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 		// The goroutine runs at a time the body cannot place, as workerChan
 		// notes, so a close through a pointer a later write can repoint counts
 		// only where closedHeld still holds.
-		closedExpr, closedAt := bf.throughCalledLiterals(closedArg(node, bf.info), node.Pos(), called)
-		closed, closedHeld := bf.workerChan(closedExpr, stmt.Pos())
+		closed, closedHeld, closedAt := bf.throughCalledLiterals(closedArg(node, bf.info), node.Pos(), stmt.Pos(), calledArg)
 
 		ownClosed := ownCopy(closed, closedAt)
 		if ch, _ := reached(ownClosed, closedAt); ch != nil {
@@ -1617,8 +1623,8 @@ func (bf *bareReceiveFacts) passedArgs(stmt *ast.GoStmt, lit *ast.FuncLit) map[t
 
 // paramArgs maps each fixed parameter of lit to the argument call passes for
 // it. A variadic parameter collects its arguments into a new slice, so it gets
-// none. A call that spreads a multi-value result passes fewer arguments than
-// parameters, so paramArgs returns nil for it.
+// none. A call that spreads a multi-value result has no argument expression
+// per parameter, so paramArgs returns nil for it.
 func (bf *bareReceiveFacts) paramArgs(call *ast.CallExpr, lit *ast.FuncLit) map[types.Object]ast.Expr {
 	sig, isSig := bf.info.TypeOf(lit).(*types.Signature)
 	if !isSig {
@@ -1636,6 +1642,12 @@ func (bf *bareReceiveFacts) paramArgs(call *ast.CallExpr, lit *ast.FuncLit) map[
 		return nil
 	}
 
+	if len(call.Args) == 1 {
+		if _, spreads := bf.info.TypeOf(call.Args[0]).(*types.Tuple); spreads {
+			return nil
+		}
+	}
+
 	args := make(map[types.Object]ast.Expr, fixed)
 	for index, arg := range call.Args[:fixed] {
 		args[params.At(index)] = arg
@@ -1644,50 +1656,52 @@ func (bf *bareReceiveFacts) paramArgs(call *ast.CallExpr, lit *ast.FuncLit) map[
 	return args
 }
 
-// calledLiteralArgs maps the parameters of each function literal body calls
-// where it is written to the argument the call passes, under defer and go as
-// well, since Go evaluates the arguments and assigns them to the parameters
-// at the call in each case. A parameter with a write in writes can hold
-// another channel by the time it is used, so it is left out.
+// calledLiteralArgs maps each parameter of a function literal body calls
+// where it is written, under defer and go too, to the argument the call
+// passes, since Go assigns arguments to parameters at the call. A parameter
+// that body writes or takes the address of can hold another channel by the
+// time it is used, so it is left out.
 func (bf *bareReceiveFacts) calledLiteralArgs(body *ast.BlockStmt, writes map[types.Object][]token.Pos) map[types.Object]ast.Expr {
 	called := map[types.Object]ast.Expr{}
+	addressed := map[types.Object]bool{}
 
 	ast.Inspect(body, func(node ast.Node) bool {
-		call, isCall := node.(*ast.CallExpr)
-		if !isCall {
-			return true
-		}
-
-		if lit, isLit := ast.Unparen(call.Fun).(*ast.FuncLit); isLit {
-			maps.Copy(called, bf.paramArgs(call, lit))
+		switch typed := node.(type) {
+		case *ast.UnaryExpr:
+			if obj, isIdent := identObject(ast.Unparen(typed.X), bf.info); isIdent && typed.Op == token.AND {
+				addressed[obj] = true
+			}
+		case *ast.CallExpr:
+			if lit, isLit := ast.Unparen(typed.Fun).(*ast.FuncLit); isLit {
+				maps.Copy(called, bf.paramArgs(typed, lit))
+			}
 		}
 
 		return true
 	})
 
 	maps.DeleteFunc(called, func(param types.Object, _ ast.Expr) bool {
-		return len(writes[param]) > 0
+		return len(writes[param]) > 0 || addressed[param]
 	})
 
 	return called
 }
 
-// throughCalledLiterals follows closed, while it names a parameter in called
-// from calledLiteralArgs, out to the argument the call passed, since that
-// parameter holds the channel the argument held at the call. It returns the
-// outermost expression and the position where it was evaluated, pos when
-// closed names no such parameter. Each step moves out of a literal, so the
-// walk ends.
-func (bf *bareReceiveFacts) throughCalledLiterals(closed ast.Expr, pos token.Pos, called map[types.Object]ast.Expr) (ast.Expr, token.Pos) {
+// throughCalledLiterals returns the channel variable expr at pos names, its
+// pointer hold, and where it stopped. While argOf gives the argument a literal
+// called where written passed for that variable, it moves there, since Go
+// assigns arguments to parameters at the call. That argument sits outside the
+// literal, so each step leaves for an enclosing literal and the walk ends.
+func (bf *bareReceiveFacts) throughCalledLiterals(expr ast.Expr, pos, launch token.Pos, argOf func(types.Object, token.Pos) (ast.Expr, bool)) (types.Object, pointerHold, token.Pos) {
 	for {
-		param, _ := identObject(unconvertChan(closed, bf.info), bf.info)
+		named, held := bf.workerChan(expr, launch)
 
-		arg, isCalled := called[param]
+		arg, isCalled := argOf(named, pos)
 		if !isCalled {
-			return closed, pos
+			return named, held, pos
 		}
 
-		closed, pos = arg, arg.Pos()
+		expr, pos = arg, arg.Pos()
 	}
 }
 
@@ -1762,19 +1776,6 @@ func (bf *bareReceiveFacts) revisitsWrite(body *ast.BlockStmt, writtenAt, runsAt
 	return slices.ContainsFunc(loops, func(loop *ast.BlockStmt) bool {
 		return !bf.leavesAfter(loop, writtenAt)
 	})
-}
-
-// workerSentChan returns the channel variable a goroutine's send at node
-// sends on, following a tracked pointer as the body's own sends do, with the
-// address workerChan returns, or nil. launch is the go statement that started
-// the goroutine.
-func (bf *bareReceiveFacts) workerSentChan(node ast.Node, launch token.Pos) (types.Object, pointerHold) {
-	send, isSend := node.(*ast.SendStmt)
-	if !isSend {
-		return nil, nil
-	}
-
-	return bf.workerChan(send.Chan, launch)
 }
 
 // workerChan returns the channel variable expr names, looking through channel
@@ -2868,8 +2869,8 @@ func (bf *bareReceiveFacts) exitsEndless(stmt *ast.SelectStmt, exit *ast.BranchS
 
 // branchedBody returns the body of the statement whose current pass branch
 // cuts short: the labeled statement for a continue or break with a label, or
-// else the innermost loop holding a continue. A break with no label ends only
-// the select or switch holding it, so it returns nil.
+// else the innermost loop holding a continue. A break with no label returns
+// nil, since breakTarget resolves it to the innermost loop, switch, or select.
 func (bf *bareReceiveFacts) branchedBody(branch *ast.BranchStmt) *ast.BlockStmt {
 	if branch.Label != nil && (branch.Tok == token.CONTINUE || branch.Tok == token.BREAK) {
 		return bf.labeledBodies[bf.info.Uses[branch.Label]]
@@ -3015,12 +3016,13 @@ func zeroVars(stmt ast.Stmt, info *types.Info) []types.Object {
 	return vars
 }
 
-// objectsOf returns the variables names declare, skipping a blank name.
+// objectsOf returns the variables names declare. It skips a blank name, which
+// info.Defs still records an object for though no code can refer to it.
 func objectsOf(names []*ast.Ident, info *types.Info) []types.Object {
 	var vars []types.Object
 
 	for _, name := range names {
-		if obj := info.Defs[name]; obj != nil {
+		if obj := info.Defs[name]; obj != nil && name.Name != "_" {
 			vars = append(vars, obj)
 		}
 	}
@@ -3028,7 +3030,8 @@ func objectsOf(names []*ast.Ident, info *types.Info) []types.Object {
 	return vars
 }
 
-// pointerVar returns the pointer variable expr names, or nil.
+// pointerVar returns the pointer variable expr refers to, or nil. It reads
+// info.Uses, so an identifier that declares the pointer gives nil.
 func pointerVar(expr ast.Expr, info *types.Info) types.Object {
 	ident, isIdent := ast.Unparen(expr).(*ast.Ident)
 	if !isIdent {
@@ -3244,10 +3247,10 @@ func termCovers(wide, narrow *types.Term) bool {
 	return !narrow.Tilde() && types.Identical(wide.Type(), narrow.Type())
 }
 
-// anyChan approves every channel, for callers that only need typ to hold one.
+// anyChan approves every channel, for onlyChannels callers that only need typ
+// to hold a channel.
 func anyChan(*types.Chan) bool { return true }
 
-// permitsReceive approves a channel the holder can receive from.
 func permitsReceive(ch *types.Chan) bool { return ch.Dir() != types.SendOnly }
 
 // forPassStart skips the init statement because it runs only on entry.
@@ -3358,8 +3361,6 @@ func breakableBody(node ast.Node) *ast.BlockStmt {
 	return nil
 }
 
-// otherCaseColons returns the colon of each case of stmt except the one at
-// picked.
 func otherCaseColons(stmt *ast.SelectStmt, picked int) []token.Pos {
 	var colons []token.Pos
 
@@ -3388,7 +3389,6 @@ func pickedCase(stmt *ast.SelectStmt, pos token.Pos) int {
 	})
 }
 
-// spans reports whether pos falls inside node's source range.
 func spans(node ast.Node, pos token.Pos) bool {
 	return node.Pos() <= pos && pos < node.End()
 }
@@ -3840,8 +3840,15 @@ func sentChan(node ast.Node, info *types.Info) types.Object {
 	return obj
 }
 
-// closedArg returns the channel node closes when it is a call to the builtin
-// close, or nil.
+func sentArg(node ast.Node) ast.Expr {
+	send, isSend := node.(*ast.SendStmt)
+	if !isSend {
+		return nil
+	}
+
+	return send.Chan
+}
+
 func closedArg(node ast.Node, info *types.Info) ast.Expr {
 	call, isCall := node.(*ast.CallExpr)
 	if !isCall || len(call.Args) != 1 || !isBuiltinCall(call, info, "close") {
@@ -3935,7 +3942,6 @@ func constantWith(expr ast.Expr, values map[types.Object]constant.Value, info *t
 	return nil
 }
 
-// isComparison reports whether op compares two operands to give a bool.
 func isComparison(op token.Token) bool {
 	return slices.Contains([]token.Token{token.EQL, token.NEQ, token.LSS, token.LEQ, token.GTR, token.GEQ}, op)
 }

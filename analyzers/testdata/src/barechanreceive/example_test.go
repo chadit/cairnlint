@@ -6133,3 +6133,54 @@ func TestPassesStartedClosedThroughCalledLiteral(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Flagged: the called literal's out holds done, so the worker's send lands on
+// done, and fetch can fail before the server closes held.
+func TestReportedWorkerSendsThroughCalledLiteral(t *testing.T) {
+	held := make(chan struct{})
+	srv := newFakeServer(func() { close(held) })
+	done := make(chan error, resultSlots)
+	go func() {
+		func(out chan<- error) { out <- fetch(srv) }(done)
+	}()
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: c copies ch, which holds started, so the called literal closes
+// started before anything can return.
+func TestPassesStartedClosedThroughCopyInCalledLiteral(t *testing.T) {
+	started := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan<- struct{}) {
+			c := ch
+			close(c)
+		}(started)
+		done <- serve()
+	}()
+	<-started
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: replaceChan points ch at a new channel through its address, so the
+// close reaches that channel and never held.
+func TestReportedHeldClosedAfterCalledLiteralParamAddressTaken(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			replaceChan(&ch)
+			close(ch)
+		}(held)
+		done <- serve()
+	}()
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
