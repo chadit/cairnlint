@@ -99,19 +99,20 @@ func startsLiteralGoroutine(body *ast.BlockStmt) bool {
 
 // chanOp is a receive, written at pos, from a channel an identifier names. at
 // is where it runs, which differs from pos in a select case's communication, a
-// for loop's post statement, or a channel range. seq orders receives sharing
-// one at. bare marks one outside select cases. ranged is the range body whose
-// implicit receive this is, or nil.
+// for loop's post statement, or a channel range.
 type chanOp struct {
 	obj types.Object
 	// named is the variable the receive names. A captured send can use it
 	// even when obj refers to the channel it was copied from.
-	named  types.Object
+	named types.Object
+	// ranged is the range body whose implicit receive this is, or nil.
 	ranged *ast.BlockStmt
 	pos    token.Pos
 	at     token.Pos
-	seq    int
-	bare   bool
+	// seq orders receives sharing one at.
+	seq int
+	// bare marks a receive that is not a select case's own receive.
+	bare bool
 }
 
 // runsBefore reports whether op runs before other, using seq to order the
@@ -1279,7 +1280,7 @@ func (bf *bareReceiveFacts) writtenVar(target ast.Expr) types.Object {
 	return nil
 }
 
-// pointee returns the variable pointer points at the given position: its
+// pointee returns the variable pointer points to at the given position: its
 // declared target while it still holds that address, or else the target of a
 // repoint held there. Otherwise it returns nil. An unknown position resolves
 // only the declared target, since no repoint holds there.
@@ -1376,8 +1377,8 @@ func (bf *bareReceiveFacts) moveReceives(node ast.Node, at token.Pos, seq int) i
 }
 
 // recordReceive adds a receive expression that names its channel by
-// identifier, at the point moveReceives gave it when it sits in a select case
-// or a for loop's post statement.
+// identifier, at the point moveReceives gave it when it sits in a select
+// case's communication or a for loop's post statement.
 func (bf *bareReceiveFacts) recordReceive(expr *ast.UnaryExpr) {
 	point, moved := bf.runsAt[expr]
 	if !moved {
@@ -1414,8 +1415,8 @@ func (bf *bareReceiveFacts) receivedVar(expr *ast.UnaryExpr, pos token.Pos) type
 	return bf.pointedVar(expr.X, pos)
 }
 
-// pointedVar returns the channel variable a tracked pointer still points at
-// pos when expr is *p, since *p denotes the variable p points to. A send and
+// pointedVar returns the channel variable a tracked pointer still points to
+// at pos when expr is *p, since *p denotes the variable p points to. A send and
 // a receive through p then reach that variable's channel. Otherwise pointedVar
 // returns nil.
 func (bf *bareReceiveFacts) pointedVar(expr ast.Expr, pos token.Pos) types.Object {
@@ -1453,6 +1454,7 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	called := bf.calledLiteralArgs(lit.Body, writes)
 	own := localCopies(lit, lit.Body, bf.info)
 	deferred := deferredBodies(lit.Body)
+	children := launchedLiterals(lit.Body)
 	selects := selectsIn(lit.Body)
 	selectExits := selectBreaks(lit.Body, bf.info)
 	// The test body's facts skip function literals, so a loop in this literal
@@ -1558,7 +1560,9 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	// A copy inside a called literal holds that literal's parameter, so the
 	// lookup resolves the copy first.
 	calledArg := func(channel types.Object, pos token.Pos) (ast.Expr, token.Pos, bool) {
-		return calledArgAt(called, ownCopy(channel, pos), pos, writeRunsFirst)
+		return calledArgAt(called, ownCopy(channel, pos), pos, func(addressedAt, usedAt token.Pos) bool {
+			return addressRunsFirst(children, addressedAt, usedAt, writeRunsFirst)
+		})
 	}
 
 	// markFired keeps fire, the send or close at pos, when pos comes before
@@ -1657,8 +1661,8 @@ func (bf *bareReceiveFacts) paramArgs(call *ast.CallExpr, lit *ast.FuncLit) map[
 // calledParam is the argument a call passes for one parameter of the function
 // literal it calls. Go evaluates the argument before the literal's body runs,
 // so evaluatedAt is the call's start, ahead of every write in that body.
-// addressedAt lists each &param in the body, from which other code can point
-// the parameter at another channel.
+// addressedAt lists where each &param in the body takes effect, letting other
+// code point the parameter at another channel.
 type calledParam struct {
 	arg         ast.Expr
 	addressedAt []token.Pos
@@ -1673,17 +1677,28 @@ type calledParam struct {
 func (bf *bareReceiveFacts) calledLiteralArgs(body *ast.BlockStmt, writes map[types.Object][]token.Pos) map[types.Object]calledParam {
 	called := map[types.Object]calledParam{}
 	addressed := map[types.Object][]token.Pos{}
+	// Go assigns an &param passed straight to a called literal before that
+	// body runs, so it takes effect at the body start, and a deferred body
+	// start sorts at its function's return. ast.Inspect reaches the call
+	// before its arguments, so this is filled before the UnaryExpr case reads it.
+	bodyStarts := map[*ast.UnaryExpr]token.Pos{}
 
 	ast.Inspect(body, func(node ast.Node) bool {
 		switch typed := node.(type) {
 		case *ast.UnaryExpr:
 			if obj, isIdent := identObject(ast.Unparen(typed.X), bf.info); isIdent && typed.Op == token.AND {
-				addressed[obj] = append(addressed[obj], typed.Pos())
+				addressed[obj] = append(addressed[obj], cmp.Or(bodyStarts[typed], typed.Pos()))
 			}
 		case *ast.CallExpr:
 			if lit, isLit := ast.Unparen(typed.Fun).(*ast.FuncLit); isLit {
 				for param, arg := range bf.paramArgs(typed, lit) {
 					called[param] = calledParam{arg: arg, evaluatedAt: typed.Pos()}
+				}
+
+				for _, arg := range typed.Args {
+					if unary, isUnary := ast.Unparen(arg).(*ast.UnaryExpr); isUnary {
+						bodyStarts[unary] = lit.Body.Pos()
+					}
 				}
 			}
 		}
@@ -1704,15 +1719,13 @@ func (bf *bareReceiveFacts) calledLiteralArgs(body *ast.BlockStmt, writes map[ty
 }
 
 // calledArgAt returns the argument a called literal passed for param and
-// where Go evaluates it. It gives none when runsFirst puts an &param ahead of
-// pos, on this pass or a later loop pass, since code handed that address can
-// point param at another channel first.
-func calledArgAt(called map[types.Object]calledParam, param types.Object, pos token.Pos, runsFirst func(writtenAt, firesAt token.Pos) (bool, bool)) (ast.Expr, token.Pos, bool) {
+// where Go evaluates it. It gives none when runsFirst says an &param can take
+// effect before pos, since code handed that address can point param at
+// another channel first.
+func calledArgAt(called map[types.Object]calledParam, param types.Object, pos token.Pos, runsFirst func(addressedAt, usedAt token.Pos) bool) (ast.Expr, token.Pos, bool) {
 	passed, isCalled := called[param]
 	addressedFirst := slices.ContainsFunc(passed.addressedAt, func(addressedAt token.Pos) bool {
-		samePass, laterPass := runsFirst(addressedAt, pos)
-
-		return samePass || laterPass
+		return runsFirst(addressedAt, pos)
 	})
 
 	if !isCalled || addressedFirst {
@@ -3475,6 +3488,55 @@ func deferredBodies(body *ast.BlockStmt) []deferredCall {
 	})
 
 	return calls
+}
+
+// launchedLiteral is the body of a function literal a go statement calls and
+// launchAt, where that go statement starts it.
+type launchedLiteral struct {
+	body     *ast.BlockStmt
+	launchAt token.Pos
+}
+
+// launchedLiterals returns each function literal a go statement in body
+// calls, nested function literals included.
+func launchedLiterals(body *ast.BlockStmt) []launchedLiteral {
+	var launched []launchedLiteral
+
+	ast.Inspect(body, func(node ast.Node) bool {
+		goStmt, isGo := node.(*ast.GoStmt)
+		if !isGo {
+			return true
+		}
+
+		if lit, isLit := ast.Unparen(goStmt.Call.Fun).(*ast.FuncLit); isLit {
+			launched = append(launched, launchedLiteral{body: lit.Body, launchAt: goStmt.Pos()})
+		}
+
+		return true
+	})
+
+	return launched
+}
+
+// addressRunsFirst reports whether an address taken at addressedAt can
+// redirect a parameter before a use at usedAt, on this pass or a later loop
+// pass. A child goroutine runs alongside its parent, so a use inside one of
+// children can follow an address the parent takes after launching it,
+// whatever the source order.
+func addressRunsFirst(children []launchedLiteral, addressedAt, usedAt token.Pos, runsFirst func(writtenAt, firesAt token.Pos) (bool, bool)) bool {
+	launchedFirst := func(child launchedLiteral) bool {
+		if !spans(child.body, usedAt) || spans(child.body, addressedAt) {
+			return false
+		}
+
+		samePass, laterPass := runsFirst(child.launchAt, addressedAt)
+
+		return samePass || laterPass
+	}
+
+	samePass, laterPass := runsFirst(addressedAt, usedAt)
+
+	return samePass || laterPass || slices.ContainsFunc(children, launchedFirst)
 }
 
 // deferredAhead reports whether pos sits in a literal that the function

@@ -253,6 +253,12 @@ flag barechanreceive/example_test.go:6176 chandirection
 flag barechanreceive/example_test.go:6182 barechanreceive
 flag barechanreceive/example_test.go:6200 barechanreceive
 flag barechanreceive/example_test.go:6212 chandirection
+flag barechanreceive/example_test.go:6231 chandirection
+flag barechanreceive/example_test.go:6239 barechanreceive
+flag barechanreceive/example_test.go:6251 chandirection
+flag barechanreceive/example_test.go:6272 chandirection
+flag barechanreceive/example_test.go:6282 barechanreceive
+flag barechanreceive/example_test.go:6294 chandirection
 flag barechanreceive/example_test.go:654 barechanreceive
 flag barechanreceive/example_test.go:674 barechanreceive
 flag barechanreceive/example_test.go:706 barechanreceive

@@ -6220,3 +6220,87 @@ func TestPassesHeldClosedBeforeCalledLiteralParamAddressTaken(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Flagged: Go hands &ch to the inner literal before its body runs, so
+// replaceChan points ch at a new channel ahead of the close even though &ch
+// is written after the body.
+func TestReportedHeldClosedAfterParamAddressPassedToCalledLiteral(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			func(p *chan error) {
+				replaceChan(p)
+				close(ch)
+			}(&ch)
+		}(held)
+		done <- serve()
+	}()
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the deferred literal runs replaceChan only as its function
+// returns, after the close reaches held.
+func TestPassesHeldClosedBeforeDeferredLiteralTakesParamAddress(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			defer func(p *chan error) {
+				replaceChan(p)
+			}(&ch)
+			close(ch)
+		}(held)
+		done <- serve()
+	}()
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the child closes ch only after ready closes, and replaceChan points
+// ch at a new channel before that, so the close never reaches held.
+func TestReportedHeldClosedInChildAfterParentTakesParamAddress(t *testing.T) {
+	held := make(chan error)
+	ready := make(chan struct{})
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			go func() {
+				<-ready
+				close(ch)
+			}()
+			replaceChan(&ch)
+			close(ready)
+		}(held)
+		done <- serve()
+	}()
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the child closes ch before it takes ch's address itself, and
+// nothing outside the child takes it, so the close reaches held.
+func TestPassesHeldClosedInChildBeforeItTakesParamAddress(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			go func() {
+				close(ch)
+				replaceChan(&ch)
+			}()
+		}(held)
+		done <- serve()
+	}()
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
