@@ -3679,9 +3679,10 @@ func (scan *waitScan) childWaits(goStmt *ast.GoStmt, rest []ast.Stmt) []childWai
 }
 
 // waitedUntil returns the first point from after up to end that code can
-// reach without the receive ending at after. A goto from before after skips
-// the receive, and a goto from that landing or past it carries the skip back
-// to its own label, so the landing moves back until no goto reaches earlier.
+// reach without running the statement ending at after. A goto from before
+// after skips that statement, and a goto from that landing or past it carries
+// the skip back to its own label, so the landing moves back until no goto
+// reaches earlier.
 func (scan *waitScan) waitedUntil(after, end token.Pos) token.Pos {
 	until := end
 
@@ -3828,8 +3829,8 @@ func (scan *waitScan) deferredFire(deferStmt *ast.DeferStmt, holder *ast.BlockSt
 
 // followsInCall reports whether every call of holder that reaches later has
 // run deferStmt first and will not run it again. A loop or goto outside
-// holder makes a new call, so it changes neither. A goto from above deferStmt
-// landing between them skips it, and a loop or goto in holder back to
+// holder makes a new call, so it changes neither. Gotos that reach later
+// without passing deferStmt skip it, and a loop or goto in holder back to
 // deferStmt from later repeats it.
 func (scan *waitScan) followsInCall(holder *ast.BlockStmt, deferStmt *ast.DeferStmt, later token.Pos) bool {
 	first := deferStmt.Pos()
@@ -3837,28 +3838,32 @@ func (scan *waitScan) followsInCall(holder *ast.BlockStmt, deferStmt *ast.DeferS
 	inLoop := slices.ContainsFunc(scan.loops, func(loop *ast.BlockStmt) bool {
 		return spans(holder, loop.Pos()) && spans(loop, first) && spans(loop, later)
 	})
-	jumps := slices.ContainsFunc(scan.jumps, func(jump gotoJump) bool {
-		skips := jump.at < first && first < jump.label && jump.label <= later
-		repeats := spans(holder, jump.at) && jump.label <= first && first < jump.at
-
-		return skips || repeats
+	repeats := slices.ContainsFunc(scan.jumps, func(jump gotoJump) bool {
+		return spans(holder, jump.at) && jump.label <= first && first < jump.at
 	})
+	until := scan.waitedUntil(deferStmt.End(), listEnd(holder, first))
 
-	return deferStmt.End() <= later && later < listEnd(holder, first) && !inLoop && !jumps
+	return deferStmt.End() <= later && later < until && !inLoop && !repeats
 }
 
 // listEnd returns the end of the innermost statement list in holder with a
-// statement holding pos.
+// statement holding pos. A block standing as a statement of its own adds no
+// branch, since code entering it runs through it into the statements after
+// it, so its list is passed over for the one holding it.
 func listEnd(holder *ast.BlockStmt, pos token.Pos) token.Pos {
 	end := holder.End()
 
-	ast.Inspect(holder, func(node ast.Node) bool {
+	ast.PreorderStack(holder, nil, func(node ast.Node, stack []ast.Node) bool {
+		if _, isBlock := node.(*ast.BlockStmt); isBlock && len(stack) > 0 && stmtList(stack[len(stack)-1]) != nil {
+			return spans(node, pos)
+		}
+
 		list := stmtList(node)
 		if len(list) > 0 && list[0].Pos() <= pos && pos < list[len(list)-1].End() {
 			end = list[len(list)-1].End()
 		}
 
-		return node != nil && spans(node, pos)
+		return spans(node, pos)
 	})
 
 	return end

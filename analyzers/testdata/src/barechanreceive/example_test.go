@@ -6491,6 +6491,32 @@ func TestPassesHeldClosedInLaterDeferredLiteralBeforeParentWaitEnds(t *testing.T
 	}
 }
 
+// Not flagged: the child defers the close of finished inside a block of its
+// own, which ends no call, so the literal that closes ch is still deferred
+// later in the same call and Go runs it first.
+func TestPassesHeldClosedInLaterDeferredLiteralAfterBlockWithClose(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			finished := make(chan struct{})
+			go func() {
+				{
+					defer close(finished)
+				}
+				defer func() { close(ch) }()
+			}()
+			<-finished
+			replaceChan(&ch)
+		}(held)
+		done <- serve()
+	}()
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Flagged: the child defers the literal that closes ch before it defers the
 // close of finished, so Go closes finished first and replaceChan can point ch
 // at a new channel ahead of the close.
@@ -6867,6 +6893,46 @@ func TestReportedHeldClosedInLiteralDeferredAfterGotoSkipsClose(t *testing.T) {
 						if pass == 1 {
 							defer func() { close(ch) }()
 						}
+					}()
+				}
+			}()
+			<-finished
+			replaceChan(&ch)
+			close(replaced)
+		}(held)
+		done <- serve()
+	}()
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: on the second call the first goto jumps past both defers and the
+// second jumps back between them, so that call defers only the literal that
+// closes ch, after replaceChan points ch at a new channel.
+func TestReportedHeldClosedInLiteralDeferredAfterGotoDetourSkipsClose(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			finished := make(chan struct{})
+			replaced := make(chan struct{})
+			go func() {
+				for pass := range 2 {
+					func() {
+						if pass == 1 {
+							<-replaced
+							goto detour
+						}
+						defer close(finished)
+					skip:
+						if pass == 1 {
+							defer func() { close(ch) }()
+						}
+						return
+					detour:
+						goto skip
 					}()
 				}
 			}()
