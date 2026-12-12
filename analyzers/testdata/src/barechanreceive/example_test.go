@@ -6809,3 +6809,75 @@ func TestPassesHeldClosedInChildBeforeParentWaitsOnConvertedChannel(t *testing.T
 // finishSignal is a channel type of its own, so a fixture can convert a new
 // channel to it.
 type finishSignal chan struct{}
+
+// Flagged: the close of finished and the literal that closes ch sit in
+// separate branches, so the first call closes finished and only the second
+// call defers the literal, after replaceChan points ch at a new channel.
+func TestReportedHeldClosedInLiteralDeferredOnBranchOfLaterCall(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			finished := make(chan struct{})
+			replaced := make(chan struct{})
+			go func() {
+				for pass := range 2 {
+					func() {
+						if pass == 0 {
+							defer close(finished)
+						}
+						if pass == 1 {
+							<-replaced
+							defer func() { close(ch) }()
+						}
+					}()
+				}
+			}()
+			<-finished
+			replaceChan(&ch)
+			close(replaced)
+		}(held)
+		done <- serve()
+	}()
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: on the second call the goto skips the close of finished, so that
+// call defers only the literal that closes ch, after replaceChan points ch at
+// a new channel.
+func TestReportedHeldClosedInLiteralDeferredAfterGotoSkipsClose(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			finished := make(chan struct{})
+			replaced := make(chan struct{})
+			go func() {
+				for pass := range 2 {
+					func() {
+						if pass == 1 {
+							<-replaced
+							goto skip
+						}
+						defer close(finished)
+					skip:
+						if pass == 1 {
+							defer func() { close(ch) }()
+						}
+					}()
+				}
+			}()
+			<-finished
+			replaceChan(&ch)
+			close(replaced)
+		}(held)
+		done <- serve()
+	}()
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

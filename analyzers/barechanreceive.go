@@ -3579,8 +3579,8 @@ type childWait struct {
 // childFire is where a child closes or sends on a channel its parent waits
 // on. Go runs a close the child defers directly as the deferring function
 // returns, so at is that function's closing brace, and ahead lists the
-// literals that function defers after the close on every path, which Go runs
-// first.
+// literals that function defers after the close in the same call, which Go
+// runs first.
 type childFire struct {
 	ahead []*ast.BlockStmt
 	at    token.Pos
@@ -3811,14 +3811,14 @@ func (scan *waitScan) firesIn(child *ast.BlockStmt) map[*ast.Ident]childFire {
 }
 
 // deferredFire places a close deferStmt calls directly, which Go runs as
-// holder, the body of the function deferring it, returns. Go runs deferred
-// calls last first, so the literals holder defers after the close on every
-// path, which registeredInOrder checks, run ahead of it.
+// holder, the body of the function deferring it, returns. Go runs one call's
+// deferred calls last first, so a literal deferred after the close in the same
+// call, which followsInCall checks, runs ahead of it.
 func (scan *waitScan) deferredFire(deferStmt *ast.DeferStmt, holder *ast.BlockStmt) childFire {
 	fire := childFire{at: holder.Rbrace}
 
 	for _, call := range scan.deferred {
-		if call.runAt == holder.End() && call.body.Pos() > deferStmt.Pos() && scan.registeredInOrder(holder, deferStmt.Pos(), call.body.Pos()) {
+		if call.runAt == holder.End() && scan.followsInCall(holder, deferStmt, call.body.Pos()) {
 			fire.ahead = append(fire.ahead, call.body)
 		}
 	}
@@ -3826,19 +3826,42 @@ func (scan *waitScan) deferredFire(deferStmt *ast.DeferStmt, holder *ast.BlockSt
 	return fire
 }
 
-// registeredInOrder reports whether no loop or goto in holder can run code at
-// later, after first in the source, and then come back to first. Go runs
-// holder's deferred calls when holder returns, so a loop or goto outside holder
-// registers them in source order again.
-func (scan *waitScan) registeredInOrder(holder *ast.BlockStmt, first, later token.Pos) bool {
+// followsInCall reports whether every call of holder that reaches later has
+// run deferStmt first and will not run it again. A loop or goto outside
+// holder makes a new call, so it changes neither. A goto from above deferStmt
+// landing between them skips it, and a loop or goto in holder back to
+// deferStmt from later repeats it.
+func (scan *waitScan) followsInCall(holder *ast.BlockStmt, deferStmt *ast.DeferStmt, later token.Pos) bool {
+	first := deferStmt.Pos()
+
 	inLoop := slices.ContainsFunc(scan.loops, func(loop *ast.BlockStmt) bool {
 		return spans(holder, loop.Pos()) && spans(loop, first) && spans(loop, later)
 	})
-	jumpsBack := slices.ContainsFunc(scan.jumps, func(jump gotoJump) bool {
-		return spans(holder, jump.at) && jump.label <= first && first < jump.at
+	jumps := slices.ContainsFunc(scan.jumps, func(jump gotoJump) bool {
+		skips := jump.at < first && first < jump.label && jump.label <= later
+		repeats := spans(holder, jump.at) && jump.label <= first && first < jump.at
+
+		return skips || repeats
 	})
 
-	return !inLoop && !jumpsBack
+	return deferStmt.End() <= later && later < listEnd(holder, first) && !inLoop && !jumps
+}
+
+// listEnd returns the end of the innermost statement list in holder with a
+// statement holding pos.
+func listEnd(holder *ast.BlockStmt, pos token.Pos) token.Pos {
+	end := holder.End()
+
+	ast.Inspect(holder, func(node ast.Node) bool {
+		list := stmtList(node)
+		if len(list) > 0 && list[0].Pos() <= pos && pos < list[len(list)-1].End() {
+			end = list[len(list)-1].End()
+		}
+
+		return node != nil && spans(node, pos)
+	})
+
+	return end
 }
 
 // fireOperand returns the identifier node closes or sends on, when node is a
