@@ -3847,15 +3847,18 @@ func (scan *waitScan) followsInCall(holder *ast.BlockStmt, deferStmt *ast.DeferS
 }
 
 // listEnd returns the end of the innermost statement list in holder with a
-// statement holding pos. A block standing as a statement of its own adds no
-// branch, since code entering it runs through it into the statements after
-// it, so its list is passed over for the one holding it.
+// statement holding pos. A block standing as a statement of its own, labeled
+// or not, adds no branch, since code entering it runs through it into the
+// statements after it, so its list is passed over for the one holding it.
 func listEnd(holder *ast.BlockStmt, pos token.Pos) token.Pos {
 	end := holder.End()
 
 	ast.PreorderStack(holder, nil, func(node ast.Node, stack []ast.Node) bool {
-		if _, isBlock := node.(*ast.BlockStmt); isBlock && len(stack) > 0 && stmtList(stack[len(stack)-1]) != nil {
-			return spans(node, pos)
+		if _, isBlock := node.(*ast.BlockStmt); isBlock && len(stack) > 0 {
+			parent := stack[len(stack)-1]
+			if _, labeled := parent.(*ast.LabeledStmt); labeled || stmtList(parent) != nil {
+				return spans(node, pos)
+			}
 		}
 
 		list := stmtList(node)

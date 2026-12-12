@@ -6517,6 +6517,34 @@ func TestPassesHeldClosedInLaterDeferredLiteralAfterBlockWithClose(t *testing.T)
 	}
 }
 
+// Not flagged: a label on the block holding the close of finished adds no
+// branch the goto above it does not already take, so the literal that closes
+// ch is still deferred later in the same call and Go runs it first.
+func TestPassesHeldClosedInLaterDeferredLiteralAfterLabeledBlockWithClose(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			finished := make(chan struct{})
+			go func() {
+				goto register
+			register:
+				{
+					defer close(finished)
+				}
+				defer func() { close(ch) }()
+			}()
+			<-finished
+			replaceChan(&ch)
+		}(held)
+		done <- serve()
+	}()
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Flagged: the child defers the literal that closes ch before it defers the
 // close of finished, so Go closes finished first and replaceChan can point ch
 // at a new channel ahead of the close.
