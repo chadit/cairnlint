@@ -6719,6 +6719,70 @@ func TestPassesHeldClosedInLiteralDeferredInLoopAfterDeferredClose(t *testing.T)
 	}
 }
 
+// Not flagged: the loop holds both defers, but they sit in a literal called
+// on one pass, and Go runs that literal's deferred calls when it returns, so
+// the literal that closes ch still runs ahead of the close of finished.
+func TestPassesHeldClosedInLiteralDeferredInCalledLiteralInLoop(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			finished := make(chan struct{})
+			go func() {
+				for pass := range 2 {
+					if pass == 1 {
+						func() {
+							defer close(finished)
+							defer func() { close(ch) }()
+						}()
+					}
+				}
+			}()
+			<-finished
+			replaceChan(&ch)
+		}(held)
+		done <- serve()
+	}()
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the goto jumps back over both defers, but they sit in a
+// literal called on one run, so the literal that closes ch still runs ahead
+// of the close of finished.
+func TestPassesHeldClosedInLiteralDeferredInCalledLiteralBeforeGoto(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			finished := make(chan struct{})
+			go func() {
+				var pass int
+			again:
+				if pass == 1 {
+					func() {
+						defer close(finished)
+						defer func() { close(ch) }()
+					}()
+				}
+				if pass == 0 {
+					pass++
+					goto again
+				}
+			}()
+			<-finished
+			replaceChan(&ch)
+		}(held)
+		done <- serve()
+	}()
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Not flagged: converting the new channel to finishSignal changes only its
 // type, so the parent still waits for the child to close ch first.
 func TestPassesHeldClosedInChildBeforeParentWaitsOnConvertedChannel(t *testing.T) {

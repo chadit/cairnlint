@@ -3818,7 +3818,7 @@ func (scan *waitScan) deferredFire(deferStmt *ast.DeferStmt, holder *ast.BlockSt
 	fire := childFire{at: holder.Rbrace}
 
 	for _, call := range scan.deferred {
-		if call.runAt == holder.End() && call.body.Pos() > deferStmt.Pos() && scan.registeredInOrder(deferStmt.Pos(), call.body.Pos()) {
+		if call.runAt == holder.End() && call.body.Pos() > deferStmt.Pos() && scan.registeredInOrder(holder, deferStmt.Pos(), call.body.Pos()) {
 			fire.ahead = append(fire.ahead, call.body)
 		}
 	}
@@ -3826,15 +3826,16 @@ func (scan *waitScan) deferredFire(deferStmt *ast.DeferStmt, holder *ast.BlockSt
 	return fire
 }
 
-// registeredInOrder reports whether no path runs code at later, which sits
-// after first in the source, and then comes back to first. Only a loop holding
-// both, or a goto from past first to a label at or above it, can do that.
-func (scan *waitScan) registeredInOrder(first, later token.Pos) bool {
+// registeredInOrder reports whether no loop or goto in holder can run code at
+// later, after first in the source, and then come back to first. Go runs
+// holder's deferred calls when holder returns, so a loop or goto outside holder
+// registers them in source order again.
+func (scan *waitScan) registeredInOrder(holder *ast.BlockStmt, first, later token.Pos) bool {
 	inLoop := slices.ContainsFunc(scan.loops, func(loop *ast.BlockStmt) bool {
-		return spans(loop, first) && spans(loop, later)
+		return spans(holder, loop.Pos()) && spans(loop, first) && spans(loop, later)
 	})
 	jumpsBack := slices.ContainsFunc(scan.jumps, func(jump gotoJump) bool {
-		return jump.label <= first && first < jump.at
+		return spans(holder, jump.at) && jump.label <= first && first < jump.at
 	})
 
 	return !inLoop && !jumpsBack

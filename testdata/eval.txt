@@ -289,8 +289,10 @@ flag barechanreceive/example_test.go:6670 chandirection
 flag barechanreceive/example_test.go:6689 barechanreceive
 flag barechanreceive/example_test.go:6701 chandirection
 flag barechanreceive/example_test.go:6707 deferinloop
-flag barechanreceive/example_test.go:6728 chandirection
+flag barechanreceive/example_test.go:6729 chandirection
 flag barechanreceive/example_test.go:674 barechanreceive
+flag barechanreceive/example_test.go:6759 chandirection
+flag barechanreceive/example_test.go:6792 chandirection
 flag barechanreceive/example_test.go:706 barechanreceive
 flag barechanreceive/example_test.go:726 barechanreceive
 flag barechanreceive/example_test.go:784 barechanreceive
