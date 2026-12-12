@@ -3155,11 +3155,11 @@ func chanVar(expr ast.Expr, info *types.Info) types.Object {
 	return source
 }
 
-// unconvertChan strips parentheses and conversions to a channel type from expr.
-// The spec says a conversion between channel types changes only the type, so
-// (<-chan error)(done) still holds the channel done holds. A type parameter
-// whose constraint's type set holds only channel types counts, so C(done) does
-// too, including when that set is the intersection of several unions.
+// unconvertChan strips parentheses and conversions to a channel type from
+// expr. The spec says such a conversion changes only the type, so
+// (<-chan error)(done) still holds done's channel and a converted make still
+// makes a new one. A type parameter whose constraint's type set holds only
+// channel types counts too, even one built by intersecting several unions.
 func unconvertChan(expr ast.Expr, info *types.Info) ast.Expr {
 	for {
 		call, isCall := ast.Unparen(expr).(*ast.CallExpr)
@@ -3579,7 +3579,8 @@ type childWait struct {
 // childFire is where a child closes or sends on a channel its parent waits
 // on. Go runs a close the child defers directly as the deferring function
 // returns, so at is that function's closing brace, and ahead lists the
-// literals that function defers after the close, which Go runs first.
+// literals that function defers after the close on every path, which Go runs
+// first.
 type childFire struct {
 	ahead []*ast.BlockStmt
 	at    token.Pos
@@ -3599,7 +3600,7 @@ type gotoJump struct {
 func launchedLiterals(body *ast.BlockStmt, deferred []deferredCall, info *types.Info) []launchedLiteral {
 	var launched []launchedLiteral
 
-	scan := waitScan{body: body, info: info, deferred: deferred, jumps: gotoJumps(body, info)}
+	scan := waitScan{body: body, info: info, deferred: deferred, jumps: gotoJumps(body, info), loops: loopsIn(body, info)}
 	waits := map[*ast.GoStmt][]childWait{}
 
 	ast.Inspect(body, func(node ast.Node) bool {
@@ -3641,19 +3642,21 @@ func gotoJumps(body *ast.BlockStmt, info *types.Info) []gotoJump {
 }
 
 // waitScan looks for child waits in body, the function literal
-// launchedLiterals searches, with the literals body defers and its gotos.
+// launchedLiterals searches, with the literals body defers, its gotos, and its
+// loops.
 type waitScan struct {
 	body     *ast.BlockStmt
 	info     *types.Info
 	deferred []deferredCall
 	jumps    []gotoJump
+	loops    []*ast.BlockStmt
 }
 
 // childWaits returns the waits among rest, the statements after goStmt in its
 // list, on channels only goStmt's literal closes or sends on. A channel the
 // literal never fires on, such as one time.After returns, can end the wait
 // before the literal runs, so it gives no wait.
-func (scan waitScan) childWaits(goStmt *ast.GoStmt, rest []ast.Stmt) []childWait {
+func (scan *waitScan) childWaits(goStmt *ast.GoStmt, rest []ast.Stmt) []childWait {
 	lit, isLit := ast.Unparen(goStmt.Call.Fun).(*ast.FuncLit)
 	if !isLit {
 		return nil
@@ -3679,7 +3682,7 @@ func (scan waitScan) childWaits(goStmt *ast.GoStmt, rest []ast.Stmt) []childWait
 // reach without the receive ending at after. A goto from before after skips
 // the receive, and a goto from that landing or past it carries the skip back
 // to its own label, so the landing moves back until no goto reaches earlier.
-func (scan waitScan) waitedUntil(after, end token.Pos) token.Pos {
+func (scan *waitScan) waitedUntil(after, end token.Pos) token.Pos {
 	until := end
 
 	for {
@@ -3694,7 +3697,7 @@ func (scan waitScan) waitedUntil(after, end token.Pos) token.Pos {
 
 // landing returns the first label from after up to until that a goto before
 // after or from until on jumps to, or until when there is none.
-func (scan waitScan) landing(after, until token.Pos) token.Pos {
+func (scan *waitScan) landing(after, until token.Pos) token.Pos {
 	first := until
 
 	for _, jump := range scan.jumps {
@@ -3711,7 +3714,7 @@ func (scan waitScan) landing(after, until token.Pos) token.Pos {
 // elsewhere can already be closed or hold a value, so body must declare the
 // variable with make, which also shows every reference: an alias,
 // reassignment, or other receive or fire rules the wait out.
-func (scan waitScan) childFires(child *ast.BlockStmt, receive *ast.UnaryExpr) ([]childFire, bool) {
+func (scan *waitScan) childFires(child *ast.BlockStmt, receive *ast.UnaryExpr) ([]childFire, bool) {
 	operand := ast.Unparen(receive.X)
 
 	waited, isIdent := identObject(operand, scan.info)
@@ -3754,7 +3757,7 @@ func (scan waitScan) childFires(child *ast.BlockStmt, receive *ast.UnaryExpr) ([
 // makes reports whether node gives waited a new channel from make. Any later
 // write to waited is a reference childFires rejects, so this only has to
 // recognize the declaration.
-func (scan waitScan) makes(node ast.Node, waited types.Object) bool {
+func (scan *waitScan) makes(node ast.Node, waited types.Object) bool {
 	targets, values := assignedValues(node)
 	if len(targets) != len(values) {
 		return false
@@ -3762,7 +3765,7 @@ func (scan waitScan) makes(node ast.Node, waited types.Object) bool {
 
 	for index, target := range targets {
 		obj, _ := identObject(target, scan.info)
-		call, isCall := ast.Unparen(values[index]).(*ast.CallExpr)
+		call, isCall := unconvertChan(values[index], scan.info).(*ast.CallExpr)
 
 		if obj == waited && isCall && isBuiltinCall(call, scan.info, "make") {
 			return true
@@ -3776,7 +3779,7 @@ func (scan waitScan) makes(node ast.Node, waited types.Object) bool {
 // that fire runs. ast.Inspect reaches a function literal before the defer
 // statements in it and a defer statement before its call, so the deferring
 // function and the deferred placement are both recorded before a lookup.
-func (scan waitScan) firesIn(child *ast.BlockStmt) map[*ast.Ident]childFire {
+func (scan *waitScan) firesIn(child *ast.BlockStmt) map[*ast.Ident]childFire {
 	fireAt := map[*ast.Ident]childFire{}
 	funcBodies := []*ast.BlockStmt{child}
 	deferredAt := map[ast.Node]childFire{}
@@ -3809,17 +3812,32 @@ func (scan waitScan) firesIn(child *ast.BlockStmt) map[*ast.Ident]childFire {
 
 // deferredFire places a close deferStmt calls directly, which Go runs as
 // holder, the body of the function deferring it, returns. Go runs deferred
-// calls last first, so the literals holder defers later run ahead of it.
-func (scan waitScan) deferredFire(deferStmt *ast.DeferStmt, holder *ast.BlockStmt) childFire {
+// calls last first, so the literals holder defers after the close on every
+// path, which registeredInOrder checks, run ahead of it.
+func (scan *waitScan) deferredFire(deferStmt *ast.DeferStmt, holder *ast.BlockStmt) childFire {
 	fire := childFire{at: holder.Rbrace}
 
 	for _, call := range scan.deferred {
-		if call.runAt == holder.End() && call.body.Pos() > deferStmt.Pos() {
+		if call.runAt == holder.End() && call.body.Pos() > deferStmt.Pos() && scan.registeredInOrder(deferStmt.Pos(), call.body.Pos()) {
 			fire.ahead = append(fire.ahead, call.body)
 		}
 	}
 
 	return fire
+}
+
+// registeredInOrder reports whether no path runs code at later, which sits
+// after first in the source, and then comes back to first. Only a loop holding
+// both, or a goto from past first to a label at or above it, can do that.
+func (scan *waitScan) registeredInOrder(first, later token.Pos) bool {
+	inLoop := slices.ContainsFunc(scan.loops, func(loop *ast.BlockStmt) bool {
+		return spans(loop, first) && spans(loop, later)
+	})
+	jumpsBack := slices.ContainsFunc(scan.jumps, func(jump gotoJump) bool {
+		return jump.label <= first && first < jump.at
+	})
+
+	return !inLoop && !jumpsBack
 }
 
 // fireOperand returns the identifier node closes or sends on, when node is a
@@ -3860,10 +3878,13 @@ func addressRunsFirst(children []launchedLiteral, addressedAt, usedAt token.Pos,
 			return false
 		}
 
-		// A use in a literal the child stores or passes can run after the fire
-		// the parent waits for, so that wait gives it no exemption.
 		samePass, laterPass := runsFirst(child.launchAt, addressedAt)
-		if samePass && !inStoredLiteral(child.body, usedAt) && slices.ContainsFunc(child.waits, waitedOn) {
+
+		// A use in a literal the child stores or passes, or in a goroutine the
+		// child starts, can run after the fire the parent waits for, so that
+		// wait gives it no exemption.
+		ownUse := !inStoredLiteral(child.body, usedAt) && !startedBy(children, child, usedAt)
+		if samePass && ownUse && slices.ContainsFunc(child.waits, waitedOn) {
 			return false
 		}
 
@@ -3873,6 +3894,15 @@ func addressRunsFirst(children []launchedLiteral, addressedAt, usedAt token.Pos,
 	samePass, laterPass := runsFirst(addressedAt, usedAt)
 
 	return samePass || laterPass || slices.ContainsFunc(children, launchedFirst)
+}
+
+// startedBy reports whether pos sits in a goroutine that child, one of
+// children, starts itself. That goroutine runs on its own schedule, so it can
+// still be waiting after every fire in child's own code.
+func startedBy(children []launchedLiteral, child launchedLiteral, pos token.Pos) bool {
+	return slices.ContainsFunc(children, func(nested launchedLiteral) bool {
+		return nested.body != child.body && spans(child.body, nested.launchAt) && spans(nested.body, pos)
+	})
 }
 
 // deferredAhead reports whether pos sits in a literal that the function
