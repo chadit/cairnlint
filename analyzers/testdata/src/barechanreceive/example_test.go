@@ -6418,3 +6418,153 @@ func TestReportedHeldClosedInPassedLiteralAfterCalledLiteralTakesParamAddress(t 
 		t.Fatal(err)
 	}
 }
+
+// Flagged: finished copies a channel that already holds a value, so the
+// parent's wait can end before the child closes ch, and replaceChan can point
+// ch at a new channel ahead of the close.
+func TestReportedHeldClosedInChildAfterParentWaitsOnFilledCopy(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			filled := make(chan struct{}, 1)
+			filled <- struct{}{}
+			finished := filled
+			go func() {
+				close(ch)
+				finished <- struct{}{}
+			}()
+			<-finished
+			replaceChan(&ch)
+		}(held)
+		done <- serve()
+	}()
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the child closes ch before it returns and runs its deferred
+// close of finished, so replaceChan runs after the close reaches held.
+func TestPassesHeldClosedInChildBeforeDeferredCloseEndsParentWait(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				close(ch)
+			}()
+			<-finished
+			replaceChan(&ch)
+		}(held)
+		done <- serve()
+	}()
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the child defers the literal that closes ch after it defers
+// the close of finished, so Go runs that literal first.
+func TestPassesHeldClosedInLaterDeferredLiteralBeforeParentWaitEnds(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				defer func() { close(ch) }()
+			}()
+			<-finished
+			replaceChan(&ch)
+		}(held)
+		done <- serve()
+	}()
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the child defers the literal that closes ch before it defers the
+// close of finished, so Go closes finished first and replaceChan can point ch
+// at a new channel ahead of the close.
+func TestReportedHeldClosedInEarlierDeferredLiteralAfterParentWaitEnds(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			finished := make(chan struct{})
+			go func() {
+				defer func() { close(ch) }()
+				defer close(finished)
+			}()
+			<-finished
+			replaceChan(&ch)
+		}(held)
+		done <- serve()
+	}()
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the goto skips the parent's wait on finished, so replaceChan can
+// point ch at a new channel before the child closes it.
+func TestReportedHeldClosedInChildAfterGotoSkipsParentWait(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			finished := make(chan struct{})
+			go func() {
+				close(ch)
+				close(finished)
+			}()
+			if handshake() != nil {
+				goto redirect
+			}
+			<-finished
+		redirect:
+			replaceChan(&ch)
+		}(held)
+		done <- serve()
+	}()
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the goto jumps past replaceChan as well as the wait, so every
+// path that reaches replaceChan waits on finished first.
+func TestPassesHeldClosedInChildWhenGotoSkipsParamAddress(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			finished := make(chan struct{})
+			go func() {
+				close(ch)
+				close(finished)
+			}()
+			if handshake() != nil {
+				goto end
+			}
+			<-finished
+			replaceChan(&ch)
+		end:
+		}(held)
+		done <- serve()
+	}()
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

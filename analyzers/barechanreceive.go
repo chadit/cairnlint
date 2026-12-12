@@ -61,7 +61,7 @@ func runBareChanReceive(pass *analysis.Pass) (any, error) {
 			return false
 		}
 
-		// Only a goroutine the body starts from a literal can leave a receive
+		// Only a goroutine the body starts from a literal can leave its result
 		// unread, and building the facts costs time quadratic in the loops.
 		if body := funcBody(node); body != nil && startsLiteralGoroutine(body) {
 			reportBareReceives(pass, collectBodyFacts(body, pass.TypesInfo))
@@ -1345,7 +1345,7 @@ func (bf *bareReceiveFacts) recordSelect(stmt *ast.SelectStmt) {
 			continue
 		}
 
-		if recv := commReceive(comm.Comm); recv != nil {
+		if recv := stmtReceive(comm.Comm); recv != nil {
 			bf.selectRecv[recv] = true
 		}
 
@@ -1377,8 +1377,9 @@ func (bf *bareReceiveFacts) moveReceives(node ast.Node, at token.Pos, seq int) i
 }
 
 // recordReceive adds a receive expression that names its channel by
-// identifier, at the point moveReceives gave it when it sits in a select
-// case's communication or a for loop's post statement.
+// identifier, or one through a tracked pointer, which reads the variable that
+// pointer still points to. A receive in a select case's communication or a for
+// loop's post statement goes in at the point moveReceives gave it.
 func (bf *bareReceiveFacts) recordReceive(expr *ast.UnaryExpr) {
 	point, moved := bf.runsAt[expr]
 	if !moved {
@@ -1454,7 +1455,7 @@ func (bf *bareReceiveFacts) recordGoroutine(stmt *ast.GoStmt) {
 	called := bf.calledLiteralArgs(lit.Body, writes)
 	own := localCopies(lit, lit.Body, bf.info)
 	deferred := deferredBodies(lit.Body)
-	children := launchedLiterals(lit.Body, bf.info)
+	children := launchedLiterals(lit.Body, deferred, bf.info)
 	selects := selectsIn(lit.Body)
 	selectExits := selectBreaks(lit.Body, bf.info)
 	// The test body's facts skip function literals, so a loop in this literal
@@ -2088,7 +2089,8 @@ func (bf *bareReceiveFacts) saveReaches(save, target chanRead) bool {
 // firedChan returns the channel the goroutine's fire on worker.obj reaches by
 // until. A save the worker reads over worker's stretch reaches its source
 // while the source keeps its value from the take through until. A copy still
-// holding its source at until has held it since its declaration.
+// holding its source at until has held it since its declaration or, for a var
+// declared without a value, since its init assignment.
 func (bf *bareReceiveFacts) firedChan(worker chanRead, until token.Pos) types.Object {
 	if source, taken := bf.heldSave(worker.obj, worker.from, worker.until); source != nil && bf.keepsValue(source, taken, until) {
 		return bf.original(source, until)
@@ -3565,24 +3567,39 @@ type launchedLiteral struct {
 }
 
 // childWait is a receive the parent runs after launching a child, on a channel
-// only that child closes or sends on, so code after the receive runs after one
-// of fires. after is where the receive returns, and until is the end of the
-// statement list holding the go statement.
+// only that child fires on, so code past it runs after one of fires. after is
+// where the receive returns, and until is the first point code can reach
+// without it: the end of the go statement's list, or a label a goto reaches.
 type childWait struct {
-	fires []token.Pos
+	fires []childFire
 	after token.Pos
 	until token.Pos
+}
+
+// childFire is where a child closes or sends on a channel its parent waits
+// on. Go runs a close the child defers directly as the deferring function
+// returns, so at is that function's closing brace, and ahead lists the
+// literals that function defers after the close, which Go runs first.
+type childFire struct {
+	ahead []*ast.BlockStmt
+	at    token.Pos
+}
+
+// gotoJump is where a goto statement sits and the label it jumps to.
+type gotoJump struct {
+	at    token.Pos
+	label token.Pos
 }
 
 // launchedLiterals returns each function literal a go statement in body
 // calls, nested function literals included. ast.Inspect reaches a statement
 // list before the go statements in it, so waits is filled before the GoStmt
 // check reads it. A go statement outside a list, such as a labeled one, gets
-// no waits.
-func launchedLiterals(body *ast.BlockStmt, info *types.Info) []launchedLiteral {
+// no waits. deferred is what deferredBodies returns for body.
+func launchedLiterals(body *ast.BlockStmt, deferred []deferredCall, info *types.Info) []launchedLiteral {
 	var launched []launchedLiteral
 
-	scan := waitScan{body: body, info: info}
+	scan := waitScan{body: body, info: info, deferred: deferred, jumps: gotoJumps(body, info)}
 	waits := map[*ast.GoStmt][]childWait{}
 
 	ast.Inspect(body, func(node ast.Node) bool {
@@ -3608,15 +3625,34 @@ func launchedLiterals(body *ast.BlockStmt, info *types.Info) []launchedLiteral {
 	return launched
 }
 
+// gotoJumps returns each goto in body, nested function literals included.
+func gotoJumps(body *ast.BlockStmt, info *types.Info) []gotoJump {
+	var jumps []gotoJump
+
+	ast.Inspect(body, func(node ast.Node) bool {
+		if branch, isBranch := node.(*ast.BranchStmt); isBranch && branch.Tok == token.GOTO {
+			jumps = append(jumps, gotoJump{at: branch.Pos(), label: info.Uses[branch.Label].Pos()})
+		}
+
+		return true
+	})
+
+	return jumps
+}
+
 // waitScan looks for child waits in body, the function literal
-// launchedLiterals searches.
+// launchedLiterals searches, with the literals body defers and its gotos.
 type waitScan struct {
-	body *ast.BlockStmt
-	info *types.Info
+	body     *ast.BlockStmt
+	info     *types.Info
+	deferred []deferredCall
+	jumps    []gotoJump
 }
 
 // childWaits returns the waits among rest, the statements after goStmt in its
-// list, on channels only goStmt's literal closes or sends on.
+// list, on channels only goStmt's literal closes or sends on. A channel the
+// literal never fires on, such as one time.After returns, can end the wait
+// before the literal runs, so it gives no wait.
 func (scan waitScan) childWaits(goStmt *ast.GoStmt, rest []ast.Stmt) []childWait {
 	lit, isLit := ast.Unparen(goStmt.Call.Fun).(*ast.FuncLit)
 	if !isLit {
@@ -3626,46 +3662,56 @@ func (scan waitScan) childWaits(goStmt *ast.GoStmt, rest []ast.Stmt) []childWait
 	var waits []childWait
 
 	for _, stmt := range rest {
-		receive := waitReceive(stmt)
+		receive := stmtReceive(stmt)
 		if receive == nil {
 			continue
 		}
 
-		if fires, onlyChild := scan.childFires(lit.Body, receive); onlyChild {
-			waits = append(waits, childWait{fires: fires, after: stmt.End(), until: rest[len(rest)-1].End()})
+		if fires, onlyChild := scan.childFires(lit.Body, receive); onlyChild && len(fires) > 0 {
+			waits = append(waits, childWait{fires: fires, after: stmt.End(), until: scan.waitedUntil(stmt.End(), rest[len(rest)-1].End())})
 		}
 	}
 
 	return waits
 }
 
-// waitReceive returns the receive stmt runs when it is a receive statement or
-// an assignment from one receive, or nil.
-func waitReceive(stmt ast.Stmt) *ast.UnaryExpr {
-	var expr ast.Expr
+// waitedUntil returns the first point from after up to end that code can
+// reach without the receive ending at after. A goto from before after skips
+// the receive, and a goto from that landing or past it carries the skip back
+// to its own label, so the landing moves back until no goto reaches earlier.
+func (scan waitScan) waitedUntil(after, end token.Pos) token.Pos {
+	until := end
 
-	switch typed := stmt.(type) {
-	case *ast.ExprStmt:
-		expr = typed.X
-	case *ast.AssignStmt:
-		if len(typed.Rhs) == 1 {
-			expr = typed.Rhs[0]
+	for {
+		next := scan.landing(after, until)
+		if next == until {
+			return until
+		}
+
+		until = next
+	}
+}
+
+// landing returns the first label from after up to until that a goto before
+// after or from until on jumps to, or until when there is none.
+func (scan waitScan) landing(after, until token.Pos) token.Pos {
+	first := until
+
+	for _, jump := range scan.jumps {
+		if (jump.at < after || jump.at >= until) && after <= jump.label {
+			first = min(first, jump.label)
 		}
 	}
 
-	receive, isUnary := ast.Unparen(expr).(*ast.UnaryExpr)
-	if !isUnary || receive.Op != token.ARROW {
-		return nil
-	}
-
-	return receive
+	return first
 }
 
 // childFires returns where child closes or sends on the channel variable
-// receive reads, and whether those are its only other references in body. A
-// variable body declares shows every reference to it, so an alias, a
-// reassignment, or another receive or fire could end the wait some other way.
-func (scan waitScan) childFires(child *ast.BlockStmt, receive *ast.UnaryExpr) ([]token.Pos, bool) {
+// receive reads, and whether only those can end the wait. A channel from
+// elsewhere can already be closed or hold a value, so body must declare the
+// variable with make, which also shows every reference: an alias,
+// reassignment, or other receive or fire rules the wait out.
+func (scan waitScan) childFires(child *ast.BlockStmt, receive *ast.UnaryExpr) ([]childFire, bool) {
 	operand := ast.Unparen(receive.X)
 
 	waited, isIdent := identObject(operand, scan.info)
@@ -3673,61 +3719,120 @@ func (scan waitScan) childFires(child *ast.BlockStmt, receive *ast.UnaryExpr) ([
 		return nil, false
 	}
 
-	fireAt := map[*ast.Ident]token.Pos{}
+	fireAt := scan.firesIn(child)
 
-	ast.Inspect(child, func(node ast.Node) bool {
-		if operand, at := fireOperand(node, scan.info); operand != nil {
-			fireAt[operand] = at
-		}
-
-		return true
-	})
-
-	var fires []token.Pos
+	var (
+		fires []childFire
+		made  bool
+	)
 
 	onlyChild := true
 
 	ast.Inspect(scan.body, func(node ast.Node) bool {
+		made = made || scan.makes(node, waited)
+
 		ident, isIdent := node.(*ast.Ident)
 		if !isIdent || scan.info.Uses[ident] != waited || ident == operand {
 			return true
 		}
 
-		firedAt, fired := fireAt[ident]
+		fire, fired := fireAt[ident]
 		if !fired {
 			onlyChild = false
 
 			return false
 		}
 
-		fires = append(fires, firedAt)
+		fires = append(fires, fire)
 
 		return true
 	})
 
-	return fires, onlyChild
+	return fires, onlyChild && made
 }
 
-// fireOperand returns the identifier node closes or sends on and where, when
-// node is a builtin close or a send on a plain identifier.
-func fireOperand(node ast.Node, info *types.Info) (*ast.Ident, token.Pos) {
-	var channel ast.Expr
+// makes reports whether node gives waited a new channel from make. Any later
+// write to waited is a reference childFires rejects, so this only has to
+// recognize the declaration.
+func (scan waitScan) makes(node ast.Node, waited types.Object) bool {
+	targets, values := assignedValues(node)
+	if len(targets) != len(values) {
+		return false
+	}
 
-	switch typed := node.(type) {
-	case *ast.SendStmt:
-		channel = typed.Chan
-	case *ast.CallExpr:
-		if isBuiltinCall(typed, info, "close") && len(typed.Args) == 1 {
-			channel = typed.Args[0]
+	for index, target := range targets {
+		obj, _ := identObject(target, scan.info)
+		call, isCall := ast.Unparen(values[index]).(*ast.CallExpr)
+
+		if obj == waited && isCall && isBuiltinCall(call, scan.info, "make") {
+			return true
 		}
 	}
 
-	ident, isIdent := ast.Unparen(channel).(*ast.Ident)
-	if !isIdent {
-		return nil, token.NoPos
+	return false
+}
+
+// firesIn maps the identifier each close or send in child names to where
+// that fire runs. ast.Inspect reaches a function literal before the defer
+// statements in it and a defer statement before its call, so the deferring
+// function and the deferred placement are both recorded before a lookup.
+func (scan waitScan) firesIn(child *ast.BlockStmt) map[*ast.Ident]childFire {
+	fireAt := map[*ast.Ident]childFire{}
+	funcBodies := []*ast.BlockStmt{child}
+	deferredAt := map[ast.Node]childFire{}
+
+	ast.Inspect(child, func(node ast.Node) bool {
+		switch typed := node.(type) {
+		case *ast.FuncLit:
+			funcBodies = append(funcBodies, typed.Body)
+		case *ast.DeferStmt:
+			deferredAt[typed.Call] = scan.deferredFire(typed, innermostSpanning(funcBodies, typed.Pos()))
+		}
+
+		operand := fireOperand(node, scan.info)
+		if operand == nil {
+			return true
+		}
+
+		fire, isDeferred := deferredAt[node]
+		if !isDeferred {
+			fire = childFire{at: node.Pos()}
+		}
+
+		fireAt[operand] = fire
+
+		return true
+	})
+
+	return fireAt
+}
+
+// deferredFire places a close deferStmt calls directly, which Go runs as
+// holder, the body of the function deferring it, returns. Go runs deferred
+// calls last first, so the literals holder defers later run ahead of it.
+func (scan waitScan) deferredFire(deferStmt *ast.DeferStmt, holder *ast.BlockStmt) childFire {
+	fire := childFire{at: holder.Rbrace}
+
+	for _, call := range scan.deferred {
+		if call.runAt == holder.End() && call.body.Pos() > deferStmt.Pos() {
+			fire.ahead = append(fire.ahead, call.body)
+		}
 	}
 
-	return ident, node.Pos()
+	return fire
+}
+
+// fireOperand returns the identifier node closes or sends on, when node is a
+// builtin close or a send on a plain identifier.
+func fireOperand(node ast.Node, info *types.Info) *ast.Ident {
+	channel := sentArg(node)
+	if channel == nil {
+		channel = closedArg(node, info)
+	}
+
+	ident, _ := ast.Unparen(channel).(*ast.Ident)
+
+	return ident
 }
 
 // addressRunsFirst reports whether an address taken at addressedAt can
@@ -3736,8 +3841,12 @@ func fireOperand(node ast.Node, info *types.Info) (*ast.Ident, token.Pos) {
 // an address the parent takes after launching it, unless the parent waits for
 // a fire the child makes only after the use.
 func addressRunsFirst(children []launchedLiteral, addressedAt, usedAt token.Pos, runsFirst func(writtenAt, firesAt token.Pos) (bool, bool)) bool {
-	firesFirst := func(fire token.Pos) bool {
-		samePass, laterPass := runsFirst(fire, usedAt)
+	firesFirst := func(fire childFire) bool {
+		if slices.ContainsFunc(fire.ahead, func(body *ast.BlockStmt) bool { return spans(body, usedAt) }) {
+			return false
+		}
+
+		samePass, laterPass := runsFirst(fire.at, usedAt)
 
 		return samePass || laterPass
 	}
@@ -4091,19 +4200,20 @@ func caseOperands(comm ast.Stmt) []ast.Expr {
 		return []ast.Expr{send.Chan, send.Value}
 	}
 
-	if recv := commReceive(comm); recv != nil {
+	if recv := stmtReceive(comm); recv != nil {
 		return []ast.Expr{recv.X}
 	}
 
 	return nil
 }
 
-// commReceive returns the receive expression a select case waits on, or nil
-// for a send case or the default case.
-func commReceive(comm ast.Stmt) *ast.UnaryExpr {
+// stmtReceive returns the receive expression stmt runs when it is a receive
+// statement or an assignment from one receive, the forms a select case's
+// communication takes, or nil.
+func stmtReceive(stmt ast.Stmt) *ast.UnaryExpr {
 	var expr ast.Expr
 
-	switch typed := comm.(type) {
+	switch typed := stmt.(type) {
 	case *ast.ExprStmt:
 		expr = typed.X
 	case *ast.AssignStmt:

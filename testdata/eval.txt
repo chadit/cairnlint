@@ -267,7 +267,17 @@ flag barechanreceive/example_test.go:6384 chandirection
 flag barechanreceive/example_test.go:6396 barechanreceive
 flag barechanreceive/example_test.go:6408 chandirection
 flag barechanreceive/example_test.go:6416 barechanreceive
+flag barechanreceive/example_test.go:6429 chandirection
+flag barechanreceive/example_test.go:6430 literalsize
+flag barechanreceive/example_test.go:6442 barechanreceive
+flag barechanreceive/example_test.go:6454 chandirection
+flag barechanreceive/example_test.go:6477 chandirection
+flag barechanreceive/example_test.go:6501 chandirection
+flag barechanreceive/example_test.go:6512 barechanreceive
+flag barechanreceive/example_test.go:6524 chandirection
+flag barechanreceive/example_test.go:6539 barechanreceive
 flag barechanreceive/example_test.go:654 barechanreceive
+flag barechanreceive/example_test.go:6551 chandirection
 flag barechanreceive/example_test.go:674 barechanreceive
 flag barechanreceive/example_test.go:706 barechanreceive
 flag barechanreceive/example_test.go:726 barechanreceive
@@ -286,6 +296,9 @@ flag barechanreceive/sizeof_test.go:19 barechanreceive
 flag barechanreceive/sizeof_test.go:39 barechanreceive
 flag barechanreceive/sizeof_test.go:59 barechanreceive
 flag barechanreceive/sizeof_test.go:81 barechanreceive
+flag barechanreceive/timerwait_test.go:1 externaltestpkg
+flag barechanreceive/timerwait_test.go:14 chandirection
+flag barechanreceive/timerwait_test.go:24 barechanreceive
 flag benchreportallocs/example_test.go:1 externaltestpkg
 flag benchreportallocs/example_test.go:16 literalsize
 flag benchreportallocs/example_test.go:6 benchreportallocs
