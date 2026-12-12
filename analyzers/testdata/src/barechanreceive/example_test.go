@@ -6304,3 +6304,117 @@ func TestPassesHeldClosedInChildBeforeItTakesParamAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Not flagged: Go evaluates the first argument, which closes held, before the
+// called literal's body runs replaceChan through p.
+func TestPassesHeldClosedInArgBeforeCalledLiteralTakesParamAddress(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			func(_ int, p *chan error) {
+				replaceChan(p)
+			}(func() int {
+				close(ch)
+
+				return 0
+			}(), &ch)
+		}(held)
+		done <- serve()
+	}()
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Not flagged: the parent waits on finished, which the child closes only after
+// it closes ch, so replaceChan runs after the close reaches held.
+func TestPassesHeldClosedInChildBeforeParentWaitsToTakeParamAddress(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			finished := make(chan struct{})
+			go func() {
+				close(ch)
+				close(finished)
+			}()
+			<-finished
+			replaceChan(&ch)
+		}(held)
+		done <- serve()
+	}()
+	<-held
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the child closes finished before ch, so the parent's wait can end
+// and replaceChan can point ch at a new channel ahead of the close.
+func TestReportedHeldClosedInChildAfterItEndsParentWait(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			finished := make(chan struct{})
+			go func() {
+				close(finished)
+				close(ch)
+			}()
+			<-finished
+			replaceChan(&ch)
+		}(held)
+		done <- serve()
+	}()
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the child closes ch only through closeIt, which it calls after
+// closing finished, so the parent's wait can end and replaceChan can point ch
+// at a new channel ahead of the close.
+func TestReportedHeldClosedInStoredLiteralAfterChildEndsParentWait(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			finished := make(chan struct{})
+			go func() {
+				closeIt := func() { close(ch) }
+				close(finished)
+				closeIt()
+			}()
+			<-finished
+			replaceChan(&ch)
+		}(held)
+		done <- serve()
+	}()
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flagged: the argument only passes the literal that closes ch, and the called
+// body runs replaceChan before it calls that literal.
+func TestReportedHeldClosedInPassedLiteralAfterCalledLiteralTakesParamAddress(t *testing.T) {
+	held := make(chan error)
+	done := make(chan error, resultSlots)
+	go func() {
+		func(ch chan error) {
+			func(closeIt func(), p *chan error) {
+				replaceChan(p)
+				closeIt()
+			}(func() { close(ch) }, &ch)
+		}(held)
+		done <- serve()
+	}()
+	<-held // want `receive`
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
