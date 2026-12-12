@@ -12,6 +12,7 @@ import (
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/inspect"
 	"golang.org/x/tools/go/ast/inspector"
+	"golang.org/x/tools/go/types/typeutil"
 )
 
 // testingPkgPath is the import path for the standard testing package,
@@ -193,9 +194,11 @@ func matchesAny(call *ast.CallExpr, info *types.Info, matchers []callMatcher) bo
 	return false
 }
 
-// isTestFile reports whether the position is inside a _test.go file.
+// isTestFile reports whether the position is inside a _test.go file. It reads
+// the file's real name, because go test picks files by that name and a //line
+// directive can give the position another file's name.
 func isTestFile(pass *analysis.Pass, pos ast.Node) bool {
-	return strings.HasSuffix(pass.Fset.Position(pos.Pos()).Filename, "_test.go")
+	return strings.HasSuffix(pass.Fset.PositionFor(pos.Pos(), false).Filename, "_test.go")
 }
 
 // isMockPath reports whether filename lives in a directory named `mocks`.
@@ -210,13 +213,7 @@ func isMockPath(filename string) bool {
 
 // hasTestFiles reports whether the pass contains any _test.go files.
 func hasTestFiles(pass *analysis.Pass) bool {
-	for _, file := range pass.Files {
-		if strings.HasSuffix(pass.Fset.Position(file.Pos()).Filename, "_test.go") {
-			return true
-		}
-	}
-
-	return false
+	return slices.ContainsFunc(pass.Files, func(file *ast.File) bool { return isTestFile(pass, file) })
 }
 
 // hasGoTestPrefix applies cmd/go's rule for the functions go test runs by
@@ -250,24 +247,27 @@ func isCallTo(call *ast.CallExpr, info *types.Info, target callMatcher) bool {
 }
 
 // isInsideSynctestClosure reports whether the node on top of stack sits in a
-// function literal passed to synctest.Test.
+// function literal passed to synctest.Test. It matches the called function
+// itself, so a dot-imported Test with no package qualifier counts too.
 func isInsideSynctestClosure(stack []ast.Node, info *types.Info) bool {
 	return isInsideClosureArgOf(stack, func(call *ast.CallExpr) bool {
-		return isCallTo(call, info, callMatcher{pkgPath: synctestPkgPath, funcName: "Test"})
+		callee := typeutil.StaticCallee(info, call)
+
+		return callee != nil && callee.Pkg() != nil && callee.Pkg().Path() == synctestPkgPath && callee.Name() == "Test"
 	})
 }
 
 // isInsideClosureArgOf walks the stack looking for a function literal that is
-// an argument to a call accepted by isTarget.
+// an argument to a call accepted by isTarget, parentheses around it included.
 func isInsideClosureArgOf(stack []ast.Node, isTarget func(*ast.CallExpr) bool) bool {
 	for idx := range slices.Backward(stack) {
 		funcLit, isFuncLit := stack[idx].(*ast.FuncLit)
-		if !isFuncLit || idx == 0 {
+		if !isFuncLit {
 			continue
 		}
 
-		parentCall, isCall := stack[idx-1].(*ast.CallExpr)
-		if !isCall {
+		parentCall := callAbove(stack, idx)
+		if parentCall == nil {
 			continue
 		}
 
@@ -277,6 +277,23 @@ func isInsideClosureArgOf(stack []ast.Node, isTarget func(*ast.CallExpr) bool) b
 	}
 
 	return false
+}
+
+// callAbove returns the call expression holding the node at stack[idx], past
+// any parentheses between them, or nil when the first node above them is not
+// a call.
+func callAbove(stack []ast.Node, idx int) *ast.CallExpr {
+	for parent := idx - 1; parent >= 0; parent-- {
+		if _, isParen := stack[parent].(*ast.ParenExpr); isParen {
+			continue
+		}
+
+		call, _ := stack[parent].(*ast.CallExpr)
+
+		return call
+	}
+
+	return nil
 }
 
 // isTestingType reports whether typ is testing.T, testing.B, testing.F, or
@@ -374,10 +391,11 @@ func exprStmtCall(stmt ast.Stmt) *ast.CallExpr {
 	return call
 }
 
-// isFuncLitArg reports whether lit appears as an argument in call.
+// isFuncLitArg reports whether lit appears as an argument in call, with or
+// without parentheses around it.
 func isFuncLitArg(call *ast.CallExpr, lit *ast.FuncLit) bool {
 	for _, arg := range call.Args {
-		if arg == lit {
+		if ast.Unparen(arg) == lit {
 			return true
 		}
 	}
