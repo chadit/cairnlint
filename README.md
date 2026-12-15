@@ -595,6 +595,7 @@ confirm.
 | `buildergrow` | `strings.Builder` in loop without `Grow()` |
 | `mapprealloc` | Map populated in loop without capacity hint |
 | `literalsize` | Bare literal as an array length or channel capacity, or as a `make` size in tests, except the 0 length in `make([]T, 0, capacity)` |
+| `testinlineerror` | `return errors.New("...")` with a string literal in a `_test.go` file, where configs often exclude `err113`; a package-level sentinel, `fmt.Errorf` with `%w`, and a computed message are left alone |
 | `dupconstliteral` | Whole string literal equal to a same-package string constant in scope, used as a composite-literal element or value, an assignment, `+=`, or `var` value, a call argument, an `==`/`!=` operand, a `case` label, a `return` value, or an index key |
 | `typednilerror` | Typed nil returned as error interface (SSA) |
 

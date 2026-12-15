@@ -52,6 +52,7 @@ const (
 	errorName       = "Error"
 	isFunc          = "Is"
 	asFunc          = "As"
+	newFunc         = "New"
 )
 
 // Several analyzers match these predeclared function names.
@@ -65,7 +66,8 @@ const (
 const nilIdent = "nil"
 
 // synctestTestFunc is the name of synctest.Test, whose closure argument runs
-// in a bubble.
+// in a bubble. testPrefix shares its spelling but matches the start of a test
+// function's name, not a whole callee name.
 const synctestTestFunc = "Test"
 
 // callMatcher names a function or method by the import path of its declaring

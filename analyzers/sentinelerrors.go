@@ -117,5 +117,5 @@ func isErrorsNewCall(expr ast.Expr) bool {
 		return false
 	}
 
-	return ident.Name == errorsPkgName && sel.Sel.Name == "New"
+	return ident.Name == errorsPkgName && sel.Sel.Name == newFunc
 }

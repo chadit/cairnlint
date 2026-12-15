@@ -1011,6 +1011,9 @@ flag testhelper/example_test.go:22 unreadname
 flag testhelper/example_test.go:25 unreadname
 flag testhelper/example_test.go:6 testhelper
 flag testhelper/example_test.go:6 unreadname
+flag testinlineerror/example_test.go:20 testinlineerror
+flag testinlineerror/example_test.go:27 testinlineerror
+flag testinlineerror/example_test.go:34 testinlineerror
 flag teststructuredblock/example.go:4 agentstubbody
 flag teststructuredblock/example_test.go:1 externaltestpkg
 flag teststructuredblock/example_test.go:11 teststructuredblock
@@ -1184,6 +1187,7 @@ quiet prefercolonequals/zero.go:6 prefercolonequals
 quiet prefercutlast/example.go:41 prefercutlast
 quiet urlclone/example.go:28 urlclone
 quiet literalsize/example_test.go:14 literalsize
+quiet testinlineerror/example_test.go:50 testinlineerror
 quiet dupconstliteral/example.go:119 dupconstliteral
 quiet dupconstliteral/example.go:213 dupconstliteral
 quiet dupconstliteral/example.go:225 dupconstliteral
