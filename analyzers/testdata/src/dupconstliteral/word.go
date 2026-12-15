@@ -171,3 +171,23 @@ func lookupNoteWordName(s interface{ Lookup(dep.Note) }) {
 func lookupNoteWordPending(s interface{ Lookup(dep.Note) }) {
 	s.Lookup("word-pending") // want `string literal "word-pending" duplicates constant wordPending`
 }
+
+// noteWordName keeps its literal: outside linux, the element is a dep.Note,
+// which wordName cannot fill.
+func noteWordName() []dep.Note {
+	return []dep.Note{"word-name"}
+}
+
+func noteWordPending() []dep.Note {
+	return []dep.Note{"word-pending"} // want `string literal "word-pending" duplicates constant wordPending`
+}
+
+// countWordName keeps its literal: outside linux, the map key is a dep.Note,
+// which wordName cannot fill.
+func countWordName(counts map[dep.Note]int) int {
+	return counts["word-name"]
+}
+
+func countWordPending(counts map[dep.Note]int) int {
+	return counts["word-pending"] // want `string literal "word-pending" duplicates constant wordPending`
+}

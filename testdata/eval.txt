@@ -622,6 +622,8 @@ flag dupconstliteral/word.go:140 dupconstliteral
 flag dupconstliteral/word.go:146 slicescontains
 flag dupconstliteral/word.go:162 dupconstliteral
 flag dupconstliteral/word.go:172 dupconstliteral
+flag dupconstliteral/word.go:182 dupconstliteral
+flag dupconstliteral/word.go:192 dupconstliteral
 flag dupconstliteral/word.go:24 agentstubbody
 flag dupconstliteral/word.go:29 dupconstliteral
 flag dupconstliteral/word.go:33 dupconstliteral

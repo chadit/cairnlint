@@ -94,7 +94,7 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 
 		for _, expr := range valueOperands(node) {
 			narrowerSlot := !checker.typeBuildsWith(slots[expr], expr.Pos()) ||
-				callee != nil && !checker.interfaceParamBuildsWith(slots[expr], expr.Pos())
+				!checker.interfaceSlotBuildsWith(slots[expr], expr.Pos())
 
 			checker.report(expr, &replacementContext{
 				source:      sources[expr],
@@ -500,11 +500,12 @@ func (dc *dupConstChecker) typeBuildsWith(typ types.Type, use token.Pos) bool {
 	})
 }
 
-// interfaceParamBuildsWith reports whether an interface parameter slot comes
-// from files in each build of use. The interface takes any typed constant in
-// this build, so only its declaring file shows that another build may declare
-// the parameter as a string type of its own, as dep.Note is outside linux.
-func (dc *dupConstChecker) interfaceParamBuildsWith(slot types.Type, use token.Pos) bool {
+// interfaceSlotBuildsWith reports whether an interface slot (a call parameter,
+// composite literal element or field, or map index key) comes from files in
+// each build of use. The interface takes any typed constant here, so only its
+// declaring file shows that another build may declare the slot as a string
+// type of its own, as dep.Note is outside linux.
+func (dc *dupConstChecker) interfaceSlotBuildsWith(slot types.Type, use token.Pos) bool {
 	return slot == nil || !types.IsInterface(slot) || dc.layoutBuildsWith(slot, use)
 }
 
@@ -2226,7 +2227,7 @@ func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, context *replacementCo
 
 	// Only == and != leave a source untyped. Compared with an untyped constant,
 	// the literal stays untyped too, and that constant takes whatever string
-	// type the replacement has, so mode == Debug compiles for a Debug Mode.
+	// type the replacement has, so mode == Debug compiles when Debug is a Mode.
 	comparedUntyped := context.source != nil && isUntyped(dc.pass.TypesInfo.TypeOf(context.source))
 
 	match := dc.innermostFit(lit, sameValue, func(candidate types.Type) bool {
