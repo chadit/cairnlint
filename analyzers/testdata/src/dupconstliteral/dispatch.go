@@ -556,3 +556,25 @@ type nestedListValuer interface{ Value() []itemList[string] }
 func takeNestedListValuerDebug(source nestedListValuer) {
 	takeValueLists("mode-debug", source)
 }
+
+// lookupReady reports: Go assigns the literal to Lookup's string parameter,
+// so the labelNames result each build declares differently cannot refuse it.
+func lookupReady(s interface{ Lookup(string) labelNames }) {
+	s.Lookup("label-ready") // want `string literal "label-ready" duplicates constant labelReady`
+}
+
+// labelLookup takes Lookup from platformLookup, which each build aliases to
+// an interface with another parameter type.
+type labelLookup interface{ platformLookup }
+
+// labelLookupReady keeps its literal: outside linux Lookup takes a Phase,
+// which labelReady cannot fill.
+func labelLookupReady(source labelLookup) {
+	source.Lookup("label-ready")
+}
+
+// stringLookup's Lookup takes a plain string in every build.
+type stringLookup interface{ Lookup(string) }
+
+// phaseLookup's Lookup takes a Phase in every build.
+type phaseLookup interface{ Lookup(Phase) }

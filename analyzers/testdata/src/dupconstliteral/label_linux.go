@@ -71,3 +71,6 @@ type platformRepeatValuer = stringValuer
 // platformModeListValuer repeats listValuer's Value in linux builds, where
 // itemList[string] is []Mode.
 type platformModeListValuer = interface{ Value() []Mode }
+
+// platformLookup is stringLookup in linux builds.
+type platformLookup = stringLookup

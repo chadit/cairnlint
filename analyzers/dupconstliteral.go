@@ -87,13 +87,19 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 		deciders, untypedOnly := checker.typeDeciders(node)
 		slots := slotTypes(pass.TypesInfo, node)
 
+		var callee ast.Expr
+		if call, isCall := node.(*ast.CallExpr); isCall {
+			callee = call.Fun
+		}
+
 		for _, expr := range valueOperands(node) {
 			narrowerSlot := !checker.typeBuildsWith(slots[expr], expr.Pos())
 
-			checker.report(expr, replacementContext{
+			checker.report(expr, &replacementContext{
 				source:      sources[expr],
 				conversion:  conversion,
 				deciders:    deciders[expr],
+				callee:      callee,
 				untypedOnly: untypedOnly[expr] || narrower[expr] || narrowerSlot,
 			})
 		}
@@ -912,11 +918,12 @@ func collectionSources(info *types.Info, call *ast.CallExpr) map[ast.Expr]ast.Ex
 	return sources
 }
 
-// typeDeciders maps each argument of a call to the expressions whose types
-// decide its own: the callee, which sets the parameter types, and every
-// operand of min or max, which share one type. An argument filling a type
-// parameter the call infers takes the callee and what inference reads (see
-// inferenceInputs). The second map marks arguments requiring an untyped constant.
+// typeDeciders maps each call argument to the expressions whose types decide
+// its own. An argument filling an inferred type parameter takes the callee
+// and what inference reads (see inferenceInputs), and min or max operands
+// share one type. Any other argument takes its parameter's type, which
+// duplicateOf checks through replacementContext.callee. The second map marks
+// arguments requiring an untyped constant.
 func (dc *dupConstChecker) typeDeciders(node ast.Node) (map[ast.Expr][]ast.Expr, map[ast.Expr]bool) {
 	call, isCall := node.(*ast.CallExpr)
 	// duplicateOf reads both maps only for a literal a typed constant holds,
@@ -925,7 +932,6 @@ func (dc *dupConstChecker) typeDeciders(node ast.Node) (map[ast.Expr][]ast.Expr,
 		return nil, nil
 	}
 
-	callee := []ast.Expr{call.Fun}
 	everyOperand := append([]ast.Expr{call.Fun}, call.Args...)
 	jointlyTyped := isBuiltinMinMax(dc.pass.TypesInfo, call)
 	inferenceArgs, untypedOnly := dc.inferenceInputs(call)
@@ -939,8 +945,6 @@ func (dc *dupConstChecker) typeDeciders(node ast.Node) (map[ast.Expr][]ast.Expr,
 			deciders[arg] = everyOperand
 		case fillsInferred:
 			deciders[arg] = inputs
-		default:
-			deciders[arg] = callee
 		}
 	}
 
@@ -993,28 +997,17 @@ func (dc *dupConstChecker) varyingParamGroups(call genericCall, groups inference
 
 // varyingTypeArgs walks every part of param, since []itemList[T] hides a
 // build-specific alias below its top. A defined param adds its underlying
-// type, which Go matches against an unnamed argument. Each type is expanded
-// once, as in typeParamsIn.
+// type, which Go matches against an unnamed argument.
 func (dc *dupConstChecker) varyingTypeArgs(param types.Type, use token.Pos) []types.Type {
 	typeArgs := dc.buildTypeArgs(param, use, true)
-	visited := map[types.Type]bool{param: true}
-	pending := componentTypes(types.Unalias(param))
+	roots := []types.Type{param}
 
 	if named, isNamed := types.Unalias(param).(*types.Named); isNamed {
-		pending = append(pending, componentTypes(named.Underlying())...)
+		roots = append(roots, named.Underlying())
 	}
 
-	for len(pending) > 0 {
-		next := pending[len(pending)-1]
-		pending = pending[:len(pending)-1]
-
-		if visited[next] {
-			continue
-		}
-
-		visited[next] = true
-		typeArgs = append(typeArgs, dc.buildTypeArgs(next, use, false)...)
-		pending = append(pending, componentTypes(types.Unalias(next))...)
+	for component := range componentsBelow(roots...) {
+		typeArgs = append(typeArgs, dc.buildTypeArgs(component, use, false)...)
 	}
 
 	return typeArgs
@@ -1074,7 +1067,7 @@ func (dc *dupConstChecker) declaredMethodSignatures(iface *types.Interface, typ 
 		found, path, _ := types.LookupFieldOrMethod(typ, false, method.Pkg(), method.Name())
 		declared, isFunc := found.(*types.Func)
 
-		if isFunc && (!dc.buildsWith(declared.Pos(), use) || !dc.embeddedFieldsBuildWith(typ, path, use)) {
+		if isFunc && (!dc.buildsWith(declared.Pos(), use) || !dc.embeddedFieldsBuildWith(typ, path, use, dc.signatureBuildsWith)) {
 			signatures = append(signatures, method.Type())
 		}
 	}
@@ -1475,6 +1468,41 @@ func typeParamsIn(typ types.Type) []*types.TypeParam {
 	return found
 }
 
+// componentsBelow yields each type the roots are built from at any depth,
+// leaving the roots out. An alias is yielded as written, so a check can read
+// its name, and expanded through what it stands for. Each type is expanded
+// once, so aliased interfaces that embed a shared one twice per layer do not
+// double the walk.
+func componentsBelow(roots ...types.Type) iter.Seq[types.Type] {
+	return func(yield func(types.Type) bool) {
+		visited := make(map[types.Type]bool, len(roots))
+
+		var pending []types.Type
+
+		for _, root := range roots {
+			visited[root] = true
+			pending = append(pending, componentTypes(types.Unalias(root))...)
+		}
+
+		for len(pending) > 0 {
+			next := pending[len(pending)-1]
+			pending = pending[:len(pending)-1]
+
+			if visited[next] {
+				continue
+			}
+
+			visited[next] = true
+
+			if !yield(next) {
+				return
+			}
+
+			pending = append(pending, componentTypes(types.Unalias(next))...)
+		}
+	}
+}
+
 // componentTypes returns the types typ is built from. A named type gives its
 // type arguments and never its underlying type, which cannot name a callee's
 // type parameters and can refer back to itself.
@@ -1702,7 +1730,7 @@ func (dc *dupConstChecker) keyedFieldElsewhere(keyValue *ast.KeyValueExpr, field
 
 	selection, found := types.LookupSelection(fields, false, dc.pass.Pkg, key.Name)
 
-	return found && (!dc.buildsWith(selection.Obj().Pos(), use) || !dc.embeddedFieldsBuildWith(fields, selection.Index(), use))
+	return found && (!dc.buildsWith(selection.Obj().Pos(), use) || !dc.embeddedFieldsBuildWith(fields, selection.Index(), use, dc.signatureBuildsWith))
 }
 
 // compositeType returns the type lit builds. An elided &T{} records *T, so a
@@ -2119,20 +2147,22 @@ func isIdentNamed(expr ast.Expr, name string) bool {
 	return isIdent && ident.Name == name
 }
 
-// replacementContext holds what a literal is matched against. The source
-// field holds the expression typeSources found to determine the literal's
-// type, if any. A conversion gives the expected conversion type, deciders
-// are a callee or fellow operands that can refuse a typed constant in
-// another build, and untypedOnly limits the match to untyped constants.
+// replacementContext holds what a literal is matched against: source is
+// what typeSources found to decide its type, if any, conversion the expected
+// conversion type, deciders a callee or fellow operands that can refuse a
+// typed constant in another build, callee the function a call argument is
+// passed to (nil outside a call), and untypedOnly limits the match to untyped
+// constants.
 type replacementContext struct {
 	source      ast.Expr
 	conversion  types.Type
+	callee      ast.Expr
 	deciders    []ast.Expr
 	untypedOnly bool
 }
 
 // report flags expr when it is a string literal a constant already holds.
-func (dc *dupConstChecker) report(expr ast.Expr, context replacementContext) {
+func (dc *dupConstChecker) report(expr ast.Expr, context *replacementContext) {
 	lit, isLit := ast.Unparen(expr).(*ast.BasicLit)
 	if !isLit || lit.Kind != token.STRING {
 		return
@@ -2152,7 +2182,7 @@ func (dc *dupConstChecker) report(expr ast.Expr, context replacementContext) {
 // conversion or copy takes one it converts from, which compiles to the same
 // value, so Label(Ready) replaces Label("ready") and []byte(Ready) replaces
 // []byte("ready").
-func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, context replacementContext) *types.Const {
+func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, context *replacementContext) *types.Const {
 	typeAndValue := dc.pass.TypesInfo.Types[lit]
 	if typeAndValue.Value == nil || typeAndValue.Value.Kind() != constant.String {
 		return nil
@@ -2172,7 +2202,8 @@ func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, context replacementCon
 		}
 
 		untypedOnly := context.untypedOnly || !dc.typeBuildsWith(typeAndValue.Type, lit.Pos()) ||
-			notShared(context.source) || slices.ContainsFunc(context.deciders, notShared)
+			notShared(context.source) || slices.ContainsFunc(context.deciders, notShared) ||
+			context.callee != nil && !dc.paramCalleeSharedWith(context.callee, lit.Pos())
 		if untypedOnly {
 			sameValue = slices.DeleteFunc(slices.Clone(sameValue), isTypedConst)
 		}
@@ -2252,7 +2283,7 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 
 			return false
 		case *ast.SelectorExpr:
-			shared = shared && dc.embeddedPathSharedWith(typed, use)
+			shared = shared && dc.embeddedPathSharedWith(typed, use, dc.signatureBuildsWith)
 		case *ast.CallExpr:
 			// make and new take their result type from the type their first
 			// argument names, so a size such as dispatchWorkers in
@@ -2464,11 +2495,11 @@ func allocatedType(info *types.Info, call *ast.CallExpr) ast.Expr {
 }
 
 // embeddedPathSharedWith reports whether sel's receiver, and each embedded
-// field sel passes through to reach its field or method, has a layout that
-// builds with use. row.Value reaches Value through payload, which another
-// build can alias to a struct whose Value has another type. The receiver is
-// checked at what it points to, since layoutBuildsWith stops at a pointer.
-func (dc *dupConstChecker) embeddedPathSharedWith(sel *ast.SelectorExpr, use token.Pos) bool {
+// field sel passes through, has a layout that builds with use, since another
+// build can alias payload in row.Value to a struct whose Value differs. The
+// receiver is checked at what it points to, because layoutBuildsWith stops at
+// a pointer, and signatureBuilds judges the method declaration reached.
+func (dc *dupConstChecker) embeddedPathSharedWith(sel *ast.SelectorExpr, use token.Pos, signatureBuilds func(types.Type, token.Pos) bool) bool {
 	selection := dc.pass.TypesInfo.Selections[sel]
 	if selection == nil {
 		return true
@@ -2481,15 +2512,39 @@ func (dc *dupConstChecker) embeddedPathSharedWith(sel *ast.SelectorExpr, use tok
 		return false
 	}
 
-	return dc.embeddedFieldsBuildWith(holder, path, use)
+	return dc.embeddedFieldsBuildWith(holder, path, use, signatureBuilds)
+}
+
+// paramCalleeSharedWith is sharedWith for the callee a literal is passed to.
+// Go assigns each argument to its own parameter, whose declared type the
+// literal's slot already checks, so the method a selector reaches needs its
+// receiver, names, and embeddings to build with use, but not the rest of its
+// signature.
+func (dc *dupConstChecker) paramCalleeSharedWith(fun ast.Expr, use token.Pos) bool {
+	sel, isSelector := ast.Unparen(fun).(*ast.SelectorExpr)
+	if !isSelector || dc.pass.TypesInfo.Selections[sel] == nil {
+		return dc.sharedWith(fun, use)
+	}
+
+	traced := make(map[types.Object]bool)
+
+	return dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(fun), use) &&
+		dc.embeddedPathSharedWith(sel, use, anySignature) &&
+		dc.namesSharedWith(sel.X, use, traced) && dc.nameSharedWith(sel.Sel, use, traced)
+}
+
+// anySignature accepts every declared signature, for a caller whose literal
+// takes its type from a parameter slot checked on its own.
+func anySignature(types.Type, token.Pos) bool {
+	return true
 }
 
 // embeddedFieldsBuildWith reports whether each embedded field that index path
 // passes through from holder has a layout that builds with use. The last index
 // names the field or method reached, which the caller judges. An interface
 // indexes its whole method set there, so methodSourcesBuildWith follows the
-// interfaces it embeds.
-func (dc *dupConstChecker) embeddedFieldsBuildWith(holder types.Type, path []int, use token.Pos) bool {
+// interfaces it embeds, and signatureBuilds judges the declaration it ends on.
+func (dc *dupConstChecker) embeddedFieldsBuildWith(holder types.Type, path []int, use token.Pos, signatureBuilds func(types.Type, token.Pos) bool) bool {
 	for _, index := range path[:len(path)-1] {
 		fields, isStruct := underlyingOf(pointee(holder)).(*types.Struct)
 		if !isStruct {
@@ -2507,23 +2562,23 @@ func (dc *dupConstChecker) embeddedFieldsBuildWith(holder types.Type, path []int
 		return true
 	}
 
-	return dc.methodSourcesBuildWith(iface, iface.Method(path[len(path)-1]), use)
+	return dc.methodSourcesBuildWith(iface, iface.Method(path[len(path)-1]), use, signatureBuilds)
 }
 
 // methodSourcesBuildWith reports whether each interface iface embeds that
 // supplies method, and each one those embed, has a layout that builds with
 // use, since each build can alias an embedding differently. An interface
 // declaring method itself ends the walk, since Go requires a repeat to be
-// identical, once signatureBuildsWith accepts that declaration. A repeated
-// interface is walked once.
-func (dc *dupConstChecker) methodSourcesBuildWith(iface *types.Interface, method *types.Func, use token.Pos) bool {
+// identical, once the caller's signatureBuilds accepts that declaration. A
+// repeated interface is walked once.
+func (dc *dupConstChecker) methodSourcesBuildWith(iface *types.Interface, method *types.Func, use token.Pos, signatureBuilds func(types.Type, token.Pos) bool) bool {
 	visited := make(map[*types.Interface]bool)
 
 	var walk func(current *types.Interface) bool
 
 	walk = func(current *types.Interface) bool {
 		if declared := declaredMethod(current, method); declared != nil {
-			return dc.signatureBuildsWith(declared.Type(), use)
+			return signatureBuilds(declared.Type(), use)
 		}
 
 		for embedded := range current.EmbeddedTypes() {
@@ -2560,24 +2615,10 @@ func (dc *dupConstChecker) methodSourcesBuildWith(iface *types.Interface, method
 // exactly, seeing through an alias anywhere, so Value() []itemList[string]
 // returns [][]Mode in linux builds and [][]string elsewhere.
 func (dc *dupConstChecker) signatureBuildsWith(signature types.Type, use token.Pos) bool {
-	pending := componentTypes(signature)
-	visited := make(map[types.Type]bool)
-
-	for len(pending) > 0 {
-		next := pending[len(pending)-1]
-		pending = pending[:len(pending)-1]
-
-		if visited[next] {
-			continue
-		}
-
-		visited[next] = true
-
-		if !dc.layoutBuildsWith(next, use) {
+	for component := range componentsBelow(signature) {
+		if !dc.layoutBuildsWith(component, use) {
 			return false
 		}
-
-		pending = append(pending, componentTypes(types.Unalias(next))...)
 	}
 
 	return true

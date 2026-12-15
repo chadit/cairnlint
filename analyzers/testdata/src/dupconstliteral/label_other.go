@@ -71,3 +71,6 @@ type platformRepeatValuer = any
 
 // platformModeListValuer declares no methods outside linux.
 type platformModeListValuer = any
+
+// platformLookup is phaseLookup outside linux.
+type platformLookup = phaseLookup
