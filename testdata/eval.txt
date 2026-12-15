@@ -501,6 +501,8 @@ flag dupconstliteral/dispatch.go:443 dupconstliteral
 flag dupconstliteral/dispatch.go:466 dupconstliteral
 flag dupconstliteral/dispatch.go:507 dupconstliteral
 flag dupconstliteral/dispatch.go:52 dupconstliteral
+flag dupconstliteral/dispatch.go:520 dupconstliteral
+flag dupconstliteral/dispatch.go:526 dupconstliteral
 flag dupconstliteral/dispatch.go:58 agentstubbody
 flag dupconstliteral/dispatch.go:63 dupconstliteral
 flag dupconstliteral/dispatch.go:67 agentstubbody
@@ -576,6 +578,7 @@ flag dupconstliteral/linewalk.go:5 agentstubbody
 flag dupconstliteral/linewalk.go:5 unreadname
 flag dupconstliteral/mask.go:28 dupconstliteral
 flag dupconstliteral/mode.go:14 dupconstliteral
+flag dupconstliteral/mode.go:36 dupconstliteral
 flag dupconstliteral/note.go:105 dupconstliteral
 flag dupconstliteral/note.go:19 dupconstliteral
 flag dupconstliteral/note.go:24 agentstubbody
@@ -605,6 +608,7 @@ flag dupconstliteral/status.go:11 agentstubbody
 flag dupconstliteral/stdcall.go:18 singlecallwrapper
 flag dupconstliteral/stdcall.go:19 dupconstliteral
 flag dupconstliteral/stdcall.go:23 dupconstliteral
+flag dupconstliteral/valuerlayers.go:241 dupconstliteral
 flag dupconstliteral/word.go:100 dupconstliteral
 flag dupconstliteral/word.go:104 dupconstliteral
 flag dupconstliteral/word.go:109 agentstubbody

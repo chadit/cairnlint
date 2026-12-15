@@ -19,3 +19,19 @@ func debugBuild() bool {
 func defaultDebug() bool {
 	return labelDefault == "mode-debug"
 }
+
+// currentDebug keeps its literal: current takes labelDefault's type, a Phase
+// outside linux, which cannot be compared with a Mode.
+func currentDebug() bool {
+	const current = labelDefault
+
+	return current == "mode-debug"
+}
+
+// releaseDebug reports: release takes buildMode's type, untyped in every
+// build.
+func releaseDebug() bool {
+	const release = buildMode
+
+	return release == "mode-debug" // want `string literal "mode-debug" duplicates constant modeDebug`
+}

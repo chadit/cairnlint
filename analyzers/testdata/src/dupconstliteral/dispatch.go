@@ -506,3 +506,22 @@ type sharedAliasValuer interface{ sharedValuer }
 func sharedAliasValuerReady(source sharedAliasValuer) bool {
 	return source.Value() == "label-ready" // want `string literal "label-ready" duplicates constant labelReady`
 }
+
+// pinnedValuer declares Value itself, and platformRepeatValuer repeats it in
+// linux builds only.
+type pinnedValuer interface {
+	platformRepeatValuer
+	Value() string
+}
+
+// pinnedValuerReady reports: pinnedValuer's own Value returns a string in
+// every build.
+func pinnedValuerReady(source pinnedValuer) bool {
+	return source.Value() == "label-ready" // want `string literal "label-ready" duplicates constant labelReady`
+}
+
+// takePinnedValuerReady reports: pinnedValuer's own Value fixes T to a string
+// in every build.
+func takePinnedValuerReady(source pinnedValuer) {
+	takeValue("label-ready", source) // want `string literal "label-ready" duplicates constant labelReady`
+}

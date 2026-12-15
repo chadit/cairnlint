@@ -65,3 +65,6 @@ type platformEmbed = phaseSource
 
 // platformValuerAlias is phaseValuer outside linux.
 type platformValuerAlias = phaseValuer
+
+// platformRepeatValuer declares no methods outside linux.
+type platformRepeatValuer = any

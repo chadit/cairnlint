@@ -44,7 +44,7 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 		constraints:    constraintKeys(pass),
 		initializers:   make(map[*types.Const]ast.Expr),
 		typeDefs:       make(map[*types.TypeName]ast.Expr),
-		inferred:       make(map[*types.Var]inferredSource),
+		inferred:       make(map[types.Object]inferredSource),
 		fixedConsts:    make(map[*types.Const]bool),
 		elidedNarrower: make(map[*ast.CompositeLit]bool),
 	}
@@ -76,7 +76,7 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 		// skips both, nested literals such as len("thaw") included.
 		switch typed := node.(type) {
 		case *ast.File:
-			return !inTestFile(pass.Fset, typed.Pos())
+			return !isTestFile(pass, typed)
 		case *ast.GenDecl:
 			return typed.Tok != token.CONST
 		}
@@ -104,13 +104,6 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 	return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
 }
 
-// inTestFile reports whether pos sits in a _test.go file. It reads the name
-// the file was parsed under, since a //line directive can rename the reported
-// position while the go command still compiles the file only into tests.
-func inTestFile(fset *token.FileSet, pos token.Pos) bool {
-	return strings.HasSuffix(fset.PositionFor(pos, false).Filename, "_test.go")
-}
-
 // inferredSource distinguishes results of the same call because different
 // arguments can determine their types. Range variables depend on the types
 // yielded by iteration, which can vary even when the container name stays fixed.
@@ -127,7 +120,7 @@ type dupConstChecker struct {
 	constraints  map[*token.File]string
 	initializers map[*types.Const]ast.Expr
 	typeDefs     map[*types.TypeName]ast.Expr
-	inferred     map[*types.Var]inferredSource
+	inferred     map[types.Object]inferredSource
 	fixedConsts  map[*types.Const]bool
 	// elidedNarrower marks each inner literal that omits its type, such as
 	// {"a"} in Rows{{"a"}} or Keys{{"a"}: 1}, inside a literal narrowerValues
@@ -139,8 +132,9 @@ type dupConstChecker struct {
 
 // collectInitializers records the expression that sets each constant the
 // package declares, including local ones and those in test files. A spec
-// without values repeats the last list above it, as Go does, so an implicitly
-// repeated constant reads the same expression its predecessor does.
+// without values repeats the last list above it, and its type, as Go does, so
+// an implicitly repeated constant reads the same expression its predecessor
+// does.
 func (dc *dupConstChecker) collectInitializers(insp *inspector.Inspector) {
 	insp.Preorder([]ast.Node{(*ast.GenDecl)(nil)}, func(node ast.Node) {
 		decl, isDecl := node.(*ast.GenDecl)
@@ -148,7 +142,10 @@ func (dc *dupConstChecker) collectInitializers(insp *inspector.Inspector) {
 			return
 		}
 
-		var values []ast.Expr
+		var (
+			values  []ast.Expr
+			written ast.Expr
+		)
 
 		for _, spec := range decl.Specs {
 			valueSpec, isValueSpec := spec.(*ast.ValueSpec)
@@ -157,15 +154,18 @@ func (dc *dupConstChecker) collectInitializers(insp *inspector.Inspector) {
 			}
 
 			if len(valueSpec.Values) > 0 {
-				values = valueSpec.Values
+				values, written = valueSpec.Values, valueSpec.Type
 			}
 
-			dc.recordInitializers(valueSpec.Names, values)
+			dc.recordInitializers(valueSpec.Names, values, written == nil)
 		}
 	})
 }
 
-func (dc *dupConstChecker) recordInitializers(names []*ast.Ident, values []ast.Expr) {
+// recordInitializers also records a constant declared without a type in
+// inferred, since it takes its initializer's type: const current =
+// labelDefault is untyped in linux builds and a Phase in others.
+func (dc *dupConstChecker) recordInitializers(names []*ast.Ident, values []ast.Expr, typeInferred bool) {
 	for index, name := range names {
 		named, isConst := dc.pass.TypesInfo.Defs[name].(*types.Const)
 		if !isConst || index >= len(values) {
@@ -173,6 +173,10 @@ func (dc *dupConstChecker) recordInitializers(names []*ast.Ident, values []ast.E
 		}
 
 		dc.initializers[named] = values[index]
+
+		if typeInferred {
+			dc.inferred[named] = inferredSource{value: values[index]}
+		}
 	}
 }
 
@@ -241,7 +245,7 @@ func (dc *dupConstChecker) stringConstsByValue() map[string][]*types.Const {
 
 	for ident, object := range dc.pass.TypesInfo.Defs {
 		strConst, isConst := object.(*types.Const)
-		if !isConst || strConst.Val().Kind() != constant.String || inTestFile(dc.pass.Fset, ident.Pos()) || !dc.fixed(strConst) {
+		if !isConst || strConst.Val().Kind() != constant.String || isTestFile(dc.pass, ident) || !dc.fixed(strConst) {
 			continue
 		}
 
@@ -2196,13 +2200,13 @@ func isTypedConst(named *types.Const) bool {
 // a swapped-out file can differ elsewhere. A value index picks an element
 // without deciding its type, so its names are skipped.
 func (dc *dupConstChecker) sharedWith(expr ast.Expr, use token.Pos) bool {
-	return dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(expr), use) && dc.namesSharedWith(expr, use, make(map[*types.Var]bool))
+	return dc.layoutBuildsWith(dc.pass.TypesInfo.TypeOf(expr), use) && dc.namesSharedWith(expr, use, make(map[types.Object]bool))
 }
 
 // namesSharedWith walks expr for sharedWith, and a selector there also needs
 // its receiver, and each embedded field it passes through, to have a layout
 // that builds with use.
-func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced map[*types.Var]bool) bool {
+func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced map[types.Object]bool) bool {
 	shared := true
 
 	ast.Inspect(expr, func(node ast.Node) bool {
@@ -2275,7 +2279,7 @@ func (dc *dupConstChecker) namesSharedWith(expr ast.Expr, use token.Pos, traced 
 // most calls, so string(label) is a string whatever label is, and a generic
 // result adds only the arguments it infers from. The second result is false
 // when a builtin like min takes the type from every argument.
-func (dc *dupConstChecker) callSharedWith(source inferredSource, use token.Pos, traced map[*types.Var]bool) (bool, bool) {
+func (dc *dupConstChecker) callSharedWith(source inferredSource, use token.Pos, traced map[types.Object]bool) (bool, bool) {
 	call, isCall := ast.Unparen(source.value).(*ast.CallExpr)
 	if !isCall {
 		return false, false
@@ -2326,7 +2330,7 @@ func decidingOperand(info *types.Info, node ast.Node) ast.Expr {
 // index, slice, or range reads through a pointer to an array, so with row
 // *labelRow, row[0] and range row take their type from labelRow, and what
 // operand points to must build with use as well.
-func (dc *dupConstChecker) operandSharedWith(operand ast.Expr, use token.Pos, traced map[*types.Var]bool) bool {
+func (dc *dupConstChecker) operandSharedWith(operand ast.Expr, use token.Pos, traced map[types.Object]bool) bool {
 	operandType := dc.pass.TypesInfo.TypeOf(operand)
 
 	return dc.layoutBuildsWith(operandType, use) && dc.layoutBuildsWith(pointee(operandType), use) &&
@@ -2482,30 +2486,68 @@ func (dc *dupConstChecker) embeddedFieldsBuildWith(holder types.Type, path []int
 	}
 
 	iface, isInterface := underlyingOf(holder).(*types.Interface)
+	if !isInterface {
+		return true
+	}
 
-	return !isInterface || dc.methodSourcesBuildWith(iface, iface.Method(path[len(path)-1]), use)
+	return dc.methodSourcesBuildWith(iface, iface.Method(path[len(path)-1]), use)
 }
 
 // methodSourcesBuildWith reports whether each interface iface embeds that
-// supplies method, and each one those embed in turn, has a layout that builds
-// with use. interface{ platformValuerAlias } takes Value from whichever shared
-// interface each build aliases, so Value can return a string in one build and
-// a Phase in another.
+// supplies method, and each one those embed, has a layout that builds with
+// use, since each build can alias an embedding differently. An interface
+// declaring method itself fixes its signature, as Go requires a repeated
+// method to be identical. Each embedding's name is checked, but a repeated
+// interface is walked once.
 func (dc *dupConstChecker) methodSourcesBuildWith(iface *types.Interface, method *types.Func, use token.Pos) bool {
-	for embedded := range iface.EmbeddedTypes() {
-		inner, isInterface := underlyingOf(embedded).(*types.Interface)
-		supplied, _, _ := types.LookupFieldOrMethod(embedded, false, method.Pkg(), method.Name())
+	visited := make(map[*types.Interface]bool)
 
-		if !isInterface || supplied == nil {
-			continue
+	var walk func(current *types.Interface) bool
+
+	walk = func(current *types.Interface) bool {
+		if declaresMethod(current, method) {
+			return true
 		}
 
-		if !dc.layoutBuildsWith(embedded, use) || !dc.methodSourcesBuildWith(inner, method, use) {
-			return false
+		for embedded := range current.EmbeddedTypes() {
+			inner, isInterface := underlyingOf(embedded).(*types.Interface)
+			supplied, _, _ := types.LookupFieldOrMethod(embedded, false, method.Pkg(), method.Name())
+
+			if !isInterface || supplied == nil {
+				continue
+			}
+
+			if !dc.layoutBuildsWith(embedded, use) {
+				return false
+			}
+
+			if visited[inner] {
+				continue
+			}
+
+			visited[inner] = true
+
+			if !walk(inner) {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	return walk(iface)
+}
+
+// declaresMethod reports whether iface lists a method with method's name
+// among its own, not only through an embedding.
+func declaresMethod(iface *types.Interface, method *types.Func) bool {
+	for explicit := range iface.ExplicitMethods() {
+		if explicit.Id() == method.Id() {
+			return true
 		}
 	}
 
-	return true
+	return false
 }
 
 // pointee returns what typ points to when it is a pointer, which a selector
@@ -2521,9 +2563,9 @@ func pointee(typ types.Type) types.Type {
 // nameSharedWith reports whether ident's declaration, and its type's layout,
 // build with use's file. Another package's declaration is judged by its file
 // name, the one build constraint export data keeps. An index, append, or range
-// takes its element type from that layout. A variable declared without a type
-// takes its initializer's type, whose names and layout must build with use too.
-func (dc *dupConstChecker) nameSharedWith(ident *ast.Ident, use token.Pos, traced map[*types.Var]bool) bool {
+// takes its element type from that layout. A variable or constant declared
+// without a type is checked through its initializer, whose type it takes.
+func (dc *dupConstChecker) nameSharedWith(ident *ast.Ident, use token.Pos, traced map[types.Object]bool) bool {
 	object := dc.pass.TypesInfo.ObjectOf(ident)
 	if object == nil || object.Pkg() == nil {
 		return true
@@ -2533,14 +2575,12 @@ func (dc *dupConstChecker) nameSharedWith(ident *ast.Ident, use token.Pos, trace
 		return false
 	}
 
-	variable, _ := object.(*types.Var)
-
-	source, inferred := dc.inferred[variable]
-	if !inferred || traced[variable] {
+	source, inferred := dc.inferred[object]
+	if !inferred || traced[object] {
 		return true
 	}
 
-	traced[variable] = true
+	traced[object] = true
 
 	return dc.initializerSharedWith(source, use, traced)
 }
@@ -2550,7 +2590,7 @@ func (dc *dupConstChecker) nameSharedWith(ident *ast.Ident, use token.Pos, trace
 // ranged value reads through, and a variable a multi-value call fills takes
 // only its own result, so _, picked := both(name, label, identity, identity)
 // reads label alone.
-func (dc *dupConstChecker) initializerSharedWith(source inferredSource, use token.Pos, traced map[*types.Var]bool) bool {
+func (dc *dupConstChecker) initializerSharedWith(source inferredSource, use token.Pos, traced map[types.Object]bool) bool {
 	if source.ranged {
 		return dc.operandSharedWith(source.value, use, traced)
 	}

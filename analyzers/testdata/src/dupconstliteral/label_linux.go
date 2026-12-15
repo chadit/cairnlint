@@ -64,3 +64,6 @@ type platformEmbed = stringSource
 
 // platformValuerAlias is stringValuer in linux builds.
 type platformValuerAlias = stringValuer
+
+// platformRepeatValuer repeats stringValuer's Value in linux builds.
+type platformRepeatValuer = stringValuer
