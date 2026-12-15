@@ -983,7 +983,7 @@ func (dc *dupConstChecker) varyingParamGroups(call genericCall, groups inference
 	var typeArgs []types.Type
 
 	for index, arg := range call.args {
-		if ident, ok := ast.Unparen(arg.expr).(*ast.Ident); ok && dc.pass.TypesInfo.Uses[ident] == types.Universe.Lookup("nil") {
+		if ident, ok := ast.Unparen(arg.expr).(*ast.Ident); ok && dc.pass.TypesInfo.Uses[ident] == types.Universe.Lookup(nilIdent) {
 			continue
 		}
 

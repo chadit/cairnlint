@@ -60,6 +60,14 @@ const (
 	builtinLen    = "len"
 )
 
+// nilIdent is the predeclared identifier nil. nilArgument shares the
+// spelling but is a shared-value key, not an identifier.
+const nilIdent = "nil"
+
+// synctestTestFunc is the name of synctest.Test, whose closure argument runs
+// in a bubble.
+const synctestTestFunc = "Test"
+
 // callMatcher names a function or method by the import path of its declaring
 // package and its name.
 type callMatcher struct {
@@ -212,9 +220,22 @@ func isTestFile(pass *analysis.Pass, pos ast.Node) bool {
 // or a repo-root `mocks/` directory. Used to exempt mock infrastructure from
 // rules that don't apply to test doubles.
 func isMockPath(filename string) bool {
+	return hasDirNamed(filename, "mocks")
+}
+
+// isTestDirPath reports whether filename lives in a directory named `test` at
+// any depth, the way isMockPath matches `mocks`. `tests/` and `testutil/`
+// don't match.
+func isTestDirPath(filename string) bool {
+	return hasDirNamed(filename, "test")
+}
+
+// hasDirNamed reports whether a directory in filename's path is named dirName.
+// It compares whole path elements, so `testdata` never matches `test`.
+func hasDirNamed(filename, dirName string) bool {
 	dir := filepath.Dir(filename)
 
-	return slices.Contains(strings.Split(dir, string(filepath.Separator)), "mocks")
+	return slices.Contains(strings.Split(dir, string(filepath.Separator)), dirName)
 }
 
 // hasTestFiles reports whether the pass contains any _test.go files.
@@ -259,7 +280,7 @@ func isInsideSynctestClosure(stack []ast.Node, info *types.Info) bool {
 	return isInsideClosureArgOf(stack, func(call *ast.CallExpr) bool {
 		callee := typeutil.StaticCallee(info, call)
 
-		return callee != nil && callee.Pkg() != nil && callee.Pkg().Path() == synctestPkgPath && callee.Name() == "Test"
+		return callee != nil && callee.Pkg() != nil && callee.Pkg().Path() == synctestPkgPath && callee.Name() == synctestTestFunc
 	})
 }
 

@@ -39,22 +39,6 @@ func AsAny(value reflect.Value) any {
 	return value.Interface()
 }
 
-// Inner is a struct that omitempty never omits.
-type Inner struct {
-	Count int
-}
-
-// Outer tags a struct field omitempty, which omitzero replaces.
-type Outer struct {
-	Inner Inner `json:"inner,omitempty"`
-}
-
-// Label tags a string omitempty, which does omit the empty string, so
-// omitzero stays quiet.
-type Label struct {
-	Name string `json:"name,omitempty"`
-}
-
 // Base is embedded in Derived.
 type Base struct {
 	ID int

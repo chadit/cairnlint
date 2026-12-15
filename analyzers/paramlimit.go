@@ -37,8 +37,11 @@ func paramLimitAnalyzer() *analysis.Analyzer {
 
 func runParamLimit(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
-		// Mocks mirror the signatures of the interfaces they stand in for.
-		if isMockPath(pass.Fset.Position(file.Pos()).Filename) {
+		// Mocks mirror the signatures of the interfaces they stand in for, and test
+		// helpers take fixtures such as a server, a config, and a bucket that don't
+		// belong in a request struct.
+		filename := pass.Fset.Position(file.Pos()).Filename
+		if isMockPath(filename) || isTestDirPath(filename) || isTestFile(pass, file) {
 			continue
 		}
 

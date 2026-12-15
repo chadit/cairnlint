@@ -131,5 +131,5 @@ func isResponseBodyField(expr ast.Expr, info *types.Info) bool {
 		recv = ptr.Elem()
 	}
 
-	return isNamedType(recv, httpPkgPath, "Response")
+	return isNamedType(recv, httpPkgPath, responseType)
 }

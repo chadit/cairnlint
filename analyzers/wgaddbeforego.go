@@ -151,7 +151,7 @@ func stmtConsumesWG(stmt ast.Stmt, receiver string, info *types.Info) bool {
 			return true
 		}
 
-		if sel.Sel.Name != "Wait" && sel.Sel.Name != "Done" {
+		if sel.Sel.Name != "Wait" && sel.Sel.Name != wgDoneMethod {
 			return true
 		}
 

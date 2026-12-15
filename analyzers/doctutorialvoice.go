@@ -46,6 +46,9 @@ const commentMarkerLen = len("//")
 // go/doc/comment strips the one space every line shares, so code needs two.
 const minSpaceIndent = 2
 
+// timeWord is "time" the English noun, as in "Run time", not a package path.
+const timeWord = "time"
+
 // docLineKind classifies a doc comment line by the block it belongs to.
 type docLineKind int
 
@@ -274,7 +277,7 @@ func reportOpenerAt(pass *analysis.Pass, start sentencePos, idents map[string]bo
 // the sentence describes something rather than instructing the reader.
 func isNounCompoundWord(word string) bool {
 	switch word {
-	case "of", "site", "sites", "case", "cases", "time", "times", "count", "counts", "graph", "stack":
+	case "of", "site", "sites", "case", "cases", timeWord, "times", "count", "counts", "graph", "stack":
 		return true
 	}
 

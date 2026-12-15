@@ -8,6 +8,10 @@ import (
 	"golang.org/x/tools/go/analysis"
 )
 
+// errorsPkgName is the name a file refers to the errors package by. The
+// check reads the identifier as written, not the resolved import path.
+const errorsPkgName = "errors"
+
 // sentinelErrorsAnalyzer returns an analyzer that flags sentinel error
 // declarations (var ErrFoo = errors.New(...)) in files not named errors.go.
 // Centralizing sentinel errors in errors.go makes them discoverable and
@@ -113,5 +117,5 @@ func isErrorsNewCall(expr ast.Expr) bool {
 		return false
 	}
 
-	return ident.Name == "errors" && sel.Sel.Name == "New"
+	return ident.Name == errorsPkgName && sel.Sel.Name == "New"
 }

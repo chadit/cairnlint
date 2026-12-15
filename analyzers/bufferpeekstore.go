@@ -284,5 +284,5 @@ func isBufferMethod(callee *ssa.Function, methodName string) bool {
 
 	obj := named.Obj()
 
-	return obj.Pkg() != nil && obj.Pkg().Path() == "bytes" && obj.Name() == "Buffer"
+	return obj.Pkg() != nil && obj.Pkg().Path() == bytesPkgPath && obj.Name() == "Buffer"
 }

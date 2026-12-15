@@ -30,7 +30,7 @@ import (
 // is not a float or complex.
 const asmConstPrefix = "const_"
 
-// The kinds a test-file diagnostic names, spelled as the declaring keyword.
+// These constants spell each kind a diagnostic names as its declaring keyword.
 const (
 	constKind = "const"
 	varKind   = "var"

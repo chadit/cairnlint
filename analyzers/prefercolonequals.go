@@ -76,7 +76,7 @@ func isZeroValueExpr(expr ast.Expr) bool {
 	case *ast.BasicLit:
 		return isZeroBasicLit(value)
 	case *ast.Ident:
-		return value.Name == "false" || value.Name == "nil"
+		return value.Name == "false" || value.Name == nilIdent
 	}
 
 	return false
