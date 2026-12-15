@@ -54,6 +54,12 @@ const (
 	asFunc          = "As"
 )
 
+// Several analyzers match these predeclared function names.
+const (
+	builtinAppend = "append"
+	builtinLen    = "len"
+)
+
 // callMatcher names a function or method by the import path of its declaring
 // package and its name.
 type callMatcher struct {

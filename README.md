@@ -595,7 +595,98 @@ confirm.
 | `buildergrow` | `strings.Builder` in loop without `Grow()` |
 | `mapprealloc` | Map populated in loop without capacity hint |
 | `literalsize` | Bare literal as an array length or channel capacity, or as a `make` size in tests, except the 0 length in `make([]T, 0, capacity)` |
+| `dupconstliteral` | Whole string literal equal to a same-package string constant in scope, used as a composite-literal element or value, an assignment, `+=`, or `var` value, a call argument, an `==`/`!=` operand, a `case` label, a `return` value, or an index key |
 | `typednilerror` | Typed nil returned as error interface (SSA) |
+
+`dupconstliteral` skips generated files, `_test.go` files,
+and `const` declarations. It skips map-literal keys and
+matches only whole literals. The constant must be usable at
+the literal and must come from the same package, outside a
+`_test.go` file. Implicitly repeated constants count.
+
+A constant must be available wherever the literal builds.
+Files with identical build lines can share constants. For
+files restricted by a platform suffix or cgo, the analyzer
+uses only constants that it can match to the same file or
+that are available in every build. A constant may refer to
+another constant in the package if that constant builds
+wherever the referring declaration does.
+
+The analyzer skips constants whose value depends on any of
+the following.
+
+- Another package's constant, such as `runtime.GOOS`.
+- A word-sized `uint` or `uintptr` value, such as
+  `unsafe.Sizeof`.
+- The `^` complement of a value of another package's integer
+  type.
+- A value of another package's floating-point or complex
+  type, whose precision can differ between builds.
+- An integer value of another package's type that `float32`
+  cannot represent exactly. Another build may make that type
+  a floating-point type.
+- Division (`/`) on a value of another package's type.
+  Integer division truncates, but floating-point division
+  does not.
+- The `+` operator on a value of another package's type.
+  Another build may make that type a string, in which case
+  `+` concatenates strings.
+- A call to `min` or `max` on values of another package's
+  type. Strings compare byte by byte.
+- A conversion of a `rune` or other integer to another
+  package's string type. Another build may make that type an
+  integer.
+- The `len` or `cap` of an array.
+
+Only untyped constants qualify when the type of the literal
+or its destination can change between builds. This includes
+parameter types, composite-literal elements and fields,
+promoted fields a key selects included, and map index keys.
+For assignments and `==` or `!=` comparisons, the analyzer
+also checks names used by the target or the other operand.
+For a selector there, it checks the receiver's type, even
+through a pointer, and the embedded fields and interfaces
+the selector passes through. It checks an explicit
+conversion or a type assertion only by the type it names,
+and a `make` or `new` call only by its type argument. It
+checks any other call only by its callee and result type
+when the callee fixes that type: a non-generic function, or
+a generic one whose results name no type parameter the call
+leaves Go to infer. It follows declared types, including the
+source type of a defined type. It treats imported aliases as
+build-dependent because it sees only one build of the
+dependency. Another package's functions, variables, and
+struct fields are build-dependent when declared in a file
+whose name carries a platform suffix. One limited only by a
+`//go:build` line stays with the reviewer. A constant whose
+declared type or initializer names a build-dependent type is
+skipped.
+
+A generic call parameter inferred as an interface accepts
+only an untyped replacement. The same restriction applies
+when the callee's type or a name the callee uses can change
+between builds, including when a call returns the function
+being called. For function literals, only the signature is
+checked. If another argument uses a build-dependent name,
+only untyped constants qualify for an inferred type
+parameter or a `min` or `max` operand. For an inferred type
+parameter, that argument counts only when it infers the same
+type parameter, or one tied to it. A constraint such as
+`S ~[]E` ties `S` to `E`, and so does a generic function
+argument whose type parameter fills both, such as
+`identity[T any](T) T` passed as the `func(A) B` of
+`apply[A, B any]`. When the callback type has build-specific
+definitions, a literal whose type is inferred through that
+callback accepts only an untyped replacement. A `min` or
+`max` operand still counts every other operand.
+
+An `==` or `!=` comparison with an untyped constant accepts
+a constant of any string type. If no constant fits the
+literal's own type, an explicit conversion can use a
+constant it can convert, including when the target is a type
+parameter. The source of `copy`, the argument of `len`,
+`print`, or `println`, and the spread string in `append`
+also accept other string types.
 
 ### net/http
 

@@ -184,7 +184,7 @@ func enclosingAppendSpread(stack []ast.Node, info *types.Info) string {
 // user-defined function that shadows the name is not matched.
 func isBuiltinAppend(fun ast.Expr, info *types.Info) bool {
 	ident, isIdent := fun.(*ast.Ident)
-	if !isIdent || ident.Name != "append" {
+	if !isIdent || ident.Name != builtinAppend {
 		return false
 	}
 
