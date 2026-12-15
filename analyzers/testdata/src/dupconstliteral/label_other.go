@@ -68,3 +68,6 @@ type platformValuerAlias = phaseValuer
 
 // platformRepeatValuer declares no methods outside linux.
 type platformRepeatValuer = any
+
+// platformModeListValuer declares no methods outside linux.
+type platformModeListValuer = any

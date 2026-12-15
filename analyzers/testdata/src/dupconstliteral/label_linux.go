@@ -67,3 +67,7 @@ type platformValuerAlias = stringValuer
 
 // platformRepeatValuer repeats stringValuer's Value in linux builds.
 type platformRepeatValuer = stringValuer
+
+// platformModeListValuer repeats listValuer's Value in linux builds, where
+// itemList[string] is []Mode.
+type platformModeListValuer = interface{ Value() []Mode }

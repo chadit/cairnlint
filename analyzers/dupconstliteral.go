@@ -349,6 +349,23 @@ func (dc *dupConstChecker) resolvesAt(ident *ast.Ident, declared token.Pos) bool
 	return found == object
 }
 
+// namesResolveAt reports whether every identifier in expr passes resolvesAt
+// at declared. A constant whose spec a later one repeats can read a name that
+// go/types recorded with the later spec's binding.
+func (dc *dupConstChecker) namesResolveAt(expr ast.Expr, declared token.Pos) bool {
+	resolves := true
+
+	ast.Inspect(expr, func(node ast.Node) bool {
+		if ident, isIdent := node.(*ast.Ident); isIdent {
+			resolves = resolves && dc.resolvesAt(ident, declared)
+		}
+
+		return resolves
+	})
+
+	return resolves
+}
+
 // importedComplement reports whether expr is ^x on a type that another
 // package defines. ^ sets every bit the type has, so ^dep.Mask(0) is 0xFF for
 // a uint8 Mask and 0xFFFF for a uint16.
@@ -2496,8 +2513,8 @@ func (dc *dupConstChecker) embeddedFieldsBuildWith(holder types.Type, path []int
 // methodSourcesBuildWith reports whether each interface iface embeds that
 // supplies method, and each one those embed, has a layout that builds with
 // use, since each build can alias an embedding differently. An interface
-// declaring method itself fixes its signature, as Go requires a repeated
-// method to be identical. Each embedding's name is checked, but a repeated
+// declaring method itself ends the walk, since Go requires a repeat to be
+// identical, once signatureBuildsWith accepts that declaration. A repeated
 // interface is walked once.
 func (dc *dupConstChecker) methodSourcesBuildWith(iface *types.Interface, method *types.Func, use token.Pos) bool {
 	visited := make(map[*types.Interface]bool)
@@ -2505,8 +2522,8 @@ func (dc *dupConstChecker) methodSourcesBuildWith(iface *types.Interface, method
 	var walk func(current *types.Interface) bool
 
 	walk = func(current *types.Interface) bool {
-		if declaresMethod(current, method) {
-			return true
+		if declared := declaredMethod(current, method); declared != nil {
+			return dc.signatureBuildsWith(declared.Type(), use)
 		}
 
 		for embedded := range current.EmbeddedTypes() {
@@ -2538,16 +2555,44 @@ func (dc *dupConstChecker) methodSourcesBuildWith(iface *types.Interface, method
 	return walk(iface)
 }
 
-// declaresMethod reports whether iface lists a method with method's name
-// among its own, not only through an embedding.
-func declaresMethod(iface *types.Interface, method *types.Func) bool {
+// signatureBuildsWith reports whether every type signature is built from, at
+// any depth, has a layout that builds with use. Go unifies interface methods
+// exactly, seeing through an alias anywhere, so Value() []itemList[string]
+// returns [][]Mode in linux builds and [][]string elsewhere.
+func (dc *dupConstChecker) signatureBuildsWith(signature types.Type, use token.Pos) bool {
+	pending := componentTypes(signature)
+	visited := make(map[types.Type]bool)
+
+	for len(pending) > 0 {
+		next := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+
+		if visited[next] {
+			continue
+		}
+
+		visited[next] = true
+
+		if !dc.layoutBuildsWith(next, use) {
+			return false
+		}
+
+		pending = append(pending, componentTypes(types.Unalias(next))...)
+	}
+
+	return true
+}
+
+// declaredMethod returns the method iface lists among its own with method's
+// name, or nil when iface has it only through an embedding.
+func declaredMethod(iface *types.Interface, method *types.Func) *types.Func {
 	for explicit := range iface.ExplicitMethods() {
 		if explicit.Id() == method.Id() {
-			return true
+			return explicit
 		}
 	}
 
-	return false
+	return nil
 }
 
 // pointee returns what typ points to when it is a pointer, which a selector
@@ -2578,6 +2623,10 @@ func (dc *dupConstChecker) nameSharedWith(ident *ast.Ident, use token.Pos, trace
 	source, inferred := dc.inferred[object]
 	if !inferred || traced[object] {
 		return true
+	}
+
+	if _, isConst := object.(*types.Const); isConst && !dc.namesResolveAt(source.value, object.Pos()) {
+		return false
 	}
 
 	traced[object] = true

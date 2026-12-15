@@ -503,6 +503,8 @@ flag dupconstliteral/dispatch.go:507 dupconstliteral
 flag dupconstliteral/dispatch.go:52 dupconstliteral
 flag dupconstliteral/dispatch.go:520 dupconstliteral
 flag dupconstliteral/dispatch.go:526 dupconstliteral
+flag dupconstliteral/dispatch.go:530 agentstubbody
+flag dupconstliteral/dispatch.go:548 agentstubbody
 flag dupconstliteral/dispatch.go:58 agentstubbody
 flag dupconstliteral/dispatch.go:63 dupconstliteral
 flag dupconstliteral/dispatch.go:67 agentstubbody
@@ -518,8 +520,8 @@ flag dupconstliteral/example.go:15 unreadname
 flag dupconstliteral/example.go:16 unreadname
 flag dupconstliteral/example.go:17 unreadname
 flag dupconstliteral/example.go:18 unreadname
-flag dupconstliteral/example.go:19 unreadname
 flag dupconstliteral/example.go:184 dupconstliteral
+flag dupconstliteral/example.go:19 unreadname
 flag dupconstliteral/example.go:203 dupconstliteral
 flag dupconstliteral/example.go:220 agentstubbody
 flag dupconstliteral/example.go:26 dupconstliteral
@@ -579,6 +581,7 @@ flag dupconstliteral/linewalk.go:5 unreadname
 flag dupconstliteral/mask.go:28 dupconstliteral
 flag dupconstliteral/mode.go:14 dupconstliteral
 flag dupconstliteral/mode.go:36 dupconstliteral
+flag dupconstliteral/mode.go:59 dupconstliteral
 flag dupconstliteral/note.go:105 dupconstliteral
 flag dupconstliteral/note.go:19 dupconstliteral
 flag dupconstliteral/note.go:24 agentstubbody
@@ -1209,6 +1212,8 @@ quiet dupconstliteral/dispatch.go:410 dupconstliteral
 quiet dupconstliteral/dispatch.go:418 dupconstliteral
 quiet dupconstliteral/dispatch.go:434 dupconstliteral
 quiet dupconstliteral/dispatch.go:458 dupconstliteral
+quiet dupconstliteral/dispatch.go:543 dupconstliteral
+quiet dupconstliteral/dispatch.go:557 dupconstliteral
 quiet dupconstliteral/slotdigit.go:9 dupconstliteral
 quiet dupconstliteral/shadow.go:15 dupconstliteral
 quiet dupconstliteral/conversion.go:54 dupconstliteral
@@ -1224,6 +1229,7 @@ quiet dupconstliteral/label.go:14 dupconstliteral
 quiet dupconstliteral/label.go:19 dupconstliteral
 quiet dupconstliteral/mode.go:7 unreadname
 quiet dupconstliteral/mode.go:20 dupconstliteral
+quiet dupconstliteral/mode.go:48 dupconstliteral
 quiet dupconstliteral/label.go:33 dupconstliteral
 quiet dupconstliteral/label.go:51 dupconstliteral
 quiet dupconstliteral/label.go:61 dupconstliteral

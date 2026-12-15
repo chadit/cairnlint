@@ -525,3 +525,34 @@ func pinnedValuerReady(source pinnedValuer) bool {
 func takePinnedValuerReady(source pinnedValuer) {
 	takeValue("label-ready", source) // want `string literal "label-ready" duplicates constant labelReady`
 }
+
+// takeValues infers T from value and from the slice source's Value returns.
+func takeValues[T any](value T, source interface{ Value() []T }) {}
+
+// listValuer declares Value itself, yet itemList[string] is []Mode in linux
+// builds, where platformModeListValuer repeats Value, and []string elsewhere.
+type listValuer interface {
+	platformModeListValuer
+	Value() itemList[string]
+}
+
+// takeListValuerDebug keeps its literal: in linux builds source's Value fixes
+// T to Mode, yet outside linux it fixes T to a string, which modeDebug cannot
+// fill.
+func takeListValuerDebug(source listValuer) {
+	takeValues("mode-debug", source)
+}
+
+// takeValueLists infers T from value and from the slices source's Value
+// returns.
+func takeValueLists[T any](value T, source interface{ Value() [][]T }) {}
+
+// nestedListValuer's Value names itemList[string] inside a slice, where
+// unification still sees through the alias.
+type nestedListValuer interface{ Value() []itemList[string] }
+
+// takeNestedListValuerDebug keeps its literal: source's Value returns [][]Mode
+// in linux builds and [][]string elsewhere.
+func takeNestedListValuerDebug(source nestedListValuer) {
+	takeValueLists("mode-debug", source)
+}

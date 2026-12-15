@@ -35,3 +35,26 @@ func releaseDebug() bool {
 
 	return release == "mode-debug" // want `string literal "mode-debug" duplicates constant modeDebug`
 }
+
+// shadowedDebug keeps its literal: current reads the package labelDefault, a
+// Phase outside linux. The repeated spec reads that same labelDefault where
+// the local one, untyped in every build, is in scope.
+func shadowedDebug() bool {
+	const (
+		labelDefault, current = buildMode, labelDefault
+		_, next
+	)
+
+	return current == "mode-debug"
+}
+
+// shadowedNextDebug reports: next repeats labelDefault where the local one,
+// buildMode's value, is in scope.
+func shadowedNextDebug() bool {
+	const (
+		labelDefault, current = buildMode, labelDefault
+		_, next
+	)
+
+	return next == "mode-debug" // want `string literal "mode-debug" duplicates constant modeDebug`
+}
