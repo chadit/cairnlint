@@ -2,6 +2,7 @@ package main_test
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -210,8 +211,6 @@ func TestHook(t *testing.T) { hook.SetHook() }
 `,
 	}
 
-	root := writeModule(t, sources)
-
 	// A replacement named hook_test.go keeps the production file it replaces
 	// out of the test-only check, since the vet config has no logical name.
 	// One beside the package named _buffer_test.go does too, since Go never
@@ -229,6 +228,8 @@ func TestHook(t *testing.T) { hook.SetHook() }
 	for _, testCase := range cases {
 		t.Run(testCase.replaced+" as "+testCase.replacementName, func(t *testing.T) {
 			t.Parallel()
+
+			root := writeOverlayModule(t, sources)
 
 			replacementDir := t.TempDir()
 			if testCase.besidePackage {
@@ -259,14 +260,16 @@ func TestUnreadNameVetOverlayRenamedAsm(t *testing.T) {
 
 	const asmFile = "stride.s"
 
-	root := writeModule(t, map[string]string{
+	sources := map[string]string{
 		fixtureFile: "package fixture\n\nconst (\n\tLimit  = 1\n\tstride = 2\n\tratio  = 0.5\n)\n",
 		asmFile:     "#include \"textflag.h\"\n",
-	})
+	}
 
 	for _, replacementName := range []string{"stride", "stride.h"} {
 		t.Run(replacementName, func(t *testing.T) {
 			t.Parallel()
+
+			root := writeOverlayModule(t, sources)
 
 			replacement := filepath.Join(t.TempDir(), replacementName)
 			if err := os.WriteFile(replacement, []byte("#define STRIDE const_stride\n"), 0o600); err != nil {
@@ -279,6 +282,18 @@ func TestUnreadNameVetOverlayRenamedAsm(t *testing.T) {
 			}
 		})
 	}
+}
+
+// writeOverlayModule copies files into a fresh module.
+// go vet caches a package by its directory and its file contents.
+// TestUnreadNameVetOverlayExternalTest's overlays copy each replaced file,
+// and TestUnreadNameVetOverlayRenamedAsm's subtests all write one stride.s
+// replacement, so parallel vet runs in one directory share a cache entry,
+// and one can read it before the other's stdout is stored.
+func writeOverlayModule(t *testing.T, files map[string]string) string {
+	t.Helper()
+
+	return writeModule(t, maps.Clone(files))
 }
 
 // vetWithOverlay runs the binary under go vet in root, with an overlay that
