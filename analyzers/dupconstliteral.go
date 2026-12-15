@@ -93,7 +93,8 @@ func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 		}
 
 		for _, expr := range valueOperands(node) {
-			narrowerSlot := !checker.typeBuildsWith(slots[expr], expr.Pos())
+			narrowerSlot := !checker.typeBuildsWith(slots[expr], expr.Pos()) ||
+				callee != nil && !checker.interfaceParamBuildsWith(slots[expr], expr.Pos())
 
 			checker.report(expr, &replacementContext{
 				source:      sources[expr],
@@ -497,6 +498,14 @@ func (dc *dupConstChecker) typeBuildsWith(typ types.Type, use token.Pos) bool {
 	return dc.everyTypeName(typ, func(name *types.TypeName) bool {
 		return dc.nameBuildsWith(name, use)
 	})
+}
+
+// interfaceParamBuildsWith reports whether an interface parameter slot comes
+// from files in each build of use. The interface takes any typed constant in
+// this build, so only its declaring file shows that another build may declare
+// the parameter as a string type of its own, as dep.Note is outside linux.
+func (dc *dupConstChecker) interfaceParamBuildsWith(slot types.Type, use token.Pos) bool {
+	return slot == nil || !types.IsInterface(slot) || dc.layoutBuildsWith(slot, use)
 }
 
 // layoutBuildsWith asks more than typeBuildsWith: an imported defined type
@@ -2516,10 +2525,10 @@ func (dc *dupConstChecker) embeddedPathSharedWith(sel *ast.SelectorExpr, use tok
 }
 
 // paramCalleeSharedWith is sharedWith for the callee a literal is passed to.
-// Go assigns each argument to its own parameter, whose declared type the
-// literal's slot already checks, so the method a selector reaches needs its
-// receiver, names, and embeddings to build with use, but not the rest of its
-// signature.
+// Go assigns each argument to its own parameter, and runDupConstLiteral checks
+// that parameter's type as the literal's slot, an interface one by its
+// declaring file, so the method a selector reaches needs its receiver, names,
+// and embeddings to build with use, but not the rest of its signature.
 func (dc *dupConstChecker) paramCalleeSharedWith(fun ast.Expr, use token.Pos) bool {
 	sel, isSelector := ast.Unparen(fun).(*ast.SelectorExpr)
 	if !isSelector || dc.pass.TypesInfo.Selections[sel] == nil {
@@ -2533,8 +2542,9 @@ func (dc *dupConstChecker) paramCalleeSharedWith(fun ast.Expr, use token.Pos) bo
 		dc.namesSharedWith(sel.X, use, traced) && dc.nameSharedWith(sel.Sel, use, traced)
 }
 
-// anySignature accepts every declared signature, for a caller whose literal
-// takes its type from a parameter slot checked on its own.
+// anySignature accepts every declared signature, for a call argument whose
+// parameter slot runDupConstLiteral checks on its own, interface parameters
+// included.
 func anySignature(types.Type, token.Pos) bool {
 	return true
 }

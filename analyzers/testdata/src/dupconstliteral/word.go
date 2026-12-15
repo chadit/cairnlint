@@ -161,3 +161,13 @@ func rowsWordName() Rows {
 func rowsWordPending() Rows {
 	return Rows{{"word-pending"}} // want `string literal "word-pending" duplicates constant wordPending`
 }
+
+// lookupNoteWordName keeps its literal: outside linux, Lookup takes a
+// dep.Note, a string type of its own, which wordName cannot fill.
+func lookupNoteWordName(s interface{ Lookup(dep.Note) }) {
+	s.Lookup("word-name")
+}
+
+func lookupNoteWordPending(s interface{ Lookup(dep.Note) }) {
+	s.Lookup("word-pending") // want `string literal "word-pending" duplicates constant wordPending`
+}
