@@ -837,6 +837,13 @@ flag paramlimit/example.go:99 agentstubbody
 flag paramlimit/example_test.go:1 externaltestpkg
 flag paramlimit/example_test.go:7 unreadname
 flag paramlimit/testinghandles.go:25 paramlimit
+flag paramlimit/wrapped_logger.go:10 agentstubbody
+flag paramlimit/wrapped_logger.go:15 agentstubbody
+flag paramlimit/wrapped_logger.go:15 paramlimit
+flag paramlimit/wrapped_logger.go:21 agentstubbody
+flag paramlimit/wrapped_logger.go:21 paramlimit
+flag paramlimit/wrapped_logger.go:26 agentstubbody
+flag paramlimit/wrapped_logger.go:26 paramlimit
 flag paramlimittestdir/test/example.go:5 agentstubbody
 flag poolresetbeforeput/example.go:14 typeassertnocheck
 flag poolresetbeforeput/example.go:16 poolresetbeforeput

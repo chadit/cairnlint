@@ -13,10 +13,12 @@ import (
 // may declare before the rule asks for a request struct or functional options.
 const maxDomainParams = 3
 
-// The logger and option exemptions match on these type-name suffixes rather
-// than a list of packages.
+// The logger and option exemptions match on a type-name suffix rather than a
+// list of packages. The logger also matches by its declaring package's name,
+// because a wrapper such as `*logger.Log` says nothing in its type name.
 const (
 	loggerTypeSuffix = "Logger"
+	loggerPkgName    = "logger"
 	optionTypeSuffix = "Option"
 )
 
@@ -113,7 +115,7 @@ func countDomainParams(info *types.Info, params *ast.FieldList) int {
 			continue
 		}
 
-		if !loggerSeen && hasNameSuffix(info.TypeOf(field.Type), loggerTypeSuffix) {
+		if !loggerSeen && isLoggerType(info.TypeOf(field.Type)) {
 			loggerSeen = true
 			nameCount--
 		}
@@ -143,6 +145,20 @@ func isExemptParam(info *types.Info, field *ast.Field) bool {
 	isContext := isNamedType(types.Unalias(typ), contextPkgPath, contextTypeName)
 
 	return isContext || isTestingType(typ) || isFuncType(typ)
+}
+
+// isLoggerType reports whether typ, after one pointer, is a named type whose
+// name ends in Logger or that a package named logger declares. The universe
+// type error is a named type with no package, so the package check guards
+// against a nil Pkg.
+func isLoggerType(typ types.Type) bool {
+	if hasNameSuffix(typ, loggerTypeSuffix) {
+		return true
+	}
+
+	named := namedTypeOf(typ)
+
+	return named != nil && named.Obj().Pkg() != nil && named.Obj().Pkg().Name() == loggerPkgName
 }
 
 // isFuncType reports whether typ's underlying type is a func signature, which
