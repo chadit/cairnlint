@@ -324,6 +324,10 @@ reported when the inner value implements that interface
 too. The interfaces checked are the predeclared `error`
 and the named ones declared in the package and in the
 packages it imports, the standard library included.
+A method with no parameters that calls a method on an
+unexported field of its own receiver gets no method
+finding, because callers in other packages cannot reach
+that field. It still counts toward the type-level report.
 Other thin forwarding is
 sometimes the point (an adapter at a package boundary),
 so the analyzer reports the shape and leaves the reason

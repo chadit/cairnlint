@@ -54,6 +54,10 @@ flag agentoutput/example_test.go:17 contextbackground
 flag agentoutput/example_test.go:22 contextbackground
 flag agentoutputdup/stub.go:6 agentstubbody
 flag agentoutputdup/stub_test.go:1 externaltestpkg
+flag agentpassthrough/accessor.go:28 agentpassthrough
+flag agentpassthrough/accessor.go:45 agentpassthrough
+flag agentpassthrough/accessor.go:63 agentpassthrough
+flag agentpassthrough/accessor.go:98 agentpassthrough
 flag agentpassthrough/interfaces.go:109 agentpassthrough
 flag agentpassthrough/interfaces.go:115 agentloneimpl
 flag agentpassthrough/interfaces.go:136 agentpassthrough
@@ -1381,6 +1385,9 @@ quiet agentloneimpl/iface.go:165 agentloneimpl
 quiet agentloneimpl/iface.go:188 agentloneimpl
 quiet agentloneimpl/iface.go:204 agentloneimpl
 quiet agentloneimpl/linedir/linedir.go:7 agentloneimpl
+quiet agentpassthrough/accessor.go:24 agentpassthrough
+quiet agentpassthrough/accessor.go:81 agentpassthrough
+quiet agentpassthrough/accessor.go:84 agentpassthrough
 quiet agentpassthrough/interfaces.go:45 agentpassthrough
 quiet agentpassthrough/interfaces.go:159 agentpassthrough
 quiet agentloneparam/params.go:15 agentloneparam

@@ -37,36 +37,36 @@ type Closer interface{ Close() error }
 
 // samePkg satisfies Closer by forwarding Close to a differently named method.
 type samePkg struct {
-	inner *engine
+	Inner *engine
 	n     int
 }
 
 // Close is required by Closer, which engine does not implement.
-func (s *samePkg) Close() error { return s.inner.Stop() }
+func (s *samePkg) Close() error { return s.Inner.Stop() }
 
 // Count does real work.
 func (s *samePkg) Count() int { s.n++; return s.n }
 
 // otherPkg satisfies api.Stopper.
 type otherPkg struct {
-	inner *engine
+	Inner *engine
 	n     int
 }
 
 // Shutdown is required by api.Stopper.
-func (o *otherPkg) Shutdown() error { return o.inner.Stop() }
+func (o *otherPkg) Shutdown() error { return o.Inner.Stop() }
 
 // Count does real work.
 func (o *otherPkg) Count() int { o.n++; return o.n }
 
 // labeled satisfies fmt.Stringer, which only the standard library declares.
 type labeled struct {
-	inner *engine
+	Inner *engine
 	n     int
 }
 
 // String is required by fmt.Stringer.
-func (l *labeled) String() string { return l.inner.Label() }
+func (l *labeled) String() string { return l.Inner.Label() }
 
 // Count does real work.
 func (l *labeled) Count() int { l.n++; return l.n }
@@ -89,24 +89,24 @@ func (w *wrapper) Halt(reason string) error { return w.inner.Halt(reason) }
 
 // plain forwards a method no interface declares.
 type plain struct {
-	inner *engine
+	Inner *engine
 	n     int
 }
 
 // Stop forwards to the engine.
-func (p *plain) Stop() error { return p.inner.Stop() } // want `^\[agent\] method plain\.Stop only forwards its arguments to p\.inner\.Stop`
+func (p *plain) Stop() error { return p.Inner.Stop() } // want `^\[agent\] method plain\.Stop only forwards its arguments to p\.Inner\.Stop`
 
 // Count does real work.
 func (p *plain) Count() int { p.n++; return p.n }
 
 // fileCloser holds a value that is itself an io.Closer, so the holder can go.
 type fileCloser struct {
-	file io.Closer
+	File io.Closer
 	n    int
 }
 
 // Close forwards to a value that implements io.Closer too.
-func (f *fileCloser) Close() error { return f.file.Close() } // want `^\[agent\] method fileCloser\.Close only forwards its arguments to f\.file\.Close`
+func (f *fileCloser) Close() error { return f.File.Close() } // want `^\[agent\] method fileCloser\.Close only forwards its arguments to f\.File\.Close`
 
 // Count does real work.
 func (f *fileCloser) Count() int { f.n++; return f.n }
@@ -127,13 +127,13 @@ func (p *pkgFwd) Count() int { p.n++; return p.n }
 
 // solo has one field, one required forwarder, and one plain forwarder, so
 // only the plain one is reported and the type is not.
-type solo struct{ inner *engine }
+type solo struct{ Inner *engine }
 
 // Close is required by Closer.
-func (s *solo) Close() error { return s.inner.Stop() }
+func (s *solo) Close() error { return s.Inner.Stop() }
 
 // Stop forwards to the engine.
-func (s *solo) Stop() error { return s.inner.Stop() } // want `^\[agent\] method solo\.Stop only forwards its arguments to s\.inner\.Stop`
+func (s *solo) Stop() error { return s.Inner.Stop() } // want `^\[agent\] method solo\.Stop only forwards its arguments to s\.Inner\.Stop`
 
 var (
 	_ Closer       = (*samePkg)(nil)
@@ -153,22 +153,22 @@ func (m *message) Text() string { return m.text }
 
 // statusErr must satisfy the predeclared error interface, which message does
 // not, so its forwarding Error stays.
-type statusErr struct{ msg *message }
+type statusErr struct{ Msg *message }
 
 // Error is required by error.
-func (e *statusErr) Error() string { return e.msg.Text() }
+func (e *statusErr) Error() string { return e.Msg.Text() }
 
 // Raw hands back the payload.
-func (e *statusErr) Raw() *message { return e.msg }
+func (e *statusErr) Raw() *message { return e.Msg }
 
 // labeledErr holds a value that is itself an error, so the holder can go.
 type labeledErr struct {
-	inner error
+	Inner error
 	n     int
 }
 
 // Error forwards to a value that implements error too.
-func (l *labeledErr) Error() string { return l.inner.Error() } // want `^\[agent\] method labeledErr\.Error only forwards its arguments to l\.inner\.Error`
+func (l *labeledErr) Error() string { return l.Inner.Error() } // want `^\[agent\] method labeledErr\.Error only forwards its arguments to l\.Inner\.Error`
 
 // Count does real work.
 func (l *labeledErr) Count() int { l.n++; return l.n }

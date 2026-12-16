@@ -80,13 +80,13 @@ func (s *Single) Sep() string {
 // pairList has two type parameters and does real work in one method, so only
 // the forwarder is flagged.
 type pairList[K comparable, V any] struct {
-	in   *inner
+	In   *inner
 	seen map[K]V
 }
 
 // Sep forwards to the wrapped joiner.
-func (p *pairList[K, V]) Sep() string { // want `^\[agent\] method pairList\.Sep only forwards its arguments to p\.in\.Sep`
-	return p.in.Sep()
+func (p *pairList[K, V]) Sep() string { // want `^\[agent\] method pairList\.Sep only forwards its arguments to p\.In\.Sep`
+	return p.In.Sep()
 }
 
 // Len reports how many entries have been seen.
