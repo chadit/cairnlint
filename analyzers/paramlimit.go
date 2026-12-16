@@ -40,7 +40,7 @@ func runParamLimit(pass *analysis.Pass) (any, error) {
 		// Mocks mirror the signatures of the interfaces they stand in for, and test
 		// helpers take fixtures such as a server, a config, and a bucket that don't
 		// belong in a request struct.
-		filename := pass.Fset.Position(file.Pos()).Filename
+		filename := pass.Fset.PositionFor(file.Pos(), false).Filename
 		if isMockPath(filename) || isTestDirPath(filename) || isTestFile(pass, file) {
 			continue
 		}
