@@ -2,7 +2,6 @@ package analyzers
 
 import (
 	"go/ast"
-	"go/token"
 	"slices"
 	"strings"
 
@@ -53,16 +52,8 @@ func runNoGenericError(pass *analysis.Pass) (any, error) {
 			return
 		}
 
-		if !isCallTo(call, pass.TypesInfo, callMatcher{pkgPath: errorsPkgPath, funcName: newFunc}) {
-			return
-		}
-
-		if len(call.Args) != 1 {
-			return
-		}
-
-		lit, isLit := call.Args[0].(*ast.BasicLit)
-		if !isLit || lit.Kind != token.STRING {
+		lit, isLiteral := literalErrorsNew(pass.TypesInfo, call)
+		if !isLiteral {
 			return
 		}
 

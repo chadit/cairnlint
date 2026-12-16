@@ -1,4 +1,4 @@
-package testinlineerror_test
+package testinlineerror
 
 import (
 	"errors"
@@ -50,12 +50,21 @@ func (s stubUploader) otherPackage() error {
 	return fakeerrors.New("uploaded a part past the manifest limit")
 }
 
+func parenthesizedCall() error {
+	return (errors.New("manifest has no parts")) // want `inline errors\.New returned in a test`
+}
+
+func parenthesizedMessage() error {
+	return errors.New(("manifest has no parts")) // want `inline errors\.New returned in a test`
+}
+
 func TestUploader(t *testing.T) {
 	uploader := newLimitedUploader()
 	_, chunkErr := firstChunk(nil)
 	errs := []error{
 		uploader.upload(1), chunkErr, rawMessage(), uploader.sentinel(),
 		uploader.wrapped(1), uploader.computed("bad part"), uploader.otherPackage(),
+		parenthesizedCall(), parenthesizedMessage(), dotImported(),
 	}
 
 	for _, err := range errs {

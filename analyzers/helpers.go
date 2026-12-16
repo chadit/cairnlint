@@ -2,6 +2,7 @@ package analyzers
 
 import (
 	"go/ast"
+	"go/token"
 	"go/types"
 	"path/filepath"
 	"slices"
@@ -273,6 +274,29 @@ func isCallTo(call *ast.CallExpr, info *types.Info, target callMatcher) bool {
 	pkg := obj.Pkg()
 
 	return pkg != nil && pkg.Path() == target.pkgPath
+}
+
+// literalErrorsNew returns the message literal when expr is a call to the
+// standard errors.New with a string literal argument. It strips parentheses
+// and resolves the callee through type info, so a parenthesized or
+// dot-imported call still matches.
+func literalErrorsNew(info *types.Info, expr ast.Expr) (*ast.BasicLit, bool) {
+	call, isCall := ast.Unparen(expr).(*ast.CallExpr)
+	if !isCall || len(call.Args) != 1 {
+		return nil, false
+	}
+
+	callee := typeutil.StaticCallee(info, call)
+	if callee == nil || callee.Pkg() == nil || callee.Pkg().Path() != errorsPkgPath || callee.Name() != newFunc {
+		return nil, false
+	}
+
+	lit, isLit := ast.Unparen(call.Args[0]).(*ast.BasicLit)
+	if !isLit || lit.Kind != token.STRING {
+		return nil, false
+	}
+
+	return lit, true
 }
 
 // isInsideSynctestClosure reports whether the node on top of stack sits in a

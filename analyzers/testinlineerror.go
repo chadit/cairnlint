@@ -2,7 +2,6 @@ package analyzers
 
 import (
 	"go/ast"
-	"go/token"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/inspect"
@@ -40,24 +39,11 @@ func runTestInlineError(pass *analysis.Pass) (any, error) {
 		}
 
 		for _, result := range ret.Results {
-			if isLiteralErrorsNew(pass, result) {
+			if _, isLiteral := literalErrorsNew(pass.TypesInfo, result); isLiteral {
 				pass.Reportf(result.Pos(), "inline errors.New returned in a test; return a sentinel error or wrap one with fmt.Errorf and %%w")
 			}
 		}
 	})
 
 	return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
-}
-
-// isLiteralErrorsNew reports whether expr is a call to the standard errors.New
-// whose message is a string literal.
-func isLiteralErrorsNew(pass *analysis.Pass, expr ast.Expr) bool {
-	call, isCall := expr.(*ast.CallExpr)
-	if !isCall || len(call.Args) != 1 || !isCallTo(call, pass.TypesInfo, callMatcher{pkgPath: errorsPkgPath, funcName: newFunc}) {
-		return false
-	}
-
-	lit, isLit := call.Args[0].(*ast.BasicLit)
-
-	return isLit && lit.Kind == token.STRING
 }
