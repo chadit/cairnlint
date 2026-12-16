@@ -16,19 +16,16 @@ trap 'echo "E: release-api.sh failed on line ${LINENO}" >&2' ERR
 #       requests that brought the commit onto the default branch. This is the
 #       input scripts/autorelease reads. On any failure OUTPUT_FILE is not
 #       written at all.
-#   scripts/release-api.sh dispatch BRANCH SHA
-#       Start the Release workflow from BRANCH with bump=minor and ref=SHA.
-#       Any answer outside 2xx fails.
 #
 # Environment:
-#   GH_TOKEN            token; records needs contents and pull-requests read,
-#                       dispatch needs actions write
+#   GH_TOKEN            token with contents and pull-requests read
 #   GITHUB_API_URL      REST API root, such as https://api.github.com
 #   GITHUB_REPOSITORY   owner/name of the repository
 
-RELEASE_WORKFLOW="release.yml"
+FETCH_ATTEMPTS=3
 TMPFILE=""
 
+warn() { echo "W: $*" >&2; }
 die() {
 	echo "E: $*" >&2
 	exit 1
@@ -61,10 +58,42 @@ request() {
 		"$@" "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/${path}"
 }
 
-# fetch prints one GET response. --fail turns an HTTP error into a failure, so
-# a missing response can never read as an empty pull request list.
+# retryable succeeds when a failed GET may pass on another try: curl could not
+# connect (exit 7) or timed out (exit 28), or the server sent an HTTP status
+# that curl's own --retry treats as transient. It fails for anything else.
+retryable() {
+	local curl_exit="$1" status="$2"
+	case "$curl_exit" in
+	7 | 28) return 0 ;;
+	22) [[ " 408 429 500 502 503 504 " == *" ${status} "* ]] ;;
+	*) return 1 ;;
+	esac
+}
+
+# fetch prints one GET response, trying at most FETCH_ATTEMPTS times with a
+# jittered wait between tries. --fail turns an HTTP error into a failure, so a
+# missing response can never read as an empty pull request list. The body is
+# printed only once a try succeeds, so a try that broke off partway leaves
+# nothing in the records.
 fetch() {
-	request "$1" --fail --retry 3
+	local path="$1"
+	local attempt curl_exit response status wait_seconds
+	for ((attempt = 1; ; attempt++)); do
+		curl_exit=0
+		response=$(request "$path" --fail --write-out $'\n%{http_code}') || curl_exit=$?
+		if ((curl_exit == 0)); then
+			printf '%s' "${response%$'\n'*}"
+			return 0
+		fi
+		status="${response##*$'\n'}"
+		retryable "$curl_exit" "$status" ||
+			die "GET ${path} failed on attempt ${attempt} of ${FETCH_ATTEMPTS} with curl exit ${curl_exit}, HTTP ${status}, which a retry cannot change"
+		((attempt < FETCH_ATTEMPTS)) ||
+			die "GET ${path} failed on all ${FETCH_ATTEMPTS} attempts, the last with curl exit ${curl_exit}, HTTP ${status}"
+		wait_seconds=$((attempt * 5 + RANDOM % 6))
+		warn "GET ${path} attempt ${attempt} of ${FETCH_ATTEMPTS} failed with curl exit ${curl_exit}, HTTP ${status}; retrying in ${wait_seconds}s"
+		sleep "$wait_seconds"
+	done
 }
 
 write_records() {
@@ -90,32 +119,13 @@ records() {
 	TMPFILE=""
 }
 
-# dispatch is never retried: a retry after GitHub accepted the first request
-# would start a second release.
-dispatch() {
-	[[ $# -eq 2 ]] || die "usage: release-api.sh dispatch BRANCH SHA"
-	local branch="$1" sha="$2"
-	# Both values go into JSON unescaped, so only plain names and SHAs pass.
-	[[ "$branch" =~ ^[A-Za-z0-9._/-]+$ ]] || die "branch '${branch}' has characters a branch name here never has"
-	[[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die "'${sha}' is not a full commit SHA"
-
-	TMPFILE=$(mktemp)
-	local status
-	status=$(printf '{"ref":"%s","inputs":{"bump":"minor","ref":"%s"}}' "$branch" "$sha" |
-		request "actions/workflows/${RELEASE_WORKFLOW}/dispatches" \
-			--request POST --data @- --output "$TMPFILE" --write-out '%{http_code}')
-	[[ "$status" == 2?? ]] || die "dispatching ${RELEASE_WORKFLOW} returned HTTP ${status}: $(<"$TMPFILE")"
-	echo "I: started ${RELEASE_WORKFLOW} on ${branch} for ${sha}" >&2
-}
-
 main() {
 	local action="${1:-}"
 	shift || true
 	require_env
 	case "$action" in
 	records) records "$@" ;;
-	dispatch) dispatch "$@" ;;
-	*) die "unknown action '${action}'; use records or dispatch" ;;
+	*) die "unknown action '${action}'; use records" ;;
 	esac
 }
 

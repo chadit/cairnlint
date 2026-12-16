@@ -138,16 +138,43 @@ jobs:
       contents: read
       actions: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
       # Starts release.yml through the API instead of calling it as a reusable
       # workflow, so it runs under its own concurrency group and releases
       # exactly the commit release-check checked.
+      #
+      # Only a connection that failed before the request went out is retried.
+      # Once GitHub may have accepted a dispatch, a second one would start a
+      # second release, which is why the action's own retries input stays off.
       - name: Start the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          ./scripts/ci-container.sh run --env GH_TOKEN --env GITHUB_API_URL --env GITHUB_REPOSITORY -- \
-            ./scripts/release-api.sh dispatch "${GITHUB_REF_NAME}" "${GITHUB_SHA}"
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const ref = process.env.GITHUB_REF_NAME;
+            const attempts = 3;
+            const start = () => github.rest.actions.createWorkflowDispatch({
+              ...context.repo,
+              workflow_id: 'release.yml',
+              ref,
+              inputs: { bump: 'minor', ref: context.sha },
+            });
+            for (let attempt = 1; ; attempt++) {
+              const error = await start().then(() => null, (failure) => failure);
+              if (error === null) {
+                core.info(`Started release.yml on ${ref} for ${context.sha} on attempt ${attempt} of ${attempts}.`);
+                return;
+              }
+              // Octokit turns a failed fetch into a status 500 error whose
+              // cause chain ends in the socket error. A failed connect
+              // syscall means no byte of the request was sent.
+              if (error.cause?.cause?.syscall !== 'connect') {
+                core.setFailed(`Attempt ${attempt} of ${attempts} failed after the request may have reached GitHub, so it is not retried: ${error.message}`);
+                return;
+              }
+              if (attempt === attempts) {
+                core.setFailed(`Attempt ${attempt} of ${attempts} could not connect, giving up: ${error.message}`);
+                return;
+              }
+              const seconds = attempt * 5 + Math.floor(Math.random() * 6);
+              core.warning(`Attempt ${attempt} of ${attempts} could not connect, retrying in ${seconds}s: ${error.message}`);
+              await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+            }

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -21,15 +22,11 @@ const (
 	releaseAPIScript = "../release-api.sh"
 	fakeToken        = "test-token-not-real"
 	fakeRepository   = "chadit/cairnlint"
-	fakeBranch       = "main"
-	dispatchPath     = "/repos/" + fakeRepository + "/actions/workflows/release.yml/dispatches"
 )
 
 type seenRequest struct {
-	method        string
 	path          string
 	authorization string
-	body          string
 }
 
 type fakeResponse struct {
@@ -57,14 +54,10 @@ func newFakeAPI(t *testing.T, responses map[string]fakeResponse) *fakeAPI {
 }
 
 func (api *fakeAPI) serve(writer http.ResponseWriter, request *http.Request) {
-	body, _ := io.ReadAll(request.Body)
-
 	api.mu.Lock()
 	api.seen = append(api.seen, seenRequest{
-		method:        request.Method,
 		path:          request.URL.RequestURI(),
 		authorization: request.Header.Get("Authorization"),
-		body:          string(body),
 	})
 	api.mu.Unlock()
 
@@ -73,10 +66,6 @@ func (api *fakeAPI) serve(writer http.ResponseWriter, request *http.Request) {
 		http.NotFound(writer, request)
 
 		return
-	}
-
-	if response.status == http.StatusFound {
-		writer.Header().Set("Location", "/elsewhere")
 	}
 
 	writer.WriteHeader(response.status)
@@ -284,120 +273,93 @@ func TestRecordsHTTPErrorLeavesNoRecords(t *testing.T) {
 	}
 }
 
-func TestDispatchStartsTheReleaseWorkflow(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		name     string
-		status   int
-		wantCode int
-	}{
-		{name: "204 no content starts the release", status: http.StatusNoContent, wantCode: 0},
-		{name: "200 with run details starts the release", status: http.StatusOK, wantCode: 0},
-		{name: "422 rejected fails", status: http.StatusUnprocessableEntity, wantCode: 1},
-		{name: "302 redirect fails", status: http.StatusFound, wantCode: 1},
-		{name: "503 unavailable fails without a retry", status: http.StatusServiceUnavailable, wantCode: 1},
-	}
-
-	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
-			t.Parallel()
-
-			api := newFakeAPI(t, map[string]fakeResponse{dispatchPath: {status: testCase.status}})
-
-			code, stderr := runReleaseAPI(t, api, "dispatch", fakeBranch, ownerSHA)
-			if code != testCase.wantCode {
-				t.Errorf("dispatch exit code %d on HTTP %d, want %d; stderr:\n%s", code, testCase.status, testCase.wantCode, stderr)
-			}
-
-			requests := api.requests()
-			if len(requests) != 1 {
-				t.Fatalf("fake API got %d requests, want exactly 1 dispatch with no retry", len(requests))
-			}
-
-			assertDispatchRequest(t, requests[0])
-		})
-	}
-}
-
-func assertDispatchRequest(t *testing.T, seen seenRequest) {
-	t.Helper()
-
-	if seen.method != http.MethodPost || seen.path != dispatchPath {
-		t.Errorf("request = %s %s, want POST %s", seen.method, seen.path, dispatchPath)
-	}
-
-	if seen.authorization != "Bearer "+fakeToken {
-		t.Errorf("Authorization = %q, want the token as a bearer", seen.authorization)
-	}
-
-	var body struct {
-		Inputs map[string]string `json:"inputs"`
-		Ref    string            `json:"ref"`
-	}
-
-	if err := json.Unmarshal([]byte(seen.body), &body); err != nil {
-		t.Fatalf("dispatch body %q is not JSON: %v", seen.body, err)
-	}
-
-	want := map[string]string{"bump": "minor", "ref": ownerSHA}
-	if body.Ref != fakeBranch || len(body.Inputs) != len(want) || body.Inputs["bump"] != want["bump"] ||
-		body.Inputs["ref"] != want["ref"] {
-		t.Errorf("dispatch body = %s, want ref %q and inputs %v", seen.body, fakeBranch, want)
-	}
-}
-
-func TestDispatchRejectsAnInvalidSHAWithoutCalling(t *testing.T) {
-	t.Parallel()
-
-	api := newFakeAPI(t, map[string]fakeResponse{dispatchPath: {status: http.StatusNoContent}})
-
-	if code, _ := runReleaseAPI(t, api, "dispatch", fakeBranch, `abc","inputs":{}`); code == 0 {
-		t.Errorf("dispatch accepted a SHA that would break out of the JSON body")
-	}
-
-	if requests := api.requests(); len(requests) != 0 {
-		t.Errorf("fake API got %d requests for an invalid SHA, want none", len(requests))
-	}
-}
-
-// fakeCurl stands in for curl. It logs its arguments one per line, copies any
-// header file it was handed by descriptor, and answers 204 to a dispatch.
+// fakeCurl stands in for curl. It logs its arguments, copies any header file
+// handed to it by descriptor, and answers each call from the next
+// "EXIT_CODE HTTP_STATUS" line of the plan file beside it, or 0 and 200 once
+// the plan runs out. A timeout prints part of a body, as real curl does when a
+// transfer breaks off.
 const fakeCurl = `#!/usr/bin/env bash
 set -euo pipefail
 log_dir="$(dirname "$0")"
 printf '%s\n' "$@" >>"${log_dir}/argv.log"
+write_out=""
+previous=""
 for arg in "$@"; do
 	if [[ "$arg" == @/dev/fd/* ]]; then
 		cat "${arg#@}" >>"${log_dir}/headers.log"
 	fi
+	if [[ "$previous" == --write-out ]]; then
+		write_out="$arg"
+	fi
+	previous="$arg"
 done
-if [[ " $* " == *" --write-out "* ]]; then
-	printf '204'
-	exit 0
+exit_code=0
+status=200
+plan="${log_dir}/plan"
+if [[ -s "$plan" ]]; then
+	read -r exit_code status <"$plan"
+	tail -n +2 "$plan" >"${plan}.next"
+	mv "${plan}.next" "$plan"
 fi
-printf '[]'
+case "$exit_code" in
+0) printf '[]' ;;
+28) printf '{"partial' ;;
+esac
+printf '%s' "${write_out//'%{http_code}'/$status}"
+if [[ "$exit_code" != 0 ]]; then
+	echo "curl: (${exit_code}) fake failure" >&2
+fi
+exit "$exit_code"
 `
+
+// fakeSleep stands in for sleep, so a retry costs no time, and logs each wait.
+const fakeSleep = `#!/usr/bin/env bash
+printf '%s\n' "$1" >>"$(dirname "$0")/sleep.log"
+`
+
+// installFakeTools writes the fake curl, the fake sleep, and the curl plan into
+// a fresh directory and returns it with a PATH that finds the fakes first.
+func installFakeTools(t *testing.T, plan []string) (string, string) {
+	t.Helper()
+
+	binDir := t.TempDir()
+
+	files := map[string]string{"curl": fakeCurl, "sleep": fakeSleep}
+	if len(plan) > 0 {
+		files["plan"] = strings.Join(plan, "\n") + "\n"
+	}
+
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(content), 0o700); err != nil {
+			t.Fatalf("write fake %s: %v", name, err)
+		}
+	}
+
+	return binDir, binDir + string(os.PathListSeparator) + os.Getenv("PATH")
+}
+
+// curlCalls counts the calls the fake curl got, one Authorization header each.
+func curlCalls(t *testing.T, binDir string) int {
+	t.Helper()
+
+	headers, err := os.ReadFile(filepath.Join(binDir, "headers.log"))
+	if err != nil {
+		t.Fatalf("read fake curl header log: %v", err)
+	}
+
+	return bytes.Count(headers, []byte("Authorization: Bearer "+fakeToken))
+}
 
 func TestTokenNeverInCurlArguments(t *testing.T) {
 	t.Parallel()
 
-	binDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(binDir, "curl"), []byte(fakeCurl), 0o700); err != nil {
-		t.Fatalf("write fake curl: %v", err)
-	}
-
-	path := binDir + string(os.PathListSeparator) + os.Getenv("PATH")
+	binDir, path := installFakeTools(t, nil)
 	workDir := t.TempDir()
 	commits := writeCommits(t, workDir, ownerSHA)
 
-	for _, args := range [][]string{
-		{"records", commits, filepath.Join(workDir, "records.json")},
-		{"dispatch", fakeBranch, ownerSHA},
-	} {
-		if code, stderr := runReleaseAPIWithPath(t, "http://127.0.0.1:9", path, args...); code != 0 {
-			t.Fatalf("%s exit code %d with the fake curl, want 0; stderr:\n%s", args[0], code, stderr)
-		}
+	code, stderr := runReleaseAPIWithPath(t, "http://127.0.0.1:9", path, "records", commits, filepath.Join(workDir, "records.json"))
+	if code != 0 {
+		t.Fatalf("records exit code %d with the fake curl, want 0; stderr:\n%s", code, stderr)
 	}
 
 	argv, err := os.ReadFile(filepath.Join(binDir, "argv.log"))
@@ -409,13 +371,112 @@ func TestTokenNeverInCurlArguments(t *testing.T) {
 		t.Errorf("curl arguments contain the token:\n%s", argv)
 	}
 
-	headers, err := os.ReadFile(filepath.Join(binDir, "headers.log"))
-	if err != nil {
-		t.Fatalf("read fake curl header log: %v", err)
+	wantCalls := 2 // the commit and pull request calls
+	if got := curlCalls(t, binDir); got != wantCalls {
+		t.Errorf("token reached curl through a descriptor %d time(s), want %d", got, wantCalls)
+	}
+}
+
+// TestRecordsRetriesOnlyWhatARetryCanChange drives the commit call through the
+// plan; the pull request call that follows always succeeds.
+func TestRecordsRetriesOnlyWhatARetryCanChange(t *testing.T) {
+	t.Parallel()
+
+	// refused is the plan line for curl's exit 7, which a refused connection
+	// gives before any HTTP status exists.
+	const refused = "7 000"
+
+	cases := []struct {
+		name       string
+		plan       []string
+		wantCalls  int
+		wantSleeps int
+		wantOK     bool
+	}{
+		{name: "refused connection is retried", plan: []string{refused}, wantCalls: 3, wantSleeps: 1, wantOK: true},
+		{name: "timeout is retried and its partial body dropped", plan: []string{"28 000"}, wantCalls: 3, wantSleeps: 1, wantOK: true},
+		{name: "HTTP 503 is retried", plan: []string{"22 503"}, wantCalls: 3, wantSleeps: 1, wantOK: true},
+		{name: "HTTP 429 is retried", plan: []string{"22 429"}, wantCalls: 3, wantSleeps: 1, wantOK: true},
+		{name: "two refusals then an answer", plan: []string{refused, refused}, wantCalls: 4, wantSleeps: 2, wantOK: true},
+		{name: "three refusals fail", plan: []string{refused, refused, refused}, wantCalls: 3, wantSleeps: 2},
+		{name: "HTTP 404 fails at once", plan: []string{"22 404"}, wantCalls: 1},
+		{name: "HTTP 401 fails at once", plan: []string{"22 401"}, wantCalls: 1},
+		{name: "unresolved host fails at once", plan: []string{"6 000"}, wantCalls: 1},
 	}
 
-	wantCalls := 3 // the commit and pull request calls, then the dispatch
-	if got := bytes.Count(headers, []byte("Authorization: Bearer "+fakeToken)); got != wantCalls {
-		t.Errorf("token reached curl through a descriptor %d time(s), want %d:\n%s", got, wantCalls, headers)
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			binDir, path := installFakeTools(t, testCase.plan)
+			workDir := t.TempDir()
+			output := filepath.Join(workDir, "records.json")
+
+			code, stderr := runReleaseAPIWithPath(t, "http://127.0.0.1:9", path,
+				"records", writeCommits(t, workDir, ownerSHA), output)
+			if (code == 0) != testCase.wantOK {
+				t.Fatalf("records exit code %d, want success %v; stderr:\n%s", code, testCase.wantOK, stderr)
+			}
+
+			if got := curlCalls(t, binDir); got != testCase.wantCalls {
+				t.Errorf("curl ran %d time(s), want %d; stderr:\n%s", got, testCase.wantCalls, stderr)
+			}
+
+			assertJitteredWaits(t, binDir, testCase.wantSleeps)
+
+			if testCase.wantSleeps > 0 && !strings.Contains(stderr, "W: GET commits/"+ownerSHA+" attempt 1 of 3 failed") {
+				t.Errorf("stderr does not warn about the retried attempt:\n%s", stderr)
+			}
+
+			assertRecordsOutput(t, output, testCase.wantOK)
+		})
+	}
+}
+
+// assertJitteredWaits checks that the script slept want times and that the
+// wait after attempt N lies between 5N and 5N+5 seconds.
+func assertJitteredWaits(t *testing.T, binDir string, want int) {
+	t.Helper()
+
+	content, err := os.ReadFile(filepath.Join(binDir, "sleep.log"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read fake sleep log: %v", err)
+	}
+
+	waits := strings.Fields(string(content))
+	if len(waits) != want {
+		t.Fatalf("slept %d time(s) %v, want %d", len(waits), waits, want)
+	}
+
+	for index, wait := range waits {
+		seconds, err := strconv.Atoi(wait)
+		attempt := index + 1
+
+		if err != nil || seconds < 5*attempt || seconds > 5*attempt+5 {
+			t.Errorf("wait after attempt %d = %q, want whole seconds from %d to %d", attempt, wait, 5*attempt, 5*attempt+5)
+		}
+	}
+}
+
+// assertRecordsOutput checks that a run that succeeded wrote exactly the
+// answered bodies, and that a failed run wrote no records file.
+func assertRecordsOutput(t *testing.T, output string, wantOK bool) {
+	t.Helper()
+
+	content, err := os.ReadFile(output)
+	if !wantOK {
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("records file exists after a failed run (read error %v), want none", err)
+		}
+
+		return
+	}
+
+	if err != nil {
+		t.Fatalf("read records: %v", err)
+	}
+
+	if want := `{"commit":[],"pulls":[]}` + "\n"; string(content) != want {
+		t.Errorf("records = %q, want %q", content, want)
 	}
 }
