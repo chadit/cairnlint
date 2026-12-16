@@ -32,6 +32,9 @@ import (
 // goItem names the go directive among the module paths of a go.mod state.
 const goItem = "go"
 
+// goBinary is the go command runGo starts, found on PATH.
+const goBinary = "go"
+
 // Go releases are published as versions of this module, one per platform,
 // within minutes of each other, so one platform's listing dates them all.
 const (
@@ -423,7 +426,7 @@ func readState(ctx context.Context) (map[string]string, error) {
 func runGo(ctx context.Context, args ...string) ([]byte, error) {
 	var stderr bytes.Buffer
 
-	cmd := exec.CommandContext(ctx, "go", args...) // #nosec G204 -- always the go tool; callers pass go subcommands and module queries
+	cmd := exec.CommandContext(ctx, goBinary, args...) // #nosec G204 -- always the go tool; callers pass go subcommands and module queries
 	cmd.Stderr = &stderr
 
 	out, err := cmd.Output()

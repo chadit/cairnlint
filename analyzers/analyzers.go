@@ -2,6 +2,10 @@ package analyzers
 
 import "golang.org/x/tools/go/analysis"
 
+// httpGroupName is the display heading of the category for net/http
+// analyzers, not an import path to match against.
+const httpGroupName = "net/http"
+
 // Category groups related analyzers for display in `cairnlint linters`.
 // The ordering of categories and analyzers here drives both registration
 // order and human-facing listings, so there is one source of truth.
@@ -66,7 +70,7 @@ func Categories() []Category {
 			},
 		},
 		{
-			Name: "net/http",
+			Name: httpGroupName,
 			Analyzers: []*analysis.Analyzer{
 				noDefaultHTTPClientAnalyzer(),
 				httpClientTimeoutAnalyzer(),

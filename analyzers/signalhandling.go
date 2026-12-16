@@ -30,7 +30,7 @@ var serverMethodNames = map[string]bool{ //nolint:gochecknoglobals // package-in
 
 func runSignalHandling(pass *analysis.Pass) (any, error) {
 	// Only relevant for package main where main() runs as an entry point.
-	if pass.Pkg.Name() != "main" {
+	if pass.Pkg.Name() != mainPkgName {
 		return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
 	}
 
@@ -45,7 +45,7 @@ func runSignalHandling(pass *analysis.Pass) (any, error) {
 
 	insp.Preorder(nodeFilter, func(node ast.Node) {
 		funcDecl, isFuncDecl := node.(*ast.FuncDecl)
-		if !isFuncDecl || funcDecl.Name.Name != "main" || funcDecl.Body == nil {
+		if !isFuncDecl || funcDecl.Name.Name != mainFuncName || funcDecl.Body == nil {
 			return
 		}
 

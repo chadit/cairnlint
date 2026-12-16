@@ -63,7 +63,7 @@ func checkExportedFunc(pass *analysis.Pass, funcDecl *ast.FuncDecl) {
 		return
 	}
 
-	kind := "func"
+	kind := funcKind
 	if funcDecl.Recv != nil {
 		kind = "method"
 	}

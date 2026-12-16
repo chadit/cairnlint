@@ -44,7 +44,7 @@ func runWGDoneInWGGo(pass *analysis.Pass) (any, error) {
 
 		// Check if this is a .Done() call on a WaitGroup.
 		sel, isSel := call.Fun.(*ast.SelectorExpr)
-		if !isSel || sel.Sel.Name != "Done" {
+		if !isSel || sel.Sel.Name != wgDoneMethod {
 			return true
 		}
 

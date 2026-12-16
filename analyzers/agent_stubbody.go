@@ -152,7 +152,7 @@ func allTrivialResults(pass *analysis.Pass, ret *ast.ReturnStmt) bool {
 func isTrivialResult(pass *analysis.Pass, expr ast.Expr) bool {
 	switch typed := expr.(type) {
 	case *ast.Ident:
-		return typed.Name == "nil"
+		return typed.Name == nilIdent
 	case *ast.BasicLit:
 		return true
 	case *ast.CallExpr:
@@ -230,5 +230,5 @@ func kindOf(funcDecl *ast.FuncDecl) string {
 		return "method"
 	}
 
-	return "func"
+	return funcKind
 }
