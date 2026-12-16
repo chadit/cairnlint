@@ -18,6 +18,10 @@ type passthroughMethod struct {
 	name   string
 	target string
 	pos    token.Pos
+	// readsHiddenField marks a no-parameter forwarder that calls a method on an
+	// unexported field of its own receiver, which code in other packages cannot
+	// name. It gets no method finding but still counts toward the type-level one.
+	readsHiddenField bool
 }
 
 // receiverMethods counts one receiver's methods and keeps the ones that only
@@ -39,10 +43,11 @@ type passthroughIndex struct {
 }
 
 // agentPassthroughAnalyzer flags methods that only forward their arguments to
-// another value, and types whose every method does so (Fowler's Middle Man),
-// skipping forwarders an interface requires. It is agent-only because
-// forwarding is still sometimes the point, as in a boundary adapter or a
-// facade narrowing a wide type, and only an LLM can weigh the reason.
+// another value, and types whose every method does so (Fowler's Middle Man).
+// It skips forwarders an interface requires, and reports no method finding for
+// a no-parameter method call on an unexported receiver field. It is agent-only
+// because a boundary adapter or a facade narrowing a wide type forwards on
+// purpose.
 func agentPassthroughAnalyzer() *analysis.Analyzer {
 	return &analysis.Analyzer{
 		Name: "agentpassthrough",
@@ -121,12 +126,48 @@ func recordMethod(pass *analysis.Pass, decl ast.Decl, byReceiver map[string]*rec
 	sel, forwards := forwardTarget(funcDecl)
 	if forwards {
 		methods.forward = append(methods.forward, passthroughMethod{
-			inner:  pass.TypesInfo.Types[sel.X].Type,
-			name:   funcDecl.Name.Name,
-			target: renderSelector(sel),
-			pos:    funcDecl.Name.Pos(),
+			inner:            pass.TypesInfo.Types[sel.X].Type,
+			name:             funcDecl.Name.Name,
+			readsHiddenField: callsHiddenReceiverField(pass, funcDecl, sel),
+			target:           renderSelector(sel),
+			pos:              funcDecl.Name.Pos(),
 		})
 	}
+}
+
+// callsHiddenReceiverField reports whether funcDecl takes no parameters and
+// sel calls a method on an unexported field of funcDecl's own receiver. Code
+// in other packages cannot name that field, so such a method is how callers
+// there use it, not a forward they could skip.
+func callsHiddenReceiverField(pass *analysis.Pass, funcDecl *ast.FuncDecl, sel *ast.SelectorExpr) bool {
+	if funcDecl.Type.Params.NumFields() != 0 {
+		return false
+	}
+
+	fieldSel, isSel := sel.X.(*ast.SelectorExpr)
+	if !isSel || !isOwnReceiver(pass, funcDecl, fieldSel.X) {
+		return false
+	}
+
+	selection := pass.TypesInfo.Selections[fieldSel]
+
+	return selection != nil && selection.Kind() == types.FieldVal && !selection.Obj().Exported()
+}
+
+// isOwnReceiver reports whether expr names funcDecl's receiver variable,
+// matched by object so a local or package-level value that shares the
+// receiver's name does not count.
+func isOwnReceiver(pass *analysis.Pass, funcDecl *ast.FuncDecl, expr ast.Expr) bool {
+	base, isIdent := expr.(*ast.Ident)
+	names := funcDecl.Recv.List[0].Names
+
+	if !isIdent || len(names) != 1 {
+		return false
+	}
+
+	used := pass.TypesInfo.Uses[base]
+
+	return used != nil && used == pass.TypesInfo.Defs[names[0]]
 }
 
 // forwardsPhrase says that all count methods forward, in the singular for one
@@ -157,6 +198,10 @@ func (index *passthroughIndex) report(pass *analysis.Pass, recv string, methods 
 	}
 
 	for _, method := range forward {
+		if method.readsHiddenField {
+			continue
+		}
+
 		pass.Reportf(method.pos, "[agent] method %s.%s only forwards its arguments to %s and adds no behavior of its own", recv, method.name, method.target)
 	}
 }
