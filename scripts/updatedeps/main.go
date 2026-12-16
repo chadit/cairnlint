@@ -32,7 +32,8 @@ import (
 // goItem names the go directive among the module paths of a go.mod state.
 const goItem = "go"
 
-// goBinary is the go command runGo starts, found on PATH.
+// goBinary is the go command runGo starts, found on PATH. goItem shares its
+// spelling but names a go.mod directive, not a program.
 const goBinary = "go"
 
 // Go releases are published as versions of this module, one per platform,

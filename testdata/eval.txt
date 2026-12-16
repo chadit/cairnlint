@@ -760,6 +760,9 @@ flag nofortestfunc/example.go:4 nofortestfunc
 flag nofortestfunc/example.go:4 nogetterprefix
 flag nofortestfunc/example.go:9 agentstubbody
 flag nofortestfunc/example.go:9 nofortestfunc
+flag nogenericerror/dotimport.go:3 nodotimport
+flag nogenericerror/dotimport.go:7 nogenericerror
+flag nogenericerror/dotimport.go:8 nogenericerror
 flag nogenericerror/example.go:10 nogenericerror
 flag nogenericerror/example.go:11 nogenericerror
 flag nogenericerror/example.go:12 nogenericerror
@@ -1011,6 +1014,15 @@ flag testhelper/example_test.go:22 unreadname
 flag testhelper/example_test.go:25 unreadname
 flag testhelper/example_test.go:6 testhelper
 flag testhelper/example_test.go:6 unreadname
+flag testinlineerror/dotimport_test.go:1 externaltestpkg
+flag testinlineerror/dotimport_test.go:3 nodotimport
+flag testinlineerror/dotimport_test.go:6 testinlineerror
+flag testinlineerror/example_test.go:1 externaltestpkg
+flag testinlineerror/example_test.go:20 testinlineerror
+flag testinlineerror/example_test.go:27 testinlineerror
+flag testinlineerror/example_test.go:34 testinlineerror
+flag testinlineerror/example_test.go:54 testinlineerror
+flag testinlineerror/example_test.go:58 testinlineerror
 flag teststructuredblock/example.go:4 agentstubbody
 flag teststructuredblock/example_test.go:1 externaltestpkg
 flag teststructuredblock/example_test.go:11 teststructuredblock
@@ -1184,6 +1196,7 @@ quiet prefercolonequals/zero.go:6 prefercolonequals
 quiet prefercutlast/example.go:41 prefercutlast
 quiet urlclone/example.go:28 urlclone
 quiet literalsize/example_test.go:14 literalsize
+quiet testinlineerror/example_test.go:50 testinlineerror
 quiet dupconstliteral/example.go:119 dupconstliteral
 quiet dupconstliteral/example.go:213 dupconstliteral
 quiet dupconstliteral/example.go:225 dupconstliteral

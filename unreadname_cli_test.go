@@ -225,6 +225,9 @@ func TestHook(t *testing.T) { hook.SetHook() }
 		{replaced: hookFile, replacementName: "_buffer_test.go", besidePackage: true},
 	}
 
+	// Each case uses its own module. go vet caches a package's diagnostics by
+	// its directory and file bytes, which these cases otherwise share. A second
+	// vet can read that entry before stdout is stored and exit 0 with no report.
 	for _, testCase := range cases {
 		t.Run(testCase.replaced+" as "+testCase.replacementName, func(t *testing.T) {
 			t.Parallel()
