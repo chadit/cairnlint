@@ -2,6 +2,7 @@ package agentpassthrough
 
 import (
 	"io"
+	"sync"
 	"sync/atomic"
 )
 
@@ -67,4 +68,38 @@ func (c *Clock) Tick(name string) int {
 	c.name = name
 
 	return c.ticks
+}
+
+// Meter reads the hidden count through a dereferenced receiver in Reading and
+// a parenthesized field in Peek, the same field as m.count.Load(), so neither
+// read is reported.
+type Meter struct {
+	count atomic.Int64
+	name  string
+}
+
+// Reading reports the count through a dereferenced receiver.
+func (m *Meter) Reading() int64 { return (*m).count.Load() }
+
+// Peek reports the count through a parenthesized field.
+func (m *Meter) Peek() int64 { return (m.count).Load() }
+
+// Rename labels the meter.
+func (m *Meter) Rename(name string) { m.name = name }
+
+// Cache calls New, a function field of its hidden pool and not a method, so
+// Fresh is still reported.
+type Cache struct {
+	pool sync.Pool
+	hits int
+}
+
+// Fresh builds a buffer through the pool's New field.
+func (c *Cache) Fresh() any { return c.pool.New() } // want `^\[agent\] method Cache\.Fresh only forwards its arguments to c\.pool\.New`
+
+// Take hands out a pooled buffer and counts the hit.
+func (c *Cache) Take() any {
+	c.hits++
+
+	return c.pool.Get()
 }

@@ -144,7 +144,14 @@ func callsHiddenReceiverField(pass *analysis.Pass, funcDecl *ast.FuncDecl, sel *
 		return false
 	}
 
-	fieldSel, isSel := sel.X.(*ast.SelectorExpr)
+	// A function field such as sync.Pool.New is called the same way, but it is
+	// not a method, so its forward stays reported.
+	callee := pass.TypesInfo.Selections[sel]
+	if callee == nil || callee.Kind() != types.MethodVal {
+		return false
+	}
+
+	fieldSel, isSel := ast.Unparen(sel.X).(*ast.SelectorExpr)
 	if !isSel || !isOwnReceiver(pass, funcDecl, fieldSel.X) {
 		return false
 	}
@@ -156,8 +163,14 @@ func callsHiddenReceiverField(pass *analysis.Pass, funcDecl *ast.FuncDecl, sel *
 
 // isOwnReceiver reports whether expr names funcDecl's receiver variable,
 // matched by object so a local or package-level value that shares the
-// receiver's name does not count.
+// receiver's name does not count. A dereferenced or parenthesized receiver,
+// as in (*r).n, still names it.
 func isOwnReceiver(pass *analysis.Pass, funcDecl *ast.FuncDecl, expr ast.Expr) bool {
+	expr = ast.Unparen(expr)
+	if star, isStar := expr.(*ast.StarExpr); isStar {
+		expr = ast.Unparen(star.X)
+	}
+
 	base, isIdent := expr.(*ast.Ident)
 	names := funcDecl.Recv.List[0].Names
 
