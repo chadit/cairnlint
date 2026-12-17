@@ -76,9 +76,13 @@ func evalCorpora(t *testing.T) (string, []corpus) {
 
 	src := filepath.Join(testdata, "src")
 
+	// The eval file was recorded on Linux and some fixtures split by build
+	// tag, so every host loads the corpora as Linux to report the same lines.
+	const targetOS = "GOOS=linux"
+
 	return src, []corpus{
-		{dir: src, env: []string{"GOPATH=" + testdata, "GO111MODULE=off", emptyGoFlags, agentModeOn}},
-		{dir: filepath.Join(testdata, "gomod121"), env: []string{emptyGoFlags, agentModeOn}},
+		{dir: src, env: []string{"GOPATH=" + testdata, "GO111MODULE=off", emptyGoFlags, agentModeOn, targetOS}},
+		{dir: filepath.Join(testdata, "gomod121"), env: []string{emptyGoFlags, agentModeOn, targetOS}},
 	}
 }
 

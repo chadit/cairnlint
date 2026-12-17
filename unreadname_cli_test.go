@@ -304,8 +304,15 @@ func writeOverlayModule(t *testing.T, files map[string]string) string {
 func vetWithOverlay(t *testing.T, root, replaced, replacement string) toolRun {
 	t.Helper()
 
+	// go vet keys the overlay by the package's path with symlinks resolved,
+	// so a key under macOS's /var temp link, not /private/var, never matches.
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	overlay, err := json.Marshal(map[string]map[string]string{
-		"Replace": {filepath.Join(root, replaced): replacement},
+		"Replace": {filepath.Join(resolvedRoot, replaced): replacement},
 	})
 	if err != nil {
 		t.Fatal(err)
