@@ -43,9 +43,15 @@ tidy: ## go mod tidy
 MIN_AGE_DAYS := 3
 
 # pinact runs as a one-shot so nothing is installed; the token keeps it under the API rate limit.
-update-deps: ## Move Go modules, the go directive, and action pins to the newest release at least MIN_AGE_DAYS old
+# scripts/updatedeps moves PINACT_VERSION under the same rule as go.mod, to a new major too. Make
+# has already read this file when the recipe starts, so a run uses the pin it found and the next
+# run the new one. From v2 on, Go puts the major in the module path, which PINACT_MAJOR supplies.
+PINACT_VERSION := v5.0.2
+PINACT_MAJOR := $(firstword $(subst ., ,$(PINACT_VERSION)))
+
+update-deps: ## Move Go modules, the go directive, PINACT_VERSION, and action pins to the newest release at least MIN_AGE_DAYS old
 	$(GO) run ./scripts/updatedeps -min-age-days $(MIN_AGE_DAYS)
-	GITHUB_TOKEN="$$(gh auth token)" $(GO) run github.com/suzuki-shunsuke/pinact/v3/cmd/pinact@latest run --update --min-age $(MIN_AGE_DAYS)
+	GITHUB_TOKEN="$$(gh auth token)" $(GO) run github.com/suzuki-shunsuke/pinact/$(PINACT_MAJOR)/cmd/pinact@$(PINACT_VERSION) run --update --min-age $(MIN_AGE_DAYS)
 
 clean: ## Remove the local binary and the go test cache
 	$(GO) clean -testcache

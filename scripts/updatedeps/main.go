@@ -4,6 +4,11 @@
 // younger than the wait enters the tree. `make update-deps` runs it from the
 // repository root.
 //
+// A module version is old enough when its proxy .info time and the time the
+// Go module index first saw it are both before the cutoff, because a publisher
+// can backdate the commit time .info carries. A Go release is dated by .info
+// alone, because the index does not record golang.org/toolchain.
+//
 // Each move runs `go get` and `go mod tidy`, then checks every version the
 // move changed. When minimal version selection raised another module or the
 // Go version to one inside the wait, or to one with no known publish time,
@@ -56,11 +61,13 @@ type release struct {
 
 type updater struct {
 	log    *slog.Logger
+	index  *moduleIndex
 	cutoff time.Time
 }
 
 func main() {
 	minAgeDays := flag.Int("min-age-days", 0, "skip versions published fewer than this many days ago")
+	indexURL := flag.String("index", defaultIndex, "the Go module index that dates when the proxy first saw a version")
 
 	flag.Parse()
 
@@ -70,10 +77,13 @@ func main() {
 		os.Exit(1)
 	}
 
+	cutoff := time.Now().AddDate(0, 0, -*minAgeDays)
 	upd := updater{
 		log:    logger,
-		cutoff: time.Now().AddDate(0, 0, -*minAgeDays),
+		index:  newModuleIndex(logger, *indexURL, cutoff),
+		cutoff: cutoff,
 	}
+
 	if err := upd.run(context.Background()); err != nil {
 		logger.Error("update failed", "error", err)
 		os.Exit(1)
@@ -81,7 +91,8 @@ func main() {
 }
 
 // run visits each go.mod item once, re-reading go.mod before every step so a
-// module that an earlier move added or raised is judged from where it now is.
+// module that an earlier move added or raised is judged from where it now is,
+// then moves the Makefile's pinact pin.
 func (u *updater) run(ctx context.Context) error {
 	visited := map[string]bool{}
 
@@ -93,7 +104,7 @@ func (u *updater) run(ctx context.Context) error {
 
 		name, ok := nextItem(state, visited)
 		if !ok {
-			return nil
+			return u.updatePinact(ctx)
 		}
 
 		visited[name] = true
@@ -115,16 +126,28 @@ func nextItem(state map[string]string, visited map[string]bool) (string, bool) {
 }
 
 func (u *updater) updateItem(ctx context.Context, name, current string) error {
-	releases, err := listReleases(ctx, name)
-	if err != nil {
+	releases, pick, err := u.choose(ctx, name, current)
+	if err != nil || pick == "" {
 		return err
+	}
+
+	return u.apply(ctx, name, releases[pick].getArg)
+}
+
+// choose returns the item's releases and the newest one newer than current
+// that both gates allow, or "" when there is none or an undated version is
+// held.
+func (u *updater) choose(ctx context.Context, name, current string) (map[string]release, string, error) {
+	releases, err := listReleases(ctx, name, current)
+	if err != nil {
+		return nil, "", err
 	}
 
 	currentSemver := semverOf(name, current)
 
 	newer := newerReleases(currentSemver, slices.Collect(maps.Keys(releases)))
 	if len(newer) == 0 {
-		return nil
+		return releases, "", nil
 	}
 
 	queries := make([]string, 0, len(newer))
@@ -134,7 +157,7 @@ func (u *updater) updateItem(ctx context.Context, name, current string) error {
 
 	times, err := publishTimes(ctx, queries)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 
 	published := make(map[string]time.Time, len(releases))
@@ -142,11 +165,15 @@ func (u *updater) updateItem(ctx context.Context, name, current string) error {
 		published[v] = times[rel.query]
 	}
 
-	pick, err := pickVersion(currentSemver, published, u.cutoff)
-	if err != nil {
+	pick, err := u.pickFirstSeen(ctx, currentSemver, releases, published)
+	if errors.Is(err, errNoPublishTime) {
 		u.log.Warn("leaving item where it is", "item", name, "version", current, "reason", err)
 
-		return nil
+		return releases, "", nil
+	}
+
+	if err != nil {
+		return nil, "", err
 	}
 
 	if pick != newer[0] {
@@ -154,11 +181,43 @@ func (u *updater) updateItem(ctx context.Context, name, current string) error {
 			"published", published[newer[0]].Format(time.RFC3339), "moving_to", pick)
 	}
 
-	if pick == "" {
-		return nil
+	return releases, pick, nil
+}
+
+// pickFirstSeen is pickVersion with the index's first-seen time as a second
+// gate on a module version: one the proxy first saw after the cutoff is
+// skipped for the newest older one.
+func (u *updater) pickFirstSeen(ctx context.Context, current string,
+	releases map[string]release, published map[string]time.Time,
+) (string, error) {
+	pick, err := pickVersion(current, published, u.cutoff)
+	if err != nil || pick == "" || !indexed(releases[pick].query) {
+		return pick, err
 	}
 
-	return u.apply(ctx, name, releases[pick].getArg)
+	candidates := maps.Clone(published)
+
+	if indexErr := u.index.catchUp(ctx); indexErr != nil {
+		return "", indexErr
+	}
+
+	for pick != "" {
+		seen, young := u.index.firstSeen(releases[pick].query)
+		if !young {
+			return pick, nil
+		}
+
+		u.log.Info("skipped a version the proxy first saw after the cutoff", "version", releases[pick].query,
+			"first_seen", seen.UTC().Format(time.RFC3339))
+		delete(candidates, pick)
+
+		pick, err = pickVersion(current, candidates, u.cutoff)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	return "", nil
 }
 
 // apply moves one item and keeps the move only when every other version it
@@ -228,10 +287,42 @@ func (u *updater) youngChanges(ctx context.Context, before map[string]string, mo
 		return nil, err
 	}
 
+	var young, modules []string
+
+	for _, query := range queries {
+		published := times[query]
+
+		switch {
+		case published.IsZero() || published.After(u.cutoff):
+			young = append(young, query)
+		case indexed(query):
+			modules = append(modules, query)
+		}
+	}
+
+	moduleYoung, err := u.firstSeenAfterCutoff(ctx, modules)
+	if err != nil {
+		return nil, err
+	}
+
+	return slices.Sorted(slices.Values(append(young, moduleYoung...))), nil
+}
+
+// firstSeenAfterCutoff returns the path@version queries the index shows the
+// proxy first saw after the cutoff.
+func (u *updater) firstSeenAfterCutoff(ctx context.Context, queries []string) ([]string, error) {
+	if len(queries) == 0 {
+		return nil, nil
+	}
+
+	if err := u.index.catchUp(ctx); err != nil {
+		return nil, err
+	}
+
 	var young []string
 
-	for _, query := range slices.Sorted(slices.Values(queries)) {
-		if published := times[query]; published.IsZero() || published.After(u.cutoff) {
+	for _, query := range queries {
+		if _, seen := u.index.firstSeen(query); seen {
 			young = append(young, query)
 		}
 	}
@@ -312,8 +403,18 @@ func queryOf(name, version string) string {
 	return name + "@" + version
 }
 
+// indexed reports whether the index dates a path@version query. It records
+// module versions but not golang.org/toolchain, which dates Go releases.
+func indexed(query string) bool {
+	return !strings.HasPrefix(query, toolchainModule+"@")
+}
+
 // listReleases returns every version the item can move to, keyed by semver.
-func listReleases(ctx context.Context, name string) (map[string]release, error) {
+func listReleases(ctx context.Context, name, current string) (map[string]release, error) {
+	if name == pinactModule {
+		return listPinactReleases(ctx, current)
+	}
+
 	if name != goItem {
 		versions, err := listVersions(ctx, name)
 		if err != nil {
