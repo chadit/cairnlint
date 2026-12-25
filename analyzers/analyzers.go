@@ -140,6 +140,7 @@ func Categories() []Category {
 				docParamBlockAnalyzer(),
 				docTutorialVoiceAnalyzer(),
 				testStructuredBlockAnalyzer(),
+				missingFuncDocAnalyzer(),
 			},
 		},
 		{

@@ -107,7 +107,7 @@ func isExportedName(name string) bool {
 // framework expects: TestXxx, BenchmarkXxx, FuzzXxx, ExampleXxx, and
 // TestMain.
 func isTestFrameworkFunc(name string) bool {
-	if name == "TestMain" {
+	if name == testMainFunc {
 		return true
 	}
 
