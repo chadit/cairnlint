@@ -22,6 +22,8 @@ func wgDoneInWGGoAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runWGDoneInWGGo compares the receivers of Done and Go, because a Done call
+// inside wg.Go can belong to another WaitGroup.
 func runWGDoneInWGGo(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

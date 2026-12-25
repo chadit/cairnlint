@@ -38,6 +38,8 @@ func agentLoneParamAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runAgentLoneParam runs recordReferences over the whole package before it
+// reports, because one call that passes a different value clears a parameter.
 func runAgentLoneParam(pass *analysis.Pass) (any, error) {
 	if skipUncountablePass(pass) {
 		return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
@@ -73,6 +75,10 @@ func collectCallees(pass *analysis.Pass) map[*types.Func]*calleeUsage {
 	return usage
 }
 
+// addCallee tracks an unexported function or method that has a body and at
+// least one parameter. It leaves out variadic ones and ones that declare type
+// parameters of their own. A call to a tracked method through an interface is
+// not counted.
 func addCallee(pass *analysis.Pass, decl ast.Decl, usage map[*types.Func]*calleeUsage) {
 	funcDecl, isFunc := decl.(*ast.FuncDecl)
 	if !isFunc || funcDecl.Body == nil || funcDecl.Name.IsExported() {
@@ -129,6 +135,8 @@ func recordReferences(pass *analysis.Pass, usage map[*types.Func]*calleeUsage) {
 	markEscapes(pass, callees, usage)
 }
 
+// markCall records the arguments of a call to a tracked function. A call
+// through a function value resolves to no function and is ignored.
 func markCall(pass *analysis.Pass, call *ast.CallExpr, usage map[*types.Func]*calleeUsage) {
 	ident := identOf(call.Fun)
 	if ident == nil {
@@ -146,6 +154,9 @@ func markCall(pass *analysis.Pass, call *ast.CallExpr, usage map[*types.Func]*ca
 	}
 }
 
+// markEscapes passes markEscape each identifier that callees does not hold.
+// The callees set has the identifiers written directly in call position, so a
+// function called in parentheses counts as an escape.
 func markEscapes(pass *analysis.Pass, callees map[*ast.Ident]bool, usage map[*types.Func]*calleeUsage) {
 	for _, file := range pass.Files {
 		ast.Inspect(file, func(node ast.Node) bool {
@@ -159,6 +170,9 @@ func markEscapes(pass *analysis.Pass, callees map[*ast.Ident]bool, usage map[*ty
 	}
 }
 
+// markEscape marks a tracked function whose name appears outside call
+// position, because the arguments it may get through that use are not
+// recorded.
 func markEscape(pass *analysis.Pass, ident *ast.Ident, usage map[*types.Func]*calleeUsage) {
 	obj, isFunc := pass.TypesInfo.Uses[ident].(*types.Func)
 	if !isFunc {
@@ -171,6 +185,9 @@ func markEscape(pass *analysis.Pass, ident *ast.Ident, usage map[*types.Func]*ca
 	}
 }
 
+// identOf returns expr when it is an identifier, or the selected name of a
+// selector such as pkg.F. Any other expression, a parenthesized one included,
+// gives nil.
 func identOf(expr ast.Expr) *ast.Ident {
 	switch node := expr.(type) {
 	case *ast.Ident:
@@ -222,6 +239,9 @@ func paramPositions(funcDecl *ast.FuncDecl) map[int]*ast.Ident {
 	return positions
 }
 
+// sharedConstant returns the display text of the constant or nil that every
+// call in callSet passes at index. It answers false when one call passes
+// something else or has too few arguments.
 func sharedConstant(pass *analysis.Pass, callSet [][]ast.Expr, index int) (string, bool) {
 	var shared constantArg
 

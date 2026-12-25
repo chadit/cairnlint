@@ -29,6 +29,8 @@ func selfReceiverAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runSelfReceiver skips an unnamed receiver, because there is no name to
+// judge.
 func runSelfReceiver(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

@@ -36,6 +36,9 @@ type singleCallWrapper struct {
 	target string
 }
 
+// runSingleCallWrapper leaves out a wrapper the package uses as a value, which
+// has no call to replace there, and one whose name ignoredFuncNames returns,
+// which another build can define differently.
 func runSingleCallWrapper(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {
@@ -75,6 +78,8 @@ func runSingleCallWrapper(pass *analysis.Pass) (any, error) {
 	return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
 }
 
+// asSingleCallWrapper answers false when a result type differs from the
+// callee's, because such a wrapper hides that type on purpose.
 func asSingleCallWrapper(pass *analysis.Pass, funcDecl *ast.FuncDecl) (*types.Func, singleCallWrapper, bool) {
 	call := returnedCall(funcDecl)
 	if call == nil {
@@ -189,6 +194,8 @@ func forwardsVariadic(sig *types.Signature, call *ast.CallExpr) bool {
 	return call.Ellipsis != token.NoPos
 }
 
+// paramIndex returns the position in params of the parameter that arg names.
+// Any other argument, such as a field of a parameter, reports false.
 func paramIndex(pass *analysis.Pass, params *types.Tuple, arg ast.Expr) (int, bool) {
 	ident, isIdent := ast.Unparen(arg).(*ast.Ident)
 	if !isIdent {
@@ -278,6 +285,8 @@ func dropValueUses(pass *analysis.Pass, insp *inspector.Inspector, wrappers map[
 	}
 }
 
+// hasLinkname looks for a linkname directive, which can tie the function to
+// a name in another package where no call is visible.
 func hasLinkname(doc *ast.CommentGroup) bool {
 	if doc == nil {
 		return false
@@ -346,6 +355,8 @@ func declNames(decl ast.Decl) []string {
 	return nil
 }
 
+// valueSpecNames returns the names the value specs declare, including blank
+// ones, in source order.
 func valueSpecNames(specs []ast.Spec) []string {
 	var names []string
 

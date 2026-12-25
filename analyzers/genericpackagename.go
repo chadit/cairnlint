@@ -32,6 +32,8 @@ func genericPackageNameAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runGenericPackageName reports on the first file only, because every file
+// in the package repeats the same name.
 func runGenericPackageName(pass *analysis.Pass) (any, error) {
 	if len(pass.Files) == 0 {
 		return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results

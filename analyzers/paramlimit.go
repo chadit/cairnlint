@@ -37,6 +37,9 @@ func paramLimitAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runParamLimit checks declared functions and methods, interface methods, and
+// struct fields written as func(...). It skips _test.go files and files under
+// a directory named mocks or test.
 func runParamLimit(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
 		// Mocks mirror the signatures of the interfaces they stand in for, and test
@@ -85,6 +88,8 @@ func checkFuncFields(pass *analysis.Pass, fields *ast.FieldList) {
 	}
 }
 
+// checkParamLimit counts domain parameters only, so the ones
+// countDomainParams leaves out never push a function over the limit.
 func checkParamLimit(pass *analysis.Pass, name *ast.Ident, funcType *ast.FuncType) {
 	count := countDomainParams(pass.TypesInfo, funcType.Params)
 	if count <= maxDomainParams {

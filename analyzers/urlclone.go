@@ -28,6 +28,8 @@ func urlCloneAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runURLClone looks for two kinds of shallow copy, a maps.Clone call on
+// url.Values and a dereferenced *url.URL.
 func runURLClone(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

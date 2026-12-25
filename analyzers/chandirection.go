@@ -21,6 +21,9 @@ func chanDirectionAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runChanDirection visits every function type, so interface methods,
+// function literals, and callback fields are checked along with
+// declarations.
 func runChanDirection(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

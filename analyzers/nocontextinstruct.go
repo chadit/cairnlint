@@ -21,6 +21,8 @@ func noContextInStructAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runNoContextInStruct covers anonymous struct types as well as declared ones,
+// since a value of either can outlive the request.
 func runNoContextInStruct(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

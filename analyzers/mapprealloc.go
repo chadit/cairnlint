@@ -33,6 +33,8 @@ func mapPreallocAnalyzer() *analysis.Analyzer {
 	return analyzer
 }
 
+// runMapPrealloc checks one statement list at a time, because the map and
+// the loop that fills it have to be in the same block.
 func runMapPrealloc(pass *analysis.Pass, minRangeLen int) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

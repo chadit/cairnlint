@@ -74,6 +74,8 @@ type moduleIndex struct {
 	url    string
 }
 
+// newModuleIndex starts reading at cutoff, because a version the index lists
+// earlier is already old enough.
 func newModuleIndex(logger *slog.Logger, indexURL string, cutoff time.Time) *moduleIndex {
 	return &moduleIndex{
 		log:    logger,
@@ -172,6 +174,7 @@ func (x *moduleIndex) readPage(ctx context.Context) (int, time.Time, error) {
 	return len(entries), answered, nil
 }
 
+// latest returns a when the two times are equal.
 func latest(a, b time.Time) time.Time {
 	if b.After(a) {
 		return b
@@ -236,6 +239,9 @@ func (x *moduleIndex) tryPage(ctx context.Context) ([]indexEntry, time.Time, err
 	return entries, answeredAt(response.Header), nil
 }
 
+// checkStatus marks a status of 500 or more as transient. The fetchPage loop
+// retries only transient errors, for up to indexTries tries in all. Any other
+// status besides 200 fails at once.
 func checkStatus(status int, target string) error {
 	switch {
 	case status == http.StatusOK:
@@ -247,6 +253,8 @@ func checkStatus(status int, target string) error {
 	}
 }
 
+// decodePage marks a parse error as transient, because a page cut off inside
+// an entry can arrive whole on the next request.
 func decodePage(body io.Reader, target string) ([]indexEntry, error) {
 	decoder := json.NewDecoder(io.LimitReader(body, maxIndexPageBytes))
 	entries := make([]indexEntry, 0, indexPageSize)

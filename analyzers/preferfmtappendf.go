@@ -35,6 +35,8 @@ func preferFmtAppendfAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runPreferFmtAppendf looks outward from the conversion, because the
+// enclosing call decides whether Fprintf or Appendf is the replacement.
 func runPreferFmtAppendf(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

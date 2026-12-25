@@ -26,6 +26,8 @@ func typedNilErrorAnalyzer() *analysis.Analyzer {
 // errorType caches the universe-scope named error type for comparison.
 var errorType = types.Universe.Lookup("error").Type() //nolint:gochecknoglobals // package-internal type constant
 
+// runTypedNilError works on SSA form, because the nil pointer can be
+// assigned well before the return that wraps it in an error.
 func runTypedNilError(pass *analysis.Pass) (any, error) {
 	ssaResult, castOK := pass.ResultOf[factFreeSSAAnalyzer].(*buildssa.SSA)
 	if !castOK {

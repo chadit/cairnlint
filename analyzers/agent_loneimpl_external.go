@@ -122,6 +122,8 @@ func vendorlessPath(pkgPath string) string {
 	return strings.TrimPrefix(pkgPath, "vendor/")
 }
 
+// add records what decl contributes to a type's method set. Functions
+// without a receiver, imports, constants, and variables contribute nothing.
 func (decls externalTestDecls) add(decl ast.Decl, source underTest) {
 	switch typed := decl.(type) {
 	case *ast.FuncDecl:
@@ -133,6 +135,8 @@ func (decls externalTestDecls) add(decl ast.Decl, source underTest) {
 	}
 }
 
+// entry creates the record on first use, because a method can come before
+// its type in the source.
 func (decls externalTestDecls) entry(name string) *testTypeDecl {
 	if decls[name] == nil {
 		decls[name] = &testTypeDecl{methods: map[string]methodShape{}}
@@ -141,6 +145,8 @@ func (decls externalTestDecls) entry(name string) *testTypeDecl {
 	return decls[name]
 }
 
+// addMethod files a method under its receiver's type name and ignores plain
+// functions.
 func (decls externalTestDecls) addMethod(funcDecl *ast.FuncDecl) {
 	if funcDecl.Recv == nil {
 		return
@@ -152,6 +158,8 @@ func (decls externalTestDecls) addMethod(funcDecl *ast.FuncDecl) {
 	}
 }
 
+// addTypes records embedded names next to declared methods, because a test
+// double often gets part of its method set by embedding.
 func (decls externalTestDecls) addTypes(genDecl *ast.GenDecl, source underTest) {
 	for _, spec := range genDecl.Specs {
 		typeSpec, isType := spec.(*ast.TypeSpec)
@@ -247,6 +255,9 @@ func embeddedNames(fields *ast.FieldList) []string {
 	return names
 }
 
+// addInterfaceShapes records the methods an interface declares itself. An
+// embedded interface is skipped, because its methods are not entries in this
+// list.
 func addInterfaceShapes(decl *testTypeDecl, methods *ast.FieldList) {
 	for _, field := range methods.List {
 		funcType, isFunc := field.Type.(*ast.FuncType)
@@ -260,6 +271,8 @@ func addInterfaceShapes(decl *testTypeDecl, methods *ast.FieldList) {
 	}
 }
 
+// shapeOf reduces a signature to its parameter and result counts, because
+// the external test files are parsed without type information.
 func shapeOf(funcType *ast.FuncType) methodShape {
 	return methodShape{params: funcType.Params.NumFields(), results: funcType.Results.NumFields()}
 }
@@ -307,6 +320,8 @@ func (decls externalTestDecls) methodSet(name string, seen map[string]bool) map[
 	return set
 }
 
+// hasEveryMethod matches by name and by parameter and result count, so a set
+// with the right names and counts but different types still passes.
 func hasEveryMethod(iface *types.Interface, set map[string]methodShape) bool {
 	for method := range iface.Methods() {
 		sig, isSig := method.Type().(*types.Signature)
@@ -323,6 +338,8 @@ func hasEveryMethod(iface *types.Interface, set map[string]methodShape) bool {
 	return true
 }
 
+// hasUnexportedMethod reports whether iface has a method that no type in
+// another package can declare.
 func hasUnexportedMethod(iface *types.Interface) bool {
 	for method := range iface.Methods() {
 		if !method.Exported() {

@@ -18,6 +18,8 @@ func WrapWithoutFixes(all []*analysis.Analyzer) []*analysis.Analyzer {
 	return wrapped
 }
 
+// stripFixes copies the analyzer and clears the fixes on each diagnostic, so
+// the message still reaches the driver.
 func stripFixes(orig *analysis.Analyzer) *analysis.Analyzer {
 	originalRun := orig.Run
 

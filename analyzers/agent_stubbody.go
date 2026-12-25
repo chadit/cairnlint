@@ -31,6 +31,8 @@ func agentStubBodyAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runAgentStubBody skips _test.go files, so an empty fake declared in one is
+// never reported.
 func runAgentStubBody(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
 		filename := pass.Fset.Position(file.Pos()).Filename

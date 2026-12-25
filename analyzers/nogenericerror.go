@@ -36,6 +36,9 @@ func noGenericErrorAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runNoGenericError checks only a string literal passed straight to
+// errors.New, so a message from a constant, a Sprintf call, or fmt.Errorf is
+// left alone.
 func runNoGenericError(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

@@ -21,6 +21,9 @@ func typeAssertNoCheckAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runTypeAssertNoCheck reports an assertion only when it stands alone as a
+// statement or as the single right-hand side of an assignment. One used as a
+// call argument is not reported.
 func runTypeAssertNoCheck(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

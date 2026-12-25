@@ -21,6 +21,8 @@ func agentExportedInTestFileAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runAgentExportedInTestFile skips external test packages, because other
+// packages cannot import them, so their exported names widen no API.
 func runAgentExportedInTestFile(pass *analysis.Pass) (any, error) {
 	pkgName := pass.Pkg.Name()
 
@@ -95,6 +97,8 @@ func checkExportedGenDecl(pass *analysis.Pass, decl *ast.GenDecl) {
 	}
 }
 
+// isExportedName reads only the first byte, so it can give the wrong answer
+// for a name that opens with a non-ASCII letter.
 func isExportedName(name string) bool {
 	if name == "" {
 		return false

@@ -25,6 +25,8 @@ func preferWGGoFanoutAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runPreferWGGoFanout checks one statement list at a time, because the Add
+// call has to come right before the loop that starts the goroutines.
 func runPreferWGGoFanout(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

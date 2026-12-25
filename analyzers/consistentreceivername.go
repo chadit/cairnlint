@@ -17,6 +17,9 @@ func consistentReceiverNameAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runConsistentReceiverName compares each named receiver with the first name
+// seen for its type. An unnamed or blank receiver is skipped, because it picks
+// no name.
 func runConsistentReceiverName(pass *analysis.Pass) (any, error) {
 	// firstName records the receiver name first seen for each type so later
 	// methods can be compared against it in source order.

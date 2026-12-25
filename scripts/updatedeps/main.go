@@ -65,6 +65,8 @@ type updater struct {
 	cutoff time.Time
 }
 
+// main requires -min-age-days to be at least 1, because zero would accept a
+// release published moments ago.
 func main() {
 	minAgeDays := flag.Int("min-age-days", 0, "skip versions published fewer than this many days ago")
 	indexURL := flag.String("index", defaultIndex, "the Go module index that dates when the proxy first saw a version")
@@ -115,6 +117,8 @@ func (u *updater) run(ctx context.Context) error {
 	}
 }
 
+// nextItem goes through the names in sorted order, so two runs over the same
+// state do the updates in the same order.
 func nextItem(state map[string]string, visited map[string]bool) (string, bool) {
 	for _, name := range slices.Sorted(maps.Keys(state)) {
 		if !visited[name] {
@@ -125,6 +129,8 @@ func nextItem(state map[string]string, visited map[string]bool) (string, bool) {
 	return "", false
 }
 
+// updateItem does nothing when choose finds no newer version that is old
+// enough.
 func (u *updater) updateItem(ctx context.Context, name, current string) error {
 	releases, pick, err := u.choose(ctx, name, current)
 	if err != nil || pick == "" {
@@ -368,6 +374,8 @@ func newerReleases(current string, versions []string) []string {
 	return newer
 }
 
+// isRelease reports whether version has no prerelease suffix. A
+// pseudo-version has one, so it is not a release.
 func isRelease(version string) bool {
 	return semver.Prerelease(version) == ""
 }
@@ -387,6 +395,8 @@ func goToSemver(goVersion string) string {
 	return "v" + base + pre
 }
 
+// semverOf converts only the go directive's version, because Go's own
+// releases are not written in semver form.
 func semverOf(name, version string) string {
 	if name == goItem {
 		return goToSemver(version)
@@ -395,6 +405,8 @@ func semverOf(name, version string) string {
 	return version
 }
 
+// queryOf names the go directive's toolchain module, because a Go release is
+// downloaded as a version of that module.
 func queryOf(name, version string) string {
 	if name == goItem {
 		return toolchainModule + "@" + toolchainPrefix + version + toolchainSuffix
@@ -448,6 +460,8 @@ func listReleases(ctx context.Context, name, current string) (map[string]release
 	return releases, nil
 }
 
+// listVersions returns what go list -m -versions prints, which leaves out
+// retracted versions. A module that has no tagged version gives none.
 func listVersions(ctx context.Context, modulePath string) ([]string, error) {
 	out, err := runGo(ctx, "list", "-m", "-json", "-versions", modulePath)
 	if err != nil {
@@ -525,6 +539,8 @@ func readState(ctx context.Context) (map[string]string, error) {
 	return state, nil
 }
 
+// runGo adds the command's stderr to the error, because the exit status
+// alone does not say what went wrong.
 func runGo(ctx context.Context, args ...string) ([]byte, error) {
 	var stderr bytes.Buffer
 
@@ -543,6 +559,8 @@ func runGo(ctx context.Context, args ...string) ([]byte, error) {
 // move can be undone byte for byte.
 type modFiles map[string][]byte
 
+// saveModFiles leaves a missing file out of the result, so restore can tell
+// that go.sum did not exist.
 func saveModFiles() (modFiles, error) {
 	saved := modFiles{}
 
@@ -562,6 +580,8 @@ func saveModFiles() (modFiles, error) {
 	return saved, nil
 }
 
+// restore removes a go.sum that did not exist when the files were saved,
+// because the move being undone created it.
 func (m modFiles) restore() error {
 	if _, hadSum := m["go.sum"]; !hadSum {
 		if err := os.Remove("go.sum"); err != nil && !errors.Is(err, os.ErrNotExist) {

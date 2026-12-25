@@ -22,6 +22,9 @@ var factFreeSSAAnalyzer = &analysis.Analyzer{ //nolint:gochecknoglobals // share
 	ResultType: reflect.TypeFor[*buildssa.SSA](),
 }
 
+// runFactFreeSSA returns the result type buildssa uses. Its SrcFuncs leaves
+// out function literals in package-level variables, because fileFuncs reads
+// func declarations only.
 func runFactFreeSSA(pass *analysis.Pass) (any, error) {
 	// The analysis API has no place to share a Program across packages, so
 	// each pass builds its own, the same way buildssa does.
@@ -64,6 +67,8 @@ func fileFuncs(prog *ssa.Program, info *types.Info, file *ast.File) []*ssa.Funct
 	return funcs
 }
 
+// appendWithAnonFuncs adds function and then its AnonFuncs at any depth, which
+// include the bodies of range-over-func loops. A nil function adds nothing.
 func appendWithAnonFuncs(funcs []*ssa.Function, function *ssa.Function) []*ssa.Function {
 	if function == nil {
 		return funcs

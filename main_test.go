@@ -50,6 +50,8 @@ func TestMain(m *testing.M) {
 	os.Exit(runWithBinary(m))
 }
 
+// runWithBinary builds the binary once for all tests. It returns the exit
+// code instead of exiting, so the deferred cleanup still runs.
 func runWithBinary(m *testing.M) int {
 	dir, err := os.MkdirTemp("", "cairnlint-bin-")
 	if err != nil {

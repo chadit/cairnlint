@@ -27,6 +27,8 @@ func noPanicInLibAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runNoPanicInLib leaves test files alone, along with a panic directly in init
+// or in the main of package main, where no caller could handle an error.
 func runNoPanicInLib(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

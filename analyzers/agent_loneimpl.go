@@ -36,6 +36,9 @@ func agentLoneImplAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runAgentLoneImpl looks for an implementer elsewhere in the module only
+// after this package shows a single one, because that search loads other
+// packages.
 func (loads *treeLoads) runAgentLoneImpl(pass *analysis.Pass) (any, error) {
 	tree, found := treeOf(pass)
 	if !found || skipUncountablePass(pass) {
@@ -125,6 +128,8 @@ func testFilePackage(path string) string {
 	return file.Name.Name
 }
 
+// declaredInterfaces keeps file order, so reports come out in the order the
+// source declares the interfaces.
 func declaredInterfaces(pass *analysis.Pass) []declaredInterface {
 	found := make([]declaredInterface, 0, len(pass.Files))
 
@@ -135,6 +140,8 @@ func declaredInterfaces(pass *analysis.Pass) []declaredInterface {
 	return found
 }
 
+// fileInterfaces reads only top-level declarations, so an interface declared
+// inside a function body is never counted.
 func fileInterfaces(pass *analysis.Pass, file *ast.File) []declaredInterface {
 	var found []declaredInterface
 
@@ -150,6 +157,8 @@ func fileInterfaces(pass *analysis.Pass, file *ast.File) []declaredInterface {
 	return found
 }
 
+// specInterfaces drops the types interfaceDecl rejects, so its result can be
+// shorter than the declaration's spec list.
 func specInterfaces(pass *analysis.Pass, genDecl *ast.GenDecl) []declaredInterface {
 	var found []declaredInterface
 
@@ -190,6 +199,8 @@ func interfaceDecl(pass *analysis.Pass, typeSpec *ast.TypeSpec) (declaredInterfa
 	return declaredInterface{name: typeSpec.Name.Name, iface: iface, self: obj.Type(), pos: typeSpec.Name.Pos()}, true
 }
 
+// namedTypes returns the package-level types that can count as an
+// implementer, in the sorted order scope names have.
 func namedTypes(pkg *types.Package) []*types.TypeName {
 	scope := pkg.Scope()
 

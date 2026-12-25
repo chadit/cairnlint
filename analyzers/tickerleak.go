@@ -22,6 +22,8 @@ func tickerLeakAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runTickerLeak stays quiet from Go 1.23 on, because the garbage collector
+// reclaims an unreferenced ticker or timer there.
 func runTickerLeak(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

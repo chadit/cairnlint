@@ -93,6 +93,8 @@ type agentFinding struct {
 	line     string
 }
 
+// newAgentFileWriter puts the process ID in the file name, so parallel runs
+// do not write over each other. It does not create the file.
 func newAgentFileWriter() *agentFileWriter {
 	return &agentFileWriter{
 		path:    filepath.Join(os.TempDir(), fmt.Sprintf("%s%d%s", agentFilePrefix, os.Getpid(), agentFileSuffix)),
@@ -179,6 +181,8 @@ func WrapForAgentFile(all []*analysis.Analyzer) []*analysis.Analyzer {
 	return wrapAgentFileOutput(WrapWithNolint(WrapSkipGenerated(all)))
 }
 
+// wrapAgentOut sends findings to the agent file instead of the driver. A
+// finding that cannot be written there goes to the driver, so none is lost.
 func wrapAgentOut(orig *analysis.Analyzer, writer *agentFileWriter) *analysis.Analyzer {
 	originalRun := orig.Run
 

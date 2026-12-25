@@ -36,6 +36,8 @@ func tlsConfigRandAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runTLSConfigRand looks at composite literals and assignments, because a Rand
+// source can be set in either one.
 func runTLSConfigRand(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

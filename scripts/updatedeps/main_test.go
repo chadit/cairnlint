@@ -76,6 +76,8 @@ func TestMain(m *testing.M) {
 	os.Exit(runWithBinary(m))
 }
 
+// runWithBinary builds the binary once for all tests. It returns the exit
+// code instead of exiting, so the deferred cleanup still runs.
 func runWithBinary(m *testing.M) int {
 	dir, err := os.MkdirTemp("", "updatedeps-bin-")
 	if err != nil {
@@ -109,12 +111,17 @@ type fixtureVersion struct {
 	requires  string
 }
 
-// oldRelease and youngRelease return publish times either side of the
-// -min-age-days wait. They are days away from it, so the moment the program
-// reads the clock cannot change a case.
-func oldRelease() time.Time   { return time.Now().AddDate(0, 0, -30) }
+// oldRelease returns a time 30 days ago. That is weeks past the -min-age-days
+// wait the tests set, so the moment the program reads the clock cannot change
+// a case.
+func oldRelease() time.Time { return time.Now().AddDate(0, 0, -30) }
+
+// youngRelease returns a time one day ago. That is still days inside the
+// wait, so the moment the program reads the clock cannot change a case.
 func youngRelease() time.Time { return time.Now().Add(-24 * time.Hour) }
 
+// at gives every version the same publish time, so a case that mixes ages
+// appends the results of several calls.
 func at(published time.Time, versions ...string) []fixtureVersion {
 	out := make([]fixtureVersion, 0, len(versions))
 	for _, version := range versions {

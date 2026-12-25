@@ -17,6 +17,8 @@ func mixedReceiverAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runMixedReceiver compares each method with the first one seen for its
+// type, so the report lands on the later method.
 func runMixedReceiver(pass *analysis.Pass) (any, error) {
 	// firstPtr records the receiver style first seen for each type so later
 	// methods can be compared against it in source order.

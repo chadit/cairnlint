@@ -26,6 +26,9 @@ func commentedOutCodeAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runCommentedCode leaves out test files and the docs of top-level
+// declarations, which can show an example call. Package docs and field docs
+// are still checked.
 func runCommentedCode(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
 		pos := pass.Fset.Position(file.Pos())

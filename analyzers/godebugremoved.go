@@ -46,6 +46,8 @@ func goDebugRemovedAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runGoDebugRemoved checks each file by itself, because a report lands on the
+// package clause of the file that holds the directive.
 func runGoDebugRemoved(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
 		reportRemovedGoDebug(pass, file)

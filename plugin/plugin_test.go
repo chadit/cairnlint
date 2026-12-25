@@ -48,6 +48,8 @@ func pluginAnalyzerNames(t *testing.T) []string {
 	return analyzerNames(built)
 }
 
+// analyzerNames keeps the order of set, so a test can compare the order as
+// well as the members.
 func analyzerNames(set []*analysis.Analyzer) []string {
 	names := make([]string, len(set))
 	for idx, analyzer := range set {

@@ -44,6 +44,9 @@ func WrapWithNolint(all []*analysis.Analyzer) []*analysis.Analyzer {
 	return wrapped
 }
 
+// wrapAnalyzer drops a diagnostic when a //nolint directive that applies to
+// orig covers its line. The directives are collected before orig runs, so the
+// report hook only looks up a line.
 func wrapAnalyzer(orig *analysis.Analyzer) *analysis.Analyzer {
 	originalRun := orig.Run
 

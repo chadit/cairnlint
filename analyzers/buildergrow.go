@@ -44,6 +44,9 @@ func builderGrowAnalyzer() *analysis.Analyzer {
 	return analyzer
 }
 
+// runBuilderGrow looks only at builder writes inside a loop, where repeated
+// growth costs the most. A range that rangeSourceLiteralLen counts as shorter
+// than minRangeLen is not reported.
 func runBuilderGrow(pass *analysis.Pass, minRangeLen int) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

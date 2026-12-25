@@ -22,6 +22,8 @@ func preferColonEqualsAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runPreferColonEquals reads declaration statements only, because := is not
+// allowed at package level.
 func runPreferColonEquals(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

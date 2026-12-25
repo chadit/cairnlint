@@ -40,6 +40,8 @@ func redundantErrNilCheckAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runRedundantErrNilCheck checks one block at a time, because the nil check
+// and the errors check that makes it redundant are adjacent statements.
 func runRedundantErrNilCheck(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {
@@ -244,6 +246,8 @@ func writesObject(stmt ast.Stmt, info *types.Info, obj types.Object) bool {
 	return writes
 }
 
+// isIdentOf compares the types object instead of the name, so a shadowing
+// variable with the same name does not match.
 func isIdentOf(expr ast.Expr, info *types.Info, obj types.Object) bool {
 	found, isIdent := identObject(ast.Unparen(expr), info)
 
@@ -293,6 +297,8 @@ func failsUnconditionally(body *ast.BlockStmt, info *types.Info) bool {
 	return false
 }
 
+// isFailingStmt accepts a testing failure call only as a statement of its own,
+// so one behind defer or go does not count.
 func isFailingStmt(stmt ast.Stmt, info *types.Info) bool {
 	expr, isExpr := stmt.(*ast.ExprStmt)
 	if !isExpr {
@@ -326,6 +332,8 @@ func mayLeaveBody(stmt ast.Stmt, info *types.Info) bool {
 	return leaves
 }
 
+// isTestingSkipCall checks the receiver as well as the name, because another
+// type can have a Skip method.
 func isTestingSkipCall(call *ast.CallExpr, info *types.Info) bool {
 	sel, isSel := call.Fun.(*ast.SelectorExpr)
 	if !isSel {

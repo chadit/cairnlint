@@ -15,6 +15,8 @@ func noDotImportAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runNoDotImport has no exemption for test files, where a dot import hides
+// the origin of a name as well.
 func runNoDotImport(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
 		for _, imp := range file.Imports {

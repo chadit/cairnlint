@@ -21,6 +21,8 @@ func stmtNoCloseAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runStmtNoClose starts from the assignment, because the variable it sets is
+// the one that needs a Close call.
 func runStmtNoClose(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

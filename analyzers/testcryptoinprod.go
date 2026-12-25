@@ -29,6 +29,8 @@ func isTestOnlyCryptoPackage(importPath string) bool {
 	}
 }
 
+// runTestCryptoInProd checks imports instead of calls, because production code
+// has no reason to import these packages at all.
 func runTestCryptoInProd(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
 		filename := pass.Fset.Position(file.Pos()).Filename

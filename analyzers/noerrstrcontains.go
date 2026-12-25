@@ -21,6 +21,8 @@ func noErrStrContainsAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runNoErrStrContains leaves the decision to hasErrDotErrorArg, which covers
+// strings.Contains and the testify functions of the same name.
 func runNoErrStrContains(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

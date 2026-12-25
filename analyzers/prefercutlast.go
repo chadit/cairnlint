@@ -37,6 +37,8 @@ type cutLastCandidate struct {
 	pkgName string
 }
 
+// runPreferCutLast remembers the positions it reported, because a nested
+// literal is visited both alone and with its enclosing function.
 func runPreferCutLast(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

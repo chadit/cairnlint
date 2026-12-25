@@ -31,6 +31,8 @@ func literalSizeAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runLiteralSize skips what inFileScopeValueDecl matches, because a
+// package-level const or var declaration is where a named size gets its value.
 func runLiteralSize(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {
@@ -192,6 +194,8 @@ func isZeroLiteral(pass *analysis.Pass, lit *ast.BasicLit) bool {
 	return value != nil && constant.Sign(value) == 0
 }
 
+// reportIfLiteral accepts only a bare literal, so a size written as an
+// expression or a constant is left alone.
 func reportIfLiteral(pass *analysis.Pass, expr ast.Expr, where string) {
 	lit, isLit := expr.(*ast.BasicLit)
 	if !isLit {
@@ -201,6 +205,8 @@ func reportIfLiteral(pass *analysis.Pass, expr ast.Expr, where string) {
 	reportLiteralSize(pass, lit, where)
 }
 
+// reportLiteralSize takes where from the caller, because the message has to
+// name the construct that holds the size.
 func reportLiteralSize(pass *analysis.Pass, lit *ast.BasicLit, where string) {
 	pass.Reportf(lit.Pos(), "literal size in %s; name it as a constant", where)
 }

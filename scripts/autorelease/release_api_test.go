@@ -43,6 +43,8 @@ type fakeAPI struct {
 	mu        sync.Mutex
 }
 
+// newFakeAPI starts a server that answers 404 for a path missing from
+// responses, and closes it when the test ends.
 func newFakeAPI(t *testing.T, responses map[string]fakeResponse) *fakeAPI {
 	t.Helper()
 
@@ -53,6 +55,8 @@ func newFakeAPI(t *testing.T, responses map[string]fakeResponse) *fakeAPI {
 	return api
 }
 
+// serve records the request before it looks up a response, so a test also
+// sees requests for unknown paths.
 func (api *fakeAPI) serve(writer http.ResponseWriter, request *http.Request) {
 	api.mu.Lock()
 	api.seen = append(api.seen, seenRequest{
@@ -72,6 +76,8 @@ func (api *fakeAPI) serve(writer http.ResponseWriter, request *http.Request) {
 	_, _ = io.WriteString(writer, response.body)
 }
 
+// requests returns a copy, because the server's goroutines can still add to
+// the original.
 func (api *fakeAPI) requests() []seenRequest {
 	api.mu.Lock()
 	defer api.mu.Unlock()
@@ -122,8 +128,12 @@ func environWithoutProxy() []string {
 	return environ
 }
 
+// commitPath returns the path the script requests for one commit, which is
+// also the key of its canned response.
 func commitPath(sha string) string { return "/repos/" + fakeRepository + "/commits/" + sha }
 
+// pullsPath includes the query string, because the fake matches on the whole
+// request URI.
 func pullsPath(sha string) string { return commitPath(sha) + "/pulls?per_page=100" }
 
 // ownerResponses answers both calls for each SHA the way the API does for a

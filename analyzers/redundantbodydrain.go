@@ -26,6 +26,8 @@ func redundantBodyDrainAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runRedundantBodyDrain stays quiet before Go 1.27, where Close did not
+// drain the body and the copy still had a purpose.
 func runRedundantBodyDrain(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

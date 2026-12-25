@@ -18,6 +18,8 @@ func noForTestFuncAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runNoForTestFunc checks the name alone, so a function with the ForTest or
+// ForTesting suffix is reported whatever its body does.
 func runNoForTestFunc(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
 		ast.Inspect(file, func(node ast.Node) bool {

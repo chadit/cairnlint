@@ -24,6 +24,8 @@ func sentinelErrorsAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runSentinelErrors skips a file whose name ends in errors.go, because that is
+// where the rule wants sentinel errors to be declared.
 func runSentinelErrors(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
 		filename := pass.Fset.Position(file.Pos()).Filename
