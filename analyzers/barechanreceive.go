@@ -936,8 +936,8 @@ func (scan *aliasScan) lastsAfter(point repoint) bool {
 
 // shareLoop reports whether one loop in scan.loops holds both positions.
 // Across passes of that loop, source order does not decide which of the two
-// runs first. A range that runs at most once is not in scan.loops, because it
-// has no later pass.
+// runs first. The scan skips ranges over integer constants of one or less
+// because they have no second pass.
 func (scan *aliasScan) shareLoop(first, second token.Pos) bool {
 	return slices.ContainsFunc(scan.loops, func(loop aliasLoop) bool {
 		return loop.holds(first) && loop.holds(second)

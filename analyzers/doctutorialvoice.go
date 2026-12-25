@@ -86,8 +86,8 @@ type sentencePos struct {
 
 // pos returns the source position of the sentence's first character, so a
 // report points at the opening words and not at the comment marker.
-func (start sentencePos) pos() token.Pos {
-	return start.line.comment.Pos() + token.Pos(commentMarkerLen+start.offset)
+func (sp sentencePos) pos() token.Pos {
+	return sp.line.comment.Pos() + token.Pos(commentMarkerLen+sp.offset)
 }
 
 // docTutorialVoiceAnalyzer returns an analyzer that flags instructional
@@ -166,13 +166,8 @@ func reportTutorialPhrases(pass *analysis.Pass, doc *ast.CommentGroup) {
 // Top-level declaration docs are skipped, because reportTutorialPhrases has
 // already matched them.
 func reportPhraseOpeners(pass *analysis.Pass, file *ast.File) {
-	declDocs := make(map[*ast.CommentGroup]bool, len(file.Decls))
-	for _, decl := range file.Decls {
-		declDocs[declDoc(decl)] = true
-	}
-
 	for _, group := range file.Comments {
-		if declDocs[group] {
+		if isDocComment(file, group) {
 			continue
 		}
 

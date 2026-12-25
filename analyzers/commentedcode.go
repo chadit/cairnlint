@@ -53,20 +53,12 @@ func runCommentedCode(pass *analysis.Pass) (any, error) {
 	return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
 }
 
-// isDocComment reports whether cg is the doc comment for a top-level
-// declaration in the given file. Doc comments explain the API and should
-// not be flagged even if they happen to contain Go-like syntax.
+// isDocComment reports whether a top-level declaration in file owns
+// commentGroup. Package docs and field docs are separate comment groups.
 func isDocComment(file *ast.File, commentGroup *ast.CommentGroup) bool {
 	for _, decl := range file.Decls {
-		switch typed := decl.(type) {
-		case *ast.GenDecl:
-			if typed.Doc == commentGroup {
-				return true
-			}
-		case *ast.FuncDecl:
-			if typed.Doc == commentGroup {
-				return true
-			}
+		if declDoc(decl) == commentGroup {
+			return true
 		}
 	}
 
