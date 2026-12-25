@@ -78,3 +78,8 @@ var undocumentedVar = undocumentedConst
 var funcLiteral = func(n int) int {
 	return n + undocumentedConst
 }
+
+//nolint: gochecknoinits
+func init() { // want `func init has no doc comment`
+	undocumentedVar = undocumentedConst
+}

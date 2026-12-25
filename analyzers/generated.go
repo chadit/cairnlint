@@ -52,7 +52,7 @@ func wrapSkipGen(orig *analysis.Analyzer) *analysis.Analyzer {
 		originalReport := pass.Report
 
 		filteredPass.Report = func(diag analysis.Diagnostic) {
-			if genFiles[pass.Fset.Position(diag.Pos).Filename] {
+			if genFiles[pass.Fset.File(diag.Pos)] {
 				return
 			}
 
@@ -65,15 +65,15 @@ func wrapSkipGen(orig *analysis.Analyzer) *analysis.Analyzer {
 	return &wrapped
 }
 
-// buildGeneratedSet returns the position-adjusted filenames of generated
-// files in the pass, matching the filenames diagnostics report under.
-func buildGeneratedSet(pass *analysis.Pass) map[string]bool {
-	result := make(map[string]bool, len(pass.Files))
+// buildGeneratedSet keys generated files by token.File because a //line
+// directive can change the reported filename partway through a file.
+func buildGeneratedSet(pass *analysis.Pass) map[*token.File]bool {
+	result := make(map[*token.File]bool, len(pass.Files))
 
 	for _, file := range pass.Files {
 		filename := pass.Fset.Position(file.Pos()).Filename
 		if cachedIsGenerated(pass.Fset, filename, file) {
-			result[filename] = true
+			result[pass.Fset.File(file.FileStart)] = true
 		}
 	}
 

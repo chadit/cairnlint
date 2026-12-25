@@ -33,11 +33,26 @@ func checkFuncDoc(pass *analysis.Pass, decl ast.Decl) {
 		kindOf(funcDecl), funcDecl.Name.Name)
 }
 
-// hasDocText reports whether funcDecl's doc comment says anything to a reader.
-// A comment holding only directives such as //go:noinline is still attached as
-// Doc, so a nil check would accept it. Text drops the directives.
+// hasDocText reports whether any text remains after removing directives.
+// CommentGroup.Text drops Go directives but keeps a nolint directive when
+// a space follows the colon.
 func hasDocText(funcDecl *ast.FuncDecl) bool {
-	return funcDecl.Doc.Text() != ""
+	if funcDecl.Doc == nil {
+		return false
+	}
+
+	for _, comment := range funcDecl.Doc.List {
+		if suppressPattern.MatchString(comment.Text) {
+			continue
+		}
+
+		group := ast.CommentGroup{List: []*ast.Comment{comment}}
+		if strings.TrimSpace(group.Text()) != "" {
+			return true
+		}
+	}
+
+	return false
 }
 
 // isNamedTest reports whether funcDecl is a test function in a _test.go file.

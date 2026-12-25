@@ -16,7 +16,10 @@ import (
 func TestMissingFuncDoc(t *testing.T) {
 	t.Parallel()
 
+	const analyzerName = "missingfuncdoc"
+
+	wrapped := analyzers.WrapSkipGenerated([]*analysis.Analyzer{findAnalyzer(analyzerName)})
+
 	testdata := analysistest.TestData()
-	wrapped := analyzers.WrapSkipGenerated([]*analysis.Analyzer{findAnalyzer("missingfuncdoc")})
-	analysistest.Run(t, testdata, wrapped[0], "missingfuncdoc", "missingfuncdoc/command")
+	analysistest.Run(t, testdata, wrapped[0], analyzerName, analyzerName+"/command")
 }

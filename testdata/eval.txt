@@ -863,6 +863,7 @@ flag missingfuncdoc/example.go:6 prefervarzero
 flag missingfuncdoc/example.go:60 agentstubbody
 flag missingfuncdoc/example.go:63 agentstubbody
 flag missingfuncdoc/example.go:68 agentstubbody
+flag missingfuncdoc/example.go:83 missingfuncdoc
 flag missingfuncdoc/example_test.go:10 missingfuncdoc
 flag missingfuncdoc/example_test.go:16 missingfuncdoc
 flag missingfuncdoc/example_test.go:20 missingfuncdoc
