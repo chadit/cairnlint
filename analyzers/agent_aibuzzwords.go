@@ -82,6 +82,8 @@ func agentAIBuzzwordsAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runAgentAIBuzzwords has no exemption for test files, because generated
+// wording shows up in their comments too.
 func runAgentAIBuzzwords(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
 		for _, cg := range file.Comments {

@@ -22,6 +22,8 @@ func noAAACommentsAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runNoAAAComments reads test files only, because Arrange, Act, and Assert
+// name the sections of a test.
 func runNoAAAComments(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
 		filename := pass.Fset.Position(file.Pos()).Filename

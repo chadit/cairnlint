@@ -24,6 +24,8 @@ func namedResultUseAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runNamedResultUse visits function literals too, because a literal can name
+// its results the way a declaration can.
 func runNamedResultUse(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

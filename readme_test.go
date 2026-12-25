@@ -27,6 +27,8 @@ type readmeContent struct {
 	modernizerCount int
 }
 
+// readReadme starts modernizerCount at -1, so a README without the count
+// line differs from one that says zero.
 func readReadme(t *testing.T) readmeContent {
 	t.Helper()
 
@@ -101,6 +103,8 @@ func leadingCount(pattern *regexp.Regexp, line string) int {
 	return count
 }
 
+// firstCell returns an empty string for a line without a table cell, so a
+// caller does not have to check first.
 func firstCell(row string) string {
 	cells := strings.Split(row, "|")
 	if len(cells) < 2 {

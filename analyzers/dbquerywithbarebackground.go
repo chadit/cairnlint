@@ -29,6 +29,9 @@ func dbQueryWithBareBackgroundAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runDBQueryWithBareBackground matches on the method name instead of the
+// receiver type, so a wrapper around database/sql that keeps the method name
+// is covered too.
 func runDBQueryWithBareBackground(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

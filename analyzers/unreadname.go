@@ -472,6 +472,9 @@ func vetToolMode() bool {
 	return len(args) == 1 && strings.HasSuffix(args[0], ".cfg")
 }
 
+// scanSiblingTests covers test files the pass never mentions, such as the
+// external tests beside the package under test. The seen set holds the files
+// the pass loaded or listed as ignored, which are skipped.
 func (reads *nameReads) scanSiblingTests(dir string, seen map[string]bool) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -508,6 +511,9 @@ func (reads *nameReads) scanSiblingTests(dir string, seen map[string]bool) error
 	return nil
 }
 
+// parseGoReads ignores a file from an unrelated package before it looks at
+// the parse error, because a broken file there says nothing about this
+// package.
 func (reads *nameReads) parseGoReads(path string, src any) error {
 	pkg := reads.pass.Pkg
 	fset := token.NewFileSet()
@@ -556,6 +562,9 @@ func addIdents(names map[string]bool, file *ast.File, bound map[*ast.Ident]types
 	})
 }
 
+// identifierRead reports false for an identifier that parent declares, uses as
+// a label, or selects. addImportReads looks at selected names separately,
+// since an external test reads the package through them.
 func identifierRead(ident *ast.Ident, parent ast.Node) bool {
 	switch syntax := parent.(type) {
 	case *ast.File, *ast.ImportSpec, *ast.BranchStmt:
@@ -641,6 +650,8 @@ func (reads *nameReads) addLinknameTarget(text string) {
 	}
 }
 
+// methodsByReceiver covers all files together, because a type's methods can
+// be spread over several of them.
 func methodsByReceiver(files []*ast.File) map[string][]ast.Node {
 	methods := make(map[string][]ast.Node)
 
@@ -651,6 +662,8 @@ func methodsByReceiver(files []*ast.File) map[string][]ast.Node {
 	return methods
 }
 
+// addMethods adds the methods of one file to the shared map. A receiver
+// whose type cannot be named is skipped.
 func addMethods(methods map[string][]ast.Node, file *ast.File) {
 	for _, decl := range file.Decls {
 		funcDecl, isFunc := decl.(*ast.FuncDecl)
@@ -729,6 +742,8 @@ func (reads *nameReads) keptByUnused(name declaredName) bool {
 	return name.ident.IsExported() || reads.seenRead(name)
 }
 
+// testDeclGroup returns no group for a declaration without checkable names,
+// so the caller never handles an empty one.
 func (reads *nameReads) testDeclGroup(wasmExported map[*ast.FuncDecl]bool, decl ast.Decl) []nameGroup {
 	names := reads.testFileNames(wasmExported, decl)
 	if len(names) == 0 {
@@ -738,6 +753,9 @@ func (reads *nameReads) testDeclGroup(wasmExported map[*ast.FuncDecl]bool, decl 
 	return []nameGroup{{names: names, check: reads.checkTestNames}}
 }
 
+// checkTestNames judges each name on its own. Outside tests, checkConstRun
+// reports an unread constant only when another constant in its group is
+// exported or read.
 func (reads *nameReads) checkTestNames(names []declaredName) {
 	for _, name := range names {
 		if !reads.isRead(name) {
@@ -763,6 +781,8 @@ func (reads *nameReads) reportTestName(name declaredName) {
 	reads.pass.Reportf(name.ident.Pos(), "%s %s in a _test.go file is never read by the package's tests%s", name.kind, name.ident.Name, advice)
 }
 
+// testFileNames returns nil for a declaration it cannot read, such as the
+// placeholder the parser leaves after a syntax error.
 func (reads *nameReads) testFileNames(wasmExported map[*ast.FuncDecl]bool, decl ast.Decl) []declaredName {
 	switch typed := decl.(type) {
 	case *ast.FuncDecl:
@@ -790,6 +810,8 @@ func (reads *nameReads) funcName(wasmExported map[*ast.FuncDecl]bool, funcDecl *
 	return []declaredName{{obj: obj, ident: funcDecl.Name, kind: funcKind, own: []ast.Node{funcDecl}}}
 }
 
+// genDeclNames leaves out a constant group that uses iota or repeats a value
+// implicitly, because removing one name there can change the others.
 func (reads *nameReads) genDeclNames(genDecl *ast.GenDecl) []declaredName {
 	if genDecl.Tok == token.TYPE {
 		return reads.typeNames(genDecl)
@@ -806,6 +828,8 @@ func (reads *nameReads) genDeclNames(genDecl *ast.GenDecl) []declaredName {
 	return reads.valueNames(genDecl.Specs, constKind)
 }
 
+// valueNames takes kind from the caller, because a value spec does not
+// record whether it came from var or const.
 func (reads *nameReads) valueNames(specs []ast.Spec, kind string) []declaredName {
 	var names []declaredName
 
@@ -818,6 +842,8 @@ func (reads *nameReads) valueNames(specs []ast.Spec, kind string) []declaredName
 	return names
 }
 
+// specNames skips a name without a package-level object, which leaves out
+// the blank identifier.
 func (reads *nameReads) specNames(valueSpec *ast.ValueSpec, kind string) []declaredName {
 	names := make([]declaredName, 0, len(valueSpec.Names))
 
@@ -980,6 +1006,9 @@ func structLayoutMacros(typeName *types.TypeName) []string {
 	return macros
 }
 
+// inOwnDecl reports whether pos falls inside one of the name's own nodes, such
+// as its initializer, its function, or a method of its type. A mention there
+// does not count as a read.
 func (name declaredName) inOwnDecl(pos token.Pos) bool {
 	return slices.ContainsFunc(name.own, func(node ast.Node) bool {
 		return node.Pos() <= pos && pos < node.End()

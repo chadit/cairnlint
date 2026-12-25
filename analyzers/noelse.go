@@ -20,6 +20,8 @@ func noElseAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runNoElse reports at the else branch and not at the if, because that
+// branch is the part to rewrite.
 func runNoElse(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

@@ -23,6 +23,8 @@ func constMixedCapsAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runConstMixedCaps checks constants declared inside functions as well as
+// package-level ones, since the naming rule covers both.
 func runConstMixedCaps(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

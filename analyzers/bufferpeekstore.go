@@ -40,6 +40,8 @@ var bufferMutators = map[string]bool{ //nolint:gochecknoglobals // package-inter
 	"Next":        true,
 }
 
+// runBufferPeekStore works on SSA form, because the peeked slice can pass
+// through several variables before the buffer changes under it.
 func runBufferPeekStore(pass *analysis.Pass) (any, error) {
 	ssaResult, castOK := pass.ResultOf[factFreeSSAAnalyzer].(*buildssa.SSA)
 	if !castOK {

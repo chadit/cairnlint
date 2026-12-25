@@ -23,6 +23,8 @@ func httpClientTimeoutAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runHTTPClientTimeout reads composite literals only, so a Timeout assigned on
+// a later line does not clear the report.
 func runHTTPClientTimeout(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

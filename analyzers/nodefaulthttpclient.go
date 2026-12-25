@@ -25,6 +25,8 @@ func noDefaultHTTPClientAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runNoDefaultHTTPClient resolves the name through type information, so a
+// renamed import is caught and another package's DefaultClient is not.
 func runNoDefaultHTTPClient(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

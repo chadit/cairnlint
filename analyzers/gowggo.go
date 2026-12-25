@@ -21,6 +21,9 @@ func goWGGoAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runGoWGGo matches only a direct go wg.Go(...) statement. A plain wg.Go call
+// inside a function literal launched with go is left alone, because there the
+// go statement starts the literal and not wg.Go itself.
 func runGoWGGo(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

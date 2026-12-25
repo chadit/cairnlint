@@ -22,6 +22,8 @@ func chanDirCloseAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runChanDirClose reports only a close on a parameter, because a function
+// may close a channel it made itself.
 func runChanDirClose(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

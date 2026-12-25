@@ -25,6 +25,9 @@ func benchResetTimerAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runBenchResetTimer hands checkBenchBody only the functions isBenchmarkFunc
+// accepts, so a helper whose name does not start with Benchmark is not checked
+// even when it takes a *testing.B.
 func runBenchResetTimer(pass *analysis.Pass) (any, error) {
 	if !hasTestFiles(pass) {
 		return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results

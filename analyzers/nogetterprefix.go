@@ -23,6 +23,8 @@ func noGetterPrefixAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runNoGetterPrefix skips a function that takes arguments, because that one
+// is more likely a lookup than an accessor.
 func runNoGetterPrefix(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

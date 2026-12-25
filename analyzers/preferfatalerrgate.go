@@ -49,6 +49,8 @@ func preferFatalErrGateAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runPreferFatalErrGate passes the node stack on, because a check inside a
+// goroutine's function literal must not call t.Fatal.
 func runPreferFatalErrGate(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

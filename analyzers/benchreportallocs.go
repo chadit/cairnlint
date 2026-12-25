@@ -20,6 +20,8 @@ func benchReportAllocsAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runBenchReportAllocs skips a benchmark that leaves its *testing.B unnamed,
+// because its body has no name to call ReportAllocs on.
 func runBenchReportAllocs(pass *analysis.Pass) (any, error) {
 	if !hasTestFiles(pass) {
 		return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results

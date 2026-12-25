@@ -27,6 +27,8 @@ func testUnderscorePrefixAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runTestUnderscorePrefix checks Test names only, because an underscore
+// after Benchmark or Fuzz is an accepted way to group them.
 func runTestUnderscorePrefix(pass *analysis.Pass) (any, error) {
 	if !hasTestFiles(pass) {
 		return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results

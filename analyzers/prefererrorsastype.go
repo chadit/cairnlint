@@ -20,6 +20,8 @@ func preferErrorsAsTypeAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runPreferErrorsAsType stays quiet before Go 1.26, which added
+// errors.AsType.
 func runPreferErrorsAsType(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

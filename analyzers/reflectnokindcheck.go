@@ -23,6 +23,8 @@ func reflectNoKindCheckAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runReflectNoKindCheck covers only Fields and NumField. Both panic when the
+// Kind is not reflect.Struct, which is why a Kind check has to come first.
 func runReflectNoKindCheck(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

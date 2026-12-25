@@ -27,6 +27,8 @@ func reflectDeepEqualScalarAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runReflectDeepEqualScalar skips interface operands, because the values
+// they hold at run time may not be scalars.
 func runReflectDeepEqualScalar(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

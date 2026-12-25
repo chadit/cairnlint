@@ -29,6 +29,9 @@ func testStructuredBlockAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runTestStructuredBlock checks the doc comments of the functions
+// isTestFrameworkFunc accepts, which leaves out one named only Test,
+// Benchmark, Fuzz, or Example. TestMain is package setup and is left out too.
 func runTestStructuredBlock(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
 		filename := pass.Fset.Position(file.Pos()).Filename

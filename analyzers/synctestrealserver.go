@@ -27,6 +27,8 @@ func synctestRealServerAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runSynctestRealServer stays quiet before Go 1.27, which added
+// httptest.NewTestServer as the replacement.
 func runSynctestRealServer(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

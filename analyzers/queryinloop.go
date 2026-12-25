@@ -32,6 +32,8 @@ func queryInLoopAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runQueryInLoop matches on the method name and not on the receiver's type, so
+// a wrapper that keeps the database/sql method names is covered too.
 func runQueryInLoop(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

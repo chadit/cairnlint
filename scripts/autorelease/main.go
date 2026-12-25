@@ -116,6 +116,8 @@ type options struct {
 	output     string
 }
 
+// main exits with status 1 when execute returns an error, which a held release
+// does as well as a failure, so the workflow step stops in both cases.
 func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 
@@ -238,6 +240,8 @@ func decide(owner, releasedIn string, records []commitRecord) verdict {
 	return verdict{action: actionRelease, reason: fmt.Sprintf("all %d commit(s) are from %s", len(records), owner)}
 }
 
+// checkCommit collects every reason to hold the commit instead of stopping
+// at the first, so one report lists all of them.
 func checkCommit(owner string, record commitRecord) []hold {
 	reasons := make([]string, 0, len(record.Pulls)+3)
 	reasons = append(reasons,
@@ -313,6 +317,8 @@ func reportHold(out io.Writer, since string, holds []hold) error {
 	return nil
 }
 
+// shortSHA returns a shorter input unchanged, because a malformed record can
+// hold less than a full hash.
 func shortSHA(sha string) string {
 	if len(sha) <= shortSHALength {
 		return sha

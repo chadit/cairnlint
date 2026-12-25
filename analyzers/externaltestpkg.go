@@ -17,6 +17,8 @@ func externalTestPkgAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runExternalTestPkg reports at the package clause, because that is the line
+// to change. Files without the _test.go suffix are skipped.
 func runExternalTestPkg(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
 		filename := pass.Fset.Position(file.Pos()).Filename

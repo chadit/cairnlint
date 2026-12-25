@@ -67,6 +67,8 @@ type cleanupBuilder struct {
 	litsByVar map[*types.Var]*ast.FuncLit
 }
 
+// buildCleanupScope indexes every file before it follows a Cleanup call,
+// because the callback can be declared in a later file.
 func buildCleanupScope(pass *analysis.Pass) *cleanupScope {
 	builder := &cleanupBuilder{
 		scope:     &cleanupScope{lits: map[*ast.FuncLit]bool{}, funcs: map[*types.Func]bool{}},
@@ -104,6 +106,8 @@ func (builder *cleanupBuilder) indexFile(file *ast.File) {
 	})
 }
 
+// indexDecl keys the declaration by its *types.Func, so a method and a
+// function that share a name stay apart.
 func (builder *cleanupBuilder) indexDecl(decl *ast.FuncDecl) {
 	if obj, isFunc := builder.info.Defs[decl.Name].(*types.Func); isFunc {
 		builder.decls[obj] = decl
@@ -161,6 +165,8 @@ func (builder *cleanupBuilder) addCallback(arg ast.Expr) {
 	}
 }
 
+// addLit stops at a literal already in scope, so one that two Cleanup calls
+// register is walked once.
 func (builder *cleanupBuilder) addLit(lit *ast.FuncLit) {
 	if builder.scope.lits[lit] {
 		return
@@ -170,6 +176,8 @@ func (builder *cleanupBuilder) addLit(lit *ast.FuncLit) {
 	builder.addCallees(lit.Body)
 }
 
+// addFunc stops at a function already in scope to end recursion. A function
+// from another package has no body here, so its callees are not followed.
 func (builder *cleanupBuilder) addFunc(funcObj *types.Func) {
 	if builder.scope.funcs[funcObj] {
 		return

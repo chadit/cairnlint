@@ -23,6 +23,9 @@ func wgAddBeforeGoAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runWGAddBeforeGo checks one statement list at a time, because the wg.Go
+// call has to be in a later statement of the block that holds the Add call,
+// or nested inside one.
 func runWGAddBeforeGo(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

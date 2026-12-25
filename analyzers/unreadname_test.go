@@ -210,6 +210,8 @@ func writeFiles(t *testing.T, files map[string]string) {
 // analyzer error instead of failing on it.
 type errorLog []string
 
+// Errorf makes *errorLog satisfy analysistest.Testing, the interface
+// analysistest.Run reports through.
 func (log *errorLog) Errorf(format string, args ...any) {
 	*log = append(*log, fmt.Sprintf(format, args...))
 }

@@ -34,6 +34,8 @@ var cleanupMethodNames = map[string]bool{ //nolint:gochecknoglobals // package-i
 	"Truncate": true,
 }
 
+// runPoolResetBeforePut works on SSA form, because the reset and the Put can
+// reach one value through different variables.
 func runPoolResetBeforePut(pass *analysis.Pass) (any, error) {
 	ssaResult, castOK := pass.ResultOf[factFreeSSAAnalyzer].(*buildssa.SSA)
 	if !castOK {

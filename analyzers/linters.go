@@ -49,6 +49,8 @@ func PrintLinters(out io.Writer) error {
 	return nil
 }
 
+// writeAnalyzerRows prints the first line of each Doc only, because the
+// table has one row per analyzer.
 func writeAnalyzerRows(errw *errWriter, list []*analysis.Analyzer) {
 	for _, a := range list {
 		errw.printf("  %s\t%s\n", a.Name, firstLine(a.Doc))
@@ -62,6 +64,8 @@ type errWriter struct {
 	err error
 }
 
+// printf does nothing after the first failure, so the error the caller reads
+// is the one that started the trouble.
 func (e *errWriter) printf(format string, a ...any) {
 	if e.err != nil {
 		return

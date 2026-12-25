@@ -28,6 +28,8 @@ var serverMethodNames = map[string]bool{ //nolint:gochecknoglobals // package-in
 	"Serve":             true,
 }
 
+// runSignalHandling does not follow calls into other functions, so a signal
+// handler that a declared helper sets up does not count.
 func runSignalHandling(pass *analysis.Pass) (any, error) {
 	// Only relevant for package main where main() runs as an entry point.
 	if pass.Pkg.Name() != mainPkgName {

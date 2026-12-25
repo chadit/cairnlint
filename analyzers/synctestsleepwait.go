@@ -21,6 +21,8 @@ func synctestSleepWaitAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runSynctestSleepWait checks one statement list at a time, because the
+// sleep and the wait have to be neighbors.
 func runSynctestSleepWait(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

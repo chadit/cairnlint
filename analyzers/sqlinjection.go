@@ -23,6 +23,9 @@ func sqlInjectionAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runSQLInjection reads only a format string written as a double-quoted
+// literal. A backquoted literal, a constant, or a computed format is not
+// checked.
 func runSQLInjection(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
 		ast.Inspect(file, func(node ast.Node) bool {

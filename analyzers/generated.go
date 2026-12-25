@@ -38,6 +38,9 @@ func WrapSkipGenerated(all []*analysis.Analyzer) []*analysis.Analyzer {
 	return wrapped
 }
 
+// wrapSkipGen copies the analyzer, so the original keeps reporting in
+// generated files. A package without generated files runs without the
+// filter.
 func wrapSkipGen(orig *analysis.Analyzer) *analysis.Analyzer {
 	originalRun := orig.Run
 

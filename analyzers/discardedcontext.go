@@ -18,6 +18,8 @@ func discardedContextAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runDiscardedContext skips _test.go files and files under a directory named
+// mocks, and checks function literals along with declarations.
 func runDiscardedContext(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
 		filename := pass.Fset.Position(file.Pos()).Filename

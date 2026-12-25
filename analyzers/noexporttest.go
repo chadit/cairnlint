@@ -19,6 +19,8 @@ func noExportTestAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runNoExportTest ignores letter case in the file name, so a spelling such
+// as Export_test.go is reported too.
 func runNoExportTest(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
 		filename := pass.Fset.Position(file.Pos()).Filename

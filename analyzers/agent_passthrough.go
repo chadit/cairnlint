@@ -56,6 +56,8 @@ func agentPassthroughAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runAgentPassthrough gathers the interfaces only when some method forwards,
+// because that walk is wasted on a package without wrappers.
 func runAgentPassthrough(pass *analysis.Pass) (any, error) {
 	index := passthroughIndex{
 		byReceiver: make(map[string]*receiverMethods),
@@ -77,6 +79,8 @@ func runAgentPassthrough(pass *analysis.Pass) (any, error) {
 	return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
 }
 
+// collect leaves out _test.go files, so a forwarding method declared in one
+// is never reported.
 func (index *passthroughIndex) collect(pass *analysis.Pass, file *ast.File) {
 	if isTestFile(pass, file) {
 		return
@@ -104,6 +108,8 @@ func recordTypePositions(decl ast.Decl, typePos map[string]token.Pos) {
 	}
 }
 
+// recordMethod counts a method that has a body whether or not it forwards, so
+// the report can compare the two totals.
 func recordMethod(pass *analysis.Pass, decl ast.Decl, byReceiver map[string]*receiverMethods) {
 	funcDecl, isFunc := decl.(*ast.FuncDecl)
 	if !isFunc || funcDecl.Recv == nil || funcDecl.Body == nil {
@@ -237,6 +243,8 @@ func singleFieldStruct(pass *analysis.Pass, recv string) bool {
 	return isStruct && strct.NumFields() == 1
 }
 
+// receiverTypeName answers false for an empty receiver list, which the
+// parser accepts, as well as for a receiver type it cannot name.
 func receiverTypeName(funcDecl *ast.FuncDecl) (string, bool) {
 	if len(funcDecl.Recv.List) == 0 {
 		return "", false
@@ -294,6 +302,8 @@ func forwardTarget(funcDecl *ast.FuncDecl) (*ast.SelectorExpr, bool) {
 	return sel, true
 }
 
+// soleCall returns the call when it is the whole body, either as a statement
+// or as the one returned value.
 func soleCall(body *ast.BlockStmt) (*ast.CallExpr, bool) {
 	if len(body.List) != 1 {
 		return nil, false
@@ -317,6 +327,10 @@ func soleCall(body *ast.BlockStmt) (*ast.CallExpr, bool) {
 	return nil, false
 }
 
+// forwardsAllParams requires each argument to be the matching parameter's
+// name, in order. An unnamed parameter cannot be forwarded, so it answers
+// false. It does not check whether a variadic parameter is passed on with
+// "...".
 func forwardsAllParams(funcDecl *ast.FuncDecl, call *ast.CallExpr) bool {
 	params, named := paramNames(funcDecl)
 	if !named || len(call.Args) != len(params) {
@@ -408,6 +422,8 @@ func (index *passthroughIndex) removableForwards(pass *analysis.Pass, recv strin
 	return removable
 }
 
+// requiredBy reports whether an interface needs the wrapper's method while
+// the inner value could not satisfy that interface itself.
 func (index *passthroughIndex) requiredBy(wrapperType types.Type, method passthroughMethod) bool {
 	for _, iface := range index.required[method.name] {
 		if !implementsByValueOrPointer(wrapperType, iface) {
@@ -440,6 +456,9 @@ func interfacesByMethod(pass *analysis.Pass) map[string][]*types.Interface {
 	return byMethod
 }
 
+// addInterfaceMethods indexes an interface under each of its method names.
+// Generic interfaces and type constraints are skipped, because no plain
+// value has those types.
 func addInterfaceMethods(byMethod map[string][]*types.Interface, obj types.Object) {
 	typeName, isType := obj.(*types.TypeName)
 	if !isType {

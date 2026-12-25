@@ -21,6 +21,8 @@ func contextFirstParamAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runContextFirstParam checks declared functions and methods only. The
+// signature of a function literal is not checked.
 func runContextFirstParam(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

@@ -20,6 +20,8 @@ func reflectInLoopAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runReflectInLoop checks ValueOf and TypeOf only, because their result can
+// often be computed once ahead of the loop.
 func runReflectInLoop(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

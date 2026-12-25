@@ -43,8 +43,16 @@ const (
 // fake server's struct is filled in by a test elsewhere.
 type httpStatusSink struct{}
 
+// AFact has no behavior. The analysis framework requires the method to
+// accept the type as a fact.
+//
+//nolint:agentstubbody // analysis.Fact marker method, empty by contract
 func (*httpStatusSink) AFact() {}
 
+// String gives the fact a readable name in the framework's debug output and
+// in test expectations.
+//
+//nolint:agentstubbody // a fact without fields has only its name to print
 func (*httpStatusSink) String() string { return "httpStatusSink" }
 
 // httpStatusLiteralAnalyzer returns an analyzer that flags a status literal
@@ -62,6 +70,8 @@ func httpStatusLiteralAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runHTTPStatusLiteral makes two passes. All sinks have to be marked before
+// the first literal is judged.
 func runHTTPStatusLiteral(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {
@@ -153,6 +163,8 @@ func importedPackage(root *types.Package, path string) *types.Package {
 	return nil
 }
 
+// enqueueUnseen marks a package when it is queued and not when it is
+// visited, so a package with many importers is queued only once.
 func enqueueUnseen(queue []*types.Package, seen map[*types.Package]bool, pkgs []*types.Package) []*types.Package {
 	for _, pkg := range pkgs {
 		if seen[pkg] {
@@ -190,6 +202,9 @@ func (sc *statusChecker) markSinks(node ast.Node) {
 	}
 }
 
+// markResponseAssign marks the variable or field whose value is assigned to an
+// http.Response's StatusCode, since that field is a status by definition. The
+// mark method ignores one that another package declares.
 func (sc *statusChecker) markResponseAssign(assign *ast.AssignStmt) {
 	for target, value := range assignPairs(assign) {
 		if sc.varOf(target) == sc.responseStatus {
@@ -198,6 +213,8 @@ func (sc *statusChecker) markResponseAssign(assign *ast.AssignStmt) {
 	}
 }
 
+// markResponseLiteral covers a StatusCode set inside an http.Response literal,
+// which markResponseAssign does not see.
 func (sc *statusChecker) markResponseLiteral(lit *ast.CompositeLit) {
 	for field, value := range structLitFields(sc.pass.TypesInfo, lit) {
 		if field == sc.responseStatus {
@@ -319,6 +336,8 @@ func (sc *statusChecker) reportLiterals(node ast.Node) {
 	}
 }
 
+// reportLiteralFields checks the fields a struct literal sets, both keyed
+// and positional.
 func (sc *statusChecker) reportLiteralFields(lit *ast.CompositeLit) {
 	for field, value := range structLitFields(sc.pass.TypesInfo, lit) {
 		if sc.isMarked(field) {
@@ -327,6 +346,8 @@ func (sc *statusChecker) reportLiteralFields(lit *ast.CompositeLit) {
 	}
 }
 
+// reportAssignedLiterals checks each target of an assignment by itself, so
+// one statement can report more than once.
 func (sc *statusChecker) reportAssignedLiterals(assign *ast.AssignStmt) {
 	for target, value := range assignPairs(assign) {
 		if sc.isMarked(sc.varOf(target)) {
@@ -335,6 +356,8 @@ func (sc *statusChecker) reportAssignedLiterals(assign *ast.AssignStmt) {
 	}
 }
 
+// reportInitLiterals skips a declaration whose values come from one
+// multi-value call, because no single literal then belongs to a name.
 func (sc *statusChecker) reportInitLiterals(spec *ast.ValueSpec) {
 	if len(spec.Values) != len(spec.Names) {
 		return
@@ -363,6 +386,9 @@ func (sc *statusChecker) reportComparedLiteral(binary *ast.BinaryExpr) {
 	}
 }
 
+// reportCaseLiterals checks the case values only when the switch tag is a
+// marked field or variable. A comparison inside a tagless switch's case is
+// left to reportComparedLiteral.
 func (sc *statusChecker) reportCaseLiterals(switchStmt *ast.SwitchStmt) {
 	if switchStmt.Tag == nil || !sc.isMarked(sc.varOf(switchStmt.Tag)) {
 		return
@@ -419,6 +445,8 @@ func (sc *statusChecker) statusName(code constant.Value) (string, bool) {
 	return "", false
 }
 
+// isStatusConst requires the Status prefix as well as the value, because
+// net/http also has other integer constants.
 func isStatusConst(obj types.Object, value int64) bool {
 	statusConst, isConst := obj.(*types.Const)
 	if !isConst || !strings.HasPrefix(statusConst.Name(), httpStatusPrefix) || statusConst.Val().Kind() != constant.Int {
@@ -483,6 +511,8 @@ func litStruct(typ types.Type) *types.Struct {
 	return fields
 }
 
+// litElement returns the field and value of element idx in a struct literal.
+// The field is nil when the element does not resolve to one.
 func litElement(info *types.Info, lit *ast.CompositeLit, idx int) (*types.Var, ast.Expr) {
 	elt := lit.Elts[idx]
 	if keyValue, isKeyed := elt.(*ast.KeyValueExpr); isKeyed {

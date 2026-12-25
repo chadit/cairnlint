@@ -18,6 +18,8 @@ func noInlineMocksAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runNoInlineMocks skips files under a mock path, because that is where the
+// rule wants mocks to be.
 func runNoInlineMocks(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
 		filename := pass.Fset.Position(file.Pos()).Filename

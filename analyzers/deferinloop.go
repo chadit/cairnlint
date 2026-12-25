@@ -20,6 +20,8 @@ func deferInLoopAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runDeferInLoop needs the node stack, because only the enclosing nodes show
+// whether a defer sits in a loop.
 func runDeferInLoop(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

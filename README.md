@@ -777,7 +777,7 @@ is not. A literal passed straight to `WriteHeader`,
 | ---- | ---- |
 | `emdash` | Em dash (U+2014) in comments |
 | `docparamblock` | Javadoc `Parameters:`/`Returns:` blocks in doc comments |
-| `doctutorialvoice` | Tutorial voice (`Lets you`, `Use this to`, `Here we`), function doc sentences opening with `Run`/`Use`/`Call`/`Invoke`/`Execute`, and `go test` lines in test function doc code blocks |
+| `doctutorialvoice` | Tutorial voice (`Lets you`, `Use this to`, `Here we`) anywhere in the doc of a top-level declaration, and in other `//` comments where the phrase, with its capital letter, starts a paragraph or follows a sentence that ends in `.`, `!`, or `?`. Those other comments include package docs, struct field and interface method comments, specs inside a group, and comments in function bodies. Their list items, code blocks, and `Deprecated:` paragraphs are skipped. Also function doc sentences opening with `Run`/`Use`/`Call`/`Invoke`/`Execute`, and `go test` lines in test function doc code blocks |
 | `teststructuredblock` | `Workflow:`/`Purpose:`/etc. in test doc comments, except `TestMain` |
 | `missingfuncdoc` | Functions and methods with no doc comment, exported or not and whatever their size. A comment that is empty, holds only directives such as `//go:noinline`, or has a blank line below it does not count. In `_test.go` files, `Test`, `Benchmark`, `Fuzz`, and `Example` functions and methods whose names start with `Test` are exempt, but `TestMain` is not |
 

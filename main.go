@@ -18,6 +18,8 @@ import (
 // from the exit code the multichecker uses to signal findings.
 const exitUsage = 2
 
+// main handles the flags cairnlint defines itself before multichecker parses
+// the rest, because multichecker rejects or ignores them.
 func main() {
 	if consumeListFlag() {
 		if err := analyzers.PrintLinters(os.Stdout); err != nil {

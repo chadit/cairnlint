@@ -23,6 +23,8 @@ func stringConcatInLoopAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runStringConcatInLoop reports s = s + x as well as s += x, because both
+// concatenate the same two strings.
 func runStringConcatInLoop(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

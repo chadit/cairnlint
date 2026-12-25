@@ -23,6 +23,8 @@ func preferVarZeroAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runPreferVarZero leaves init clauses alone, because a var declaration is
+// not allowed there.
 func runPreferVarZero(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {

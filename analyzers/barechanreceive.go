@@ -30,6 +30,9 @@ func bareChanReceiveAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runBareChanReceive builds the costly body facts only for a function or
+// literal in a test file that starts a goroutine from a literal, because no
+// other body can qualify.
 func runBareChanReceive(pass *analysis.Pass) (any, error) {
 	if !hasTestFiles(pass) {
 		return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
@@ -931,6 +934,10 @@ func (scan *aliasScan) lastsAfter(point repoint) bool {
 	})
 }
 
+// shareLoop reports whether one loop in scan.loops holds both positions.
+// Across passes of that loop, source order does not decide which of the two
+// runs first. The scan skips ranges over integer constants of one or less
+// because they have no second pass.
 func (scan *aliasScan) shareLoop(first, second token.Pos) bool {
 	return slices.ContainsFunc(scan.loops, func(loop aliasLoop) bool {
 		return loop.holds(first) && loop.holds(second)
@@ -3336,6 +3343,8 @@ func termCovers(wide, narrow *types.Term) bool {
 // to hold a channel.
 func anyChan(*types.Chan) bool { return true }
 
+// permitsReceive reports whether code holding ch can receive from it, which
+// a send-only type rules out.
 func permitsReceive(ch *types.Chan) bool { return ch.Dir() != types.SendOnly }
 
 // forPassStart skips the init statement because it runs only on entry.
@@ -3446,6 +3455,8 @@ func breakableBody(node ast.Node) *ast.BlockStmt {
 	return nil
 }
 
+// otherCaseColons returns the colon of each case except the one at index
+// picked. The colon stands for the point where that case's body starts.
 func otherCaseColons(stmt *ast.SelectStmt, picked int) []token.Pos {
 	var colons []token.Pos
 
@@ -3474,6 +3485,8 @@ func pickedCase(stmt *ast.SelectStmt, pos token.Pos) int {
 	})
 }
 
+// spans treats the end as exclusive, matching how go/ast defines a node's
+// End.
 func spans(node ast.Node, pos token.Pos) bool {
 	return node.Pos() <= pos && pos < node.End()
 }
@@ -4336,6 +4349,8 @@ func sentChan(node ast.Node, info *types.Info) types.Object {
 	return obj
 }
 
+// sentArg returns the channel expression of a send statement, or nil when
+// node is anything else.
 func sentArg(node ast.Node) ast.Expr {
 	send, isSend := node.(*ast.SendStmt)
 	if !isSend {
@@ -4345,6 +4360,8 @@ func sentArg(node ast.Node) ast.Expr {
 	return send.Chan
 }
 
+// closedArg returns the channel passed to the builtin close. A local
+// function that shadows close does not count.
 func closedArg(node ast.Node, info *types.Info) ast.Expr {
 	call, isCall := node.(*ast.CallExpr)
 	if !isCall || len(call.Args) != 1 || !isBuiltinCall(call, info, "close") {
@@ -4438,6 +4455,8 @@ func constantWith(expr ast.Expr, values map[types.Object]constant.Value, info *t
 	return nil
 }
 
+// isComparison covers ordering operators as well as equality, because each
+// of them yields a bool from two operands.
 func isComparison(op token.Token) bool {
 	return slices.Contains([]token.Token{token.EQL, token.NEQ, token.LSS, token.LEQ, token.GTR, token.GEQ}, op)
 }

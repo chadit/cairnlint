@@ -12,12 +12,20 @@ import (
 	"golang.org/x/tools/go/types/typeutil"
 )
 
+// tutorialPhrases lists the instructional phrases that the Go doc comment
+// rules forbid. It is a bare alternation, so each pattern built from it has
+// to supply the group around it.
+const tutorialPhrases = `Lets (?:you|tests|callers)|Use this to|You can use this to|Allows you to|Simply call|Just pass in|Here we|Here you`
+
 // tutorialVoicePattern matches instructional phrases that the Go doc
 // comment rules forbid. Comments must use declarative voice that states
 // what the entity does, not tutorial narration aimed at the reader.
-var tutorialVoicePattern = regexp.MustCompile(
-	`(?i)\b(Lets (?:you|tests|callers)|Use this to|You can use this to|Allows you to|Simply call|Just pass in|Here we|Here you)\b`,
-)
+var tutorialVoicePattern = regexp.MustCompile(`(?i)\b(` + tutorialPhrases + `)\b`)
+
+// tutorialOpenerPattern matches a listed phrase at the start of a sentence.
+// The match is case-sensitive, so lowercase words after an abbreviation such
+// as "i.e." are not taken for an opener.
+var tutorialOpenerPattern = regexp.MustCompile(`^(?:` + tutorialPhrases + `)\b`)
 
 // imperativeOpenerPattern matches a sentence opening with a reader-directed
 // verb followed by a space and a word. Requiring the second word skips
@@ -49,7 +57,7 @@ const minSpaceIndent = 2
 // timeWord is "time" the English noun, as in "Run time", not a package path.
 const timeWord = "time"
 
-// docLineKind classifies a doc comment line by the block it belongs to.
+// docLineKind classifies a comment line by the block it belongs to.
 type docLineKind int
 
 const (
@@ -60,7 +68,7 @@ const (
 	listTextLine
 )
 
-// docLine is one "//" doc comment line with the marker stripped. blockStart
+// docLine is one "//" comment line with the marker stripped. blockStart
 // marks the first line of a prose paragraph, where a sentence starts.
 type docLine struct {
 	comment    *ast.Comment
@@ -76,20 +84,31 @@ type sentencePos struct {
 	offset int
 }
 
+// pos returns the source position of the sentence's first character, so a
+// report points at the opening words and not at the comment marker.
+func (sp sentencePos) pos() token.Pos {
+	return sp.line.comment.Pos() + token.Pos(commentMarkerLen+sp.offset)
+}
+
 // docTutorialVoiceAnalyzer returns an analyzer that flags instructional
-// voice in doc comments. Reader-addressing phrases, imperative sentence
+// voice in comments. Reader-addressing phrases, imperative sentence
 // openers, and go test run instructions read as tutorial prose rather than
-// API docs; Go convention reserves doc comments for declarative voice.
+// API docs; Go convention reserves doc comments for declarative voice. Only
+// the phrases are checked outside top-level declaration docs, and only where
+// one opens a sentence with its capital letter.
 func docTutorialVoiceAnalyzer() *analysis.Analyzer {
 	return &analysis.Analyzer{
 		Name: "doctutorialvoice",
-		Doc: "flags instructional voice in doc comments: tutorial phrases (Lets you, Use this to, Here we) in any doc, " +
+		Doc: "flags instructional voice in comments: tutorial phrases (Lets you, Use this to, Here we) " +
+			"anywhere in a top-level declaration's doc and, capitalized, where one opens a prose sentence in other // comments, " +
 			"sentences opening with Run/Use/Call/Invoke/Execute in function docs, " +
 			"and go test command lines in test function doc code blocks; use declarative voice stating what the entity does",
 		Run: runDocTutorialVoice,
 	}
 }
 
+// runDocTutorialVoice checks declaration docs apart from the other "//"
+// comments, because the phrases are matched differently in each.
 func runDocTutorialVoice(pass *analysis.Pass) (any, error) {
 	idents := packageIdents(pass.Pkg)
 
@@ -97,6 +116,8 @@ func runDocTutorialVoice(pass *analysis.Pass) (any, error) {
 		for _, decl := range file.Decls {
 			checkDeclDoc(pass, decl, idents)
 		}
+
+		reportPhraseOpeners(pass, file)
 	}
 
 	return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
@@ -128,6 +149,9 @@ func checkDeclDoc(pass *analysis.Pass, decl ast.Decl, idents map[string]bool) {
 	}
 }
 
+// reportTutorialPhrases matches each "//" line or block comment of doc on its
+// own, so a phrase split across two "//" lines is missed. Case does not
+// matter, and one that holds several phrases is reported once.
 func reportTutorialPhrases(pass *analysis.Pass, doc *ast.CommentGroup) {
 	for _, comment := range doc.List {
 		if tutorialVoicePattern.MatchString(comment.Text) {
@@ -135,6 +159,34 @@ func reportTutorialPhrases(pass *analysis.Pass, doc *ast.CommentGroup) {
 				"tutorial voice in doc comment; rewrite in declarative voice describing the entity")
 		}
 	}
+}
+
+// reportPhraseOpeners reports the listed phrases, matched with their capital
+// letter, at the starts sentenceStarts finds in the "//" comments of file.
+// Top-level declaration docs are skipped, because reportTutorialPhrases has
+// already matched them.
+func reportPhraseOpeners(pass *analysis.Pass, file *ast.File) {
+	for _, group := range file.Comments {
+		if isDocComment(file, group) {
+			continue
+		}
+
+		for _, start := range sentenceStarts(docLines(group)) {
+			reportPhraseAt(pass, start)
+		}
+	}
+}
+
+// reportPhraseAt reports a listed phrase at start and names it, because the
+// comment around it can hold several sentences.
+func reportPhraseAt(pass *analysis.Pass, start sentencePos) {
+	phrase := tutorialOpenerPattern.FindString(start.line.text[start.offset:])
+	if phrase == "" {
+		return
+	}
+
+	pass.Reportf(start.pos(),
+		"tutorial voice in comment: %q opens the sentence; rewrite in declarative voice", phrase)
 }
 
 // docLines returns the "//" lines of doc, each classified. Block comments
@@ -237,19 +289,39 @@ func indentWidth(text string) int {
 	return len(text) - len(strings.TrimLeft(text, " \t"))
 }
 
+// endsSentence ignores trailing spaces but not a closing quote or bracket,
+// so a sentence that ends in one is read as still open.
 func endsSentence(text string) bool {
 	trimmed := strings.TrimRight(text, " ")
 
 	return strings.HasSuffix(trimmed, ".") || strings.HasSuffix(trimmed, "!") || strings.HasSuffix(trimmed, "?")
 }
 
-func reportImperativeOpeners(pass *analysis.Pass, lines []docLine, idents map[string]bool) {
-	var scan sentenceScan
+// sentenceStarts returns the prose sentence starts in lines, leaving out
+// lists, code blocks, and Deprecated paragraphs. The lines must be one whole
+// comment group in order, because a sentence can end on one line and the next
+// one open on the line below.
+func sentenceStarts(lines []docLine) []sentencePos {
+	var (
+		scan   sentenceScan
+		starts []sentencePos
+	)
 
 	for _, line := range lines {
 		for _, offset := range scan.starts(line) {
-			reportOpenerAt(pass, sentencePos{line: line, offset: offset}, idents)
+			starts = append(starts, sentencePos{line: line, offset: offset})
 		}
+	}
+
+	return starts
+}
+
+// reportImperativeOpeners reports prose sentences in a function doc that open
+// with a reader-directed verb. The names in idents are exempt, because a
+// sentence can open with the name of the function or method it describes.
+func reportImperativeOpeners(pass *analysis.Pass, lines []docLine, idents map[string]bool) {
+	for _, start := range sentenceStarts(lines) {
+		reportOpenerAt(pass, start, idents)
 	}
 }
 
@@ -267,7 +339,7 @@ func reportOpenerAt(pass *analysis.Pass, start sentencePos, idents map[string]bo
 		return
 	}
 
-	pass.Reportf(start.line.comment.Pos()+token.Pos(commentMarkerLen+start.offset),
+	pass.Reportf(start.pos(),
 		"instructional voice in doc comment: a sentence that opens with %q tells the reader what to do; "+
 			"rewrite in declarative voice describing the function", opener)
 }
@@ -284,6 +356,8 @@ func isNounCompoundWord(word string) bool {
 	return false
 }
 
+// reportGoTestLines looks only at code block lines, because prose that
+// mentions go test usually describes behavior.
 func reportGoTestLines(pass *analysis.Pass, lines []docLine) {
 	for _, line := range lines {
 		if line.kind == codeLine && goTestPattern.MatchString(line.text) {

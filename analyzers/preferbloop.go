@@ -34,6 +34,8 @@ func preferBLoopAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runPreferBLoop stays quiet before Go 1.24, which added b.Loop, and for a
+// loop that cannot be converted as it stands.
 func runPreferBLoop(pass *analysis.Pass) (any, error) {
 	if !hasTestFiles(pass) {
 		return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results

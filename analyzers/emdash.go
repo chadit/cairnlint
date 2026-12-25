@@ -22,6 +22,8 @@ func emdashAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runEmdash reads comments only, so an em dash in a string literal is left
+// alone.
 func runEmdash(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
 		for _, cg := range file.Comments {

@@ -33,6 +33,9 @@ func dupConstLiteralAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runDupConstLiteral indexes the package's constants and inferred types
+// before it judges any literal, because a literal can come before the
+// constant it repeats.
 func runDupConstLiteral(pass *analysis.Pass) (any, error) {
 	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !castOK {
@@ -290,6 +293,8 @@ func (dc *dupConstChecker) fixed(named *types.Const) bool {
 	return isFixed
 }
 
+// fixedExpr stops at the first part a build can change, since one such part
+// is enough to make the value vary.
 func (dc *dupConstChecker) fixedExpr(expr ast.Expr, declared token.Pos) bool {
 	isFixed := true
 
@@ -665,6 +670,8 @@ func constraintKeys(pass *analysis.Pass) map[*token.File]string {
 	return keys
 }
 
+// constraintKey prefixes the two kinds of key differently, so a file name
+// can never equal a build expression.
 func constraintKey(file *ast.File, name string) string {
 	if usesCgo(file) || nameNamesPlatform(filepath.Base(name)) {
 		return "file:" + name
@@ -743,6 +750,10 @@ func legacyConstraintEnd(file *ast.File) token.Pos {
 	return file.Package
 }
 
+// normalizedBuildLine removes differences in spacing and redundant
+// parentheses, so constraints that differ only in those compare equal. The
+// order of the terms still matters. A line that does not parse is returned as
+// written.
 func normalizedBuildLine(text string) string {
 	expr, err := constraint.Parse(text)
 	if err != nil {
@@ -1164,6 +1175,8 @@ type genericCall struct {
 	args      []paramArg
 }
 
+// param returns the type of the parameter that argument index fills, taking
+// the variadic form of the call into account.
 func (call genericCall) param(index int) types.Type {
 	return paramType(call.signature, index, call.expr.Ellipsis.IsValid())
 }
@@ -1203,10 +1216,15 @@ type deciderWalk struct {
 	varying  bool
 }
 
+// newDeciderWalk returns a walk with nothing read yet. Each value or
+// inference group needs its own walk, because a walk skips whatever it has
+// already read.
 func (dc *dupConstChecker) newDeciderWalk() *deciderWalk {
 	return &deciderWalk{checker: dc, read: make(map[paramArg]bool), added: make(map[ast.Expr]bool)}
 }
 
+// add keeps the first occurrence of each expression, so the deciders have no
+// repeats and stay in the order the walk reached them.
 func (walk *deciderWalk) add(exprs ...ast.Expr) {
 	for _, expr := range exprs {
 		if !walk.added[expr] {
@@ -1265,6 +1283,8 @@ type inferenceGroups map[inferredParam]int
 // calleeOwner marks an inferredParam the callee itself declares.
 const calleeOwner = -1
 
+// ownedBy pairs each type parameter with owner, because two arguments can
+// pass the same generic function and still infer separately.
 func ownedBy(owner int, typeParams []*types.TypeParam) []inferredParam {
 	owned := make([]inferredParam, 0, len(typeParams))
 	for _, typeParam := range typeParams {
@@ -1404,6 +1424,10 @@ func sameShape(left, right types.Type) bool {
 	return reflect.TypeOf(left) == reflect.TypeOf(right)
 }
 
+// setMatched reports whether typ is a type parameter, a union, or an interface
+// that is not a defined type. Each stands for a set of types, so comparing its
+// own shape with another type's proves nothing. A defined interface answers
+// false, because sameShape compares two defined types by origin.
 func setMatched(typ types.Type) bool {
 	switch typ.(type) {
 	case *types.TypeParam, *types.Interface, *types.Union:
@@ -1554,6 +1578,8 @@ func interfaceComponents(iface *types.Interface) []types.Type {
 	return components
 }
 
+// termTypes drops the tilde from each term, so a caller that needs to tell
+// ~T from T has to read the union itself.
 func termTypes(union *types.Union) []types.Type {
 	terms := make([]types.Type, 0, union.Len())
 	for term := range union.Terms() {
@@ -1563,6 +1589,8 @@ func termTypes(union *types.Union) []types.Type {
 	return terms
 }
 
+// varTypes accepts a sequence, so it serves struct fields, parameters, and
+// results alike.
 func varTypes(vars iter.Seq[*types.Var]) []types.Type {
 	var typesOf []types.Type
 	for variable := range vars {
@@ -1572,6 +1600,8 @@ func varTypes(vars iter.Seq[*types.Var]) []types.Type {
 	return typesOf
 }
 
+// caseValues returns the expressions of every case in source order. A
+// default clause has none and adds nothing.
 func caseValues(switchStmt *ast.SwitchStmt) []ast.Expr {
 	var values []ast.Expr
 
@@ -1893,6 +1923,8 @@ func (set typeSet) intersect(other typeSet) typeSet {
 	return set
 }
 
+// notStrictlyComparable is a filter for slices.DeleteFunc, so a true answer
+// drops the term from the set.
 func notStrictlyComparable(term typeTerm) bool {
 	// Implements checks strict comparability, including for struct fields
 	// with interface types that could panic during comparison.
@@ -2011,6 +2043,8 @@ type literalElement struct {
 	index int
 }
 
+// slot returns the type that element fills in container, or nil when
+// container is not a type a composite literal can build.
 func (element literalElement) slot(info *types.Info, container types.Type) types.Type {
 	switch typed := container.(type) {
 	case *types.Slice:
@@ -2151,6 +2185,8 @@ func paramType(signature *types.Signature, index int, spread bool) types.Type {
 	return params.At(index).Type()
 }
 
+// isIdentNamed compares the spelling only, so a caller that needs the
+// builtin has to rule out shadowing itself.
 func isIdentNamed(expr ast.Expr, name string) bool {
 	ident, isIdent := ast.Unparen(expr).(*ast.Ident)
 
@@ -2242,12 +2278,16 @@ func (dc *dupConstChecker) duplicateOf(lit *ast.BasicLit, context *replacementCo
 	})
 }
 
+// isUntyped reports whether typ is one of the kinds an untyped constant has.
+// The untyped nil counts too.
 func isUntyped(typ types.Type) bool {
 	basic, isBasic := typ.(*types.Basic)
 
 	return isBasic && basic.Info()&types.IsUntyped != 0
 }
 
+// isTypedConst reports whether the constant has a type of its own, which
+// stops it from converting implicitly where a literal would.
 func isTypedConst(named *types.Const) bool {
 	return !isUntyped(named.Type())
 }

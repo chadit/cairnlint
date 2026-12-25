@@ -30,6 +30,8 @@ func unattributedTODOAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runUnattributedTODO has no exemption for _test.go files, because a marker
+// there needs an owner too.
 func runUnattributedTODO(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
 		for _, cg := range file.Comments {

@@ -22,6 +22,9 @@ func testInlineErrorAnalyzer() *analysis.Analyzer {
 	}
 }
 
+// runTestInlineError checks only the direct results of a return statement, so
+// an errors.New call assigned to a variable or passed to another call is left
+// alone.
 func runTestInlineError(pass *analysis.Pass) (any, error) {
 	if !hasTestFiles(pass) {
 		return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
