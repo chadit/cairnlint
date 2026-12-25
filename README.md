@@ -779,6 +779,7 @@ is not. A literal passed straight to `WriteHeader`,
 | `docparamblock` | Javadoc `Parameters:`/`Returns:` blocks in doc comments |
 | `doctutorialvoice` | Tutorial voice (`Lets you`, `Use this to`, `Here we`), function doc sentences opening with `Run`/`Use`/`Call`/`Invoke`/`Execute`, and `go test` lines in test function doc code blocks |
 | `teststructuredblock` | `Workflow:`/`Purpose:`/etc. in test doc comments, except `TestMain` |
+| `missingfuncdoc` | Functions and methods with no doc comment, exported or not and whatever their size. A comment that is empty, holds only directives such as `//go:noinline`, or has a blank line below it does not count. In `_test.go` files, `Test`, `Benchmark`, `Fuzz`, and `Example` functions and methods whose names start with `Test` are exempt, but `TestMain` is not |
 
 ### Modernizers (golang.org/x/tools, report-only)
 

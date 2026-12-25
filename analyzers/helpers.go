@@ -54,6 +54,7 @@ const (
 	isFunc          = "Is"
 	asFunc          = "As"
 	newFunc         = "New"
+	testMainFunc    = "TestMain"
 )
 
 // Several analyzers match these predeclared function names.

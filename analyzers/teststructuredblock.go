@@ -45,7 +45,7 @@ func runTestStructuredBlock(pass *analysis.Pass) (any, error) {
 			// TestMain is package setup, not a test case, so the rule
 			// clause leaves its doc comment alone.
 			name := funcDecl.Name.Name
-			if name == "TestMain" || !isTestFrameworkFunc(name) {
+			if name == testMainFunc || !isTestFrameworkFunc(name) {
 				continue
 			}
 

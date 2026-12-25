@@ -22,30 +22,44 @@ func docParamBlockAnalyzer() *analysis.Analyzer {
 	return &analysis.Analyzer{
 		Name: "docparamblock",
 		Doc:  "flags Javadoc-style Parameters: / Returns: blocks in non-test function doc comments",
-		Run:  runDocParamBlock,
+		Run:  runPerDecl(checkDocParamBlock),
 	}
 }
 
-func runDocParamBlock(pass *analysis.Pass) (any, error) {
-	for _, file := range pass.Files {
-		for _, decl := range file.Decls {
-			funcDecl, ok := decl.(*ast.FuncDecl)
-			if !ok || funcDecl.Doc == nil {
-				continue
-			}
-
-			if isTestFrameworkFunc(funcDecl.Name.Name) {
-				continue
-			}
-
-			for _, comment := range funcDecl.Doc.List {
-				if docParamBlockPattern.MatchString(comment.Text) {
-					pass.Reportf(comment.Pos(),
-						"Javadoc-style section header in doc comment; weave parameters and returns into prose")
-				}
-			}
-		}
+// checkDocParamBlock reports each section header line in a function's doc
+// comment. It skips test functions by name, because the rule against these
+// blocks covers non-test functions only.
+func checkDocParamBlock(pass *analysis.Pass, decl ast.Decl) {
+	funcDecl, ok := decl.(*ast.FuncDecl)
+	if !ok || funcDecl.Doc == nil {
+		return
 	}
 
-	return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
+	if isTestFrameworkFunc(funcDecl.Name.Name) {
+		return
+	}
+
+	for _, comment := range funcDecl.Doc.List {
+		if docParamBlockPattern.MatchString(comment.Text) {
+			pass.Reportf(comment.Pos(),
+				"Javadoc-style section header in doc comment; weave parameters and returns into prose")
+		}
+	}
+}
+
+// runPerDecl returns an analyzer Run function that calls check for each
+// top-level declaration of each file. Analyzers that judge one declaration at
+// a time share it, so the walk is written once. The result is nil because the
+// analysis driver returns an error when an analyzer that declares no ResultType
+// produces a non-nil result.
+func runPerDecl(check func(*analysis.Pass, ast.Decl)) func(*analysis.Pass) (any, error) {
+	return func(pass *analysis.Pass) (any, error) {
+		for _, file := range pass.Files {
+			for _, decl := range file.Decls {
+				check(pass, decl)
+			}
+		}
+
+		return nil, nil
+	}
 }
