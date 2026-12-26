@@ -585,3 +585,80 @@ func errorIntoElement(path string, errs []error) {
 	consume(f)
 	f.Close()
 }
+
+// A successful open leaks when skip takes the early return.
+func skipAfterOpen(path string, skip bool) error {
+	f, err := os.Open(path) // want `f is opened with os\.Open`
+	if err != nil || skip {
+		return err
+	}
+
+	return f.Close()
+}
+
+// The retry owns the deferred Close even though both opens use f.
+func reopenedInBranch(path string, retry bool) error {
+	f, err := os.Open(path) // want `f is opened with os\.Open`
+	if err != nil {
+		return err
+	}
+
+	consume(f)
+	f.Close()
+
+	if retry {
+		f, err = os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+
+		consume(f)
+	}
+
+	return nil
+}
+
+// Go evaluates the argument before it defers report.
+func deferredReport(path string, report func(error)) error {
+	f, err := os.Open(path) // want `f is opened with os\.Open`
+	if err != nil {
+		return err
+	}
+
+	consume(f)
+	defer report(f.Close())
+
+	return nil
+}
+
+// The right side still sees the file that the assignment clears.
+func closeAndClear(path string) error {
+	f, err := os.Open(path) // want `f is opened with os\.Open`
+	if err != nil {
+		return err
+	}
+
+	consume(f)
+	f, err = nil, f.Close()
+
+	return err
+}
+
+// Chdir runs while the file is open even though it never reads f.
+func workBeforeCloseArgument(path, dir string) error {
+	f, err := os.Open(path) // want `f is opened with os\.Open`
+	if err != nil {
+		return err
+	}
+
+	return errors.Join(os.Chdir(dir), f.Close())
+}
+
+// The body still runs on success with nil on the left.
+func nilBeforeError(path string) {
+	if f, err := os.Open(path); nil == err { // want `f is opened with os\.Open`
+		consume(f)
+		f.Close()
+	}
+}

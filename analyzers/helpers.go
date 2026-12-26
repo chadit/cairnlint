@@ -45,6 +45,7 @@ const mainPkgName = "main"
 // Shared method and function names used across multiple analyzers.
 const (
 	benchmarkPrefix = "Benchmark"
+	closeMethodName = "Close"
 	examplePrefix   = "Example"
 	goMethodName    = "Go"
 	fuzzPrefix      = "Fuzz"

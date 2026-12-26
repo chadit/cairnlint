@@ -1047,6 +1047,12 @@ flag opennodefer/example.go:544 opennodefer
 flag opennodefer/example.go:55 opennodefer
 flag opennodefer/example.go:569 opennodefer
 flag opennodefer/example.go:584 opennodefer
+flag opennodefer/example.go:591 opennodefer
+flag opennodefer/example.go:601 opennodefer
+flag opennodefer/example.go:624 opennodefer
+flag opennodefer/example.go:637 opennodefer
+flag opennodefer/example.go:650 opennodefer
+flag opennodefer/example.go:660 opennodefer
 flag opennodefer/example.go:67 opennodefer
 flag opennodefer/example.go:79 opennodefer
 flag opennodefer/example.go:89 opennodefer
@@ -1711,6 +1717,9 @@ quiet opennodefer/quiet.go:524 opennodefer
 quiet opennodefer/quiet.go:552 opennodefer
 quiet opennodefer/quiet.go:571 opennodefer
 quiet opennodefer/quiet.go:587 opennodefer
+quiet opennodefer/quiet.go:601 opennodefer
+quiet opennodefer/quiet.go:611 opennodefer
+quiet opennodefer/quiet.go:623 opennodefer
 quiet opennodefer/example_test.go:89 opennodefer
 quiet opennodefer/example_test.go:100 opennodefer
 quiet opennodefer/example_test.go:111 opennodefer

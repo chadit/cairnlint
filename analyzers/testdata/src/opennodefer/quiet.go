@@ -596,3 +596,35 @@ func closeInLoopPost(path string, tries int) {
 		tries = 0
 	}
 }
+
+// A nil file also signals that the open failed.
+func checkNilFile(path string) error {
+	f, err := os.Open(path)
+	if f == nil {
+		return err
+	}
+
+	return f.Close()
+}
+
+// The assignment takes effect after the immediate Close.
+func clearAfterProbe(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+
+	f, err = nil, f.Close()
+
+	return err
+}
+
+// The outer call runs after the immediate Close.
+func wrapClose(path string, wrap func(error) error) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+
+	return wrap(f.Close())
+}
