@@ -125,9 +125,9 @@ type openedFile struct {
 func (of *openedFile) closedWithoutDefer() bool {
 	var closed bool
 
-	onlyChecked := true
+	stmts, onlyChecked := of.stmtsAfter()
 
-	for _, stmt := range of.stmtsAfter() {
+	for _, stmt := range stmts {
 		closeCall, reassigned, released := of.scanStmt(stmt)
 		if released {
 			return false
@@ -148,19 +148,21 @@ func (of *openedFile) closedWithoutDefer() bool {
 	return closed && !of.capturedBefore()
 }
 
-// stmtsAfter returns the statements that follow the open in its list. The init
-// of `if ...; err == nil` is followed by that body, where the file is open.
-// Outside a list, the next sibling is another part of the parent statement,
-// such as the post statement of a for, so nothing follows.
-func (of *openedFile) stmtsAfter() []inspector.Cursor {
+// stmtsAfter returns the statements after the open and whether only a
+// failure check could have intervened. An open in an if initializer can
+// reach the success body directly or pass a guard before the next statement.
+func (of *openedFile) stmtsAfter() ([]inspector.Cursor, bool) {
 	stmt := of.assign
+	onlyChecked := true
 
 	if branch, ok := stmt.Parent().Node().(*ast.IfStmt); ok && branch.Init == stmt.Node() {
 		stmt = stmt.Parent()
 
 		if obj, ok := errEqNilObject(ast.Unparen(branch.Cond), of.info); ok && obj == of.err {
-			return slices.Collect(stmt.ChildAt(edge.IfStmt_Body, -1).Children())
+			return slices.Collect(stmt.ChildAt(edge.IfStmt_Body, -1).Children()), true
 		}
+
+		onlyChecked = of.checksErr(stmt)
 	}
 
 	if stmt.ParentEdgeKind() == edge.LabeledStmt_Stmt {
@@ -168,7 +170,7 @@ func (of *openedFile) stmtsAfter() []inspector.Cursor {
 	}
 
 	if stmt.ParentEdgeIndex() < 0 {
-		return nil
+		return nil, false
 	}
 
 	var stmts []inspector.Cursor
@@ -176,7 +178,7 @@ func (of *openedFile) stmtsAfter() []inspector.Cursor {
 		stmts = append(stmts, next)
 	}
 
-	return stmts
+	return stmts, onlyChecked
 }
 
 // usesIn yields every use of the file's variable under root.
@@ -255,73 +257,78 @@ func (of *openedFile) firstUseIn(stmt, closeCall inspector.Cursor) bool {
 	return false
 }
 
-// checksErr accepts checks on the open error and a nil file guard. An if
-// with an init may replace the error, and an else can run on success.
+// checksErr accepts a failure guard or an assertion on the open error.
+// A different initializer may replace the error, and an else can run on success.
 func (of *openedFile) checksErr(stmt inspector.Cursor) bool {
-	var checked inspector.Cursor
-
 	switch node := stmt.Node().(type) {
 	case *ast.IfStmt:
-		if node.Init != nil || node.Else != nil {
+		if node.Init != nil && node.Init != of.assign.Node() || node.Else != nil {
 			return false
 		}
 
-		if obj, ok := errEqNilObject(ast.Unparen(node.Cond), of.info); ok {
-			return obj == of.file
+		for range of.usesIn(stmt.Child(node.Body)) {
+			return false
 		}
 
-		checked = stmt.ChildAt(edge.IfStmt_Cond, -1)
+		return of.checksOpenError(stmt.Child(node.Cond))
 	case *ast.ExprStmt:
-		checked = stmt.Child(node.X)
+		return of.checksOpenError(stmt.Child(node.X))
 	default:
 		return false
 	}
-
-	for range of.usesIn(stmt) {
-		return false
-	}
-
-	return of.checksOpenError(checked)
 }
 
-// checksOpenError requires both sides of || to mention the error because
-// an independent condition can skip the Close after a successful open.
+// checksOpenError requires each side of || to check the error or a nil
+// file because an independent condition can skip the Close on success.
 func (of *openedFile) checksOpenError(checked inspector.Cursor) bool {
 	checked = checked.Unparen()
-	if binary, ok := checked.Node().(*ast.BinaryExpr); ok && binary.Op == token.LOR {
-		return of.checksOpenError(checked.Child(binary.X)) && of.checksOpenError(checked.Child(binary.Y))
-	}
+	if binary, ok := checked.Node().(*ast.BinaryExpr); ok {
+		if binary.Op == token.LOR {
+			return of.checksOpenError(checked.Child(binary.X)) && of.checksOpenError(checked.Child(binary.Y))
+		}
 
-	for cur := range checked.Preorder((*ast.Ident)(nil)) {
-		if of.isVar(cur.Node(), of.err) {
-			return true
+		if obj, matched := errEqNilObject(binary, of.info); matched {
+			return obj == of.file
 		}
 	}
 
-	return false
+	var checksError bool
+
+	for cur := range checked.Preorder((*ast.Ident)(nil)) {
+		if of.isVar(cur.Node(), of.file) {
+			return false
+		}
+
+		checksError = checksError || of.isVar(cur.Node(), of.err)
+	}
+
+	return checksError
 }
 
 // deferred reports whether a defer statement or a testing Cleanup call closes
-// the file or passes it to a helper. A Close in a call argument runs before
-// the defer takes effect, unless a separate function literal holds it.
+// the file or passes it to a helper. Nested calls in arguments run immediately,
+// but a conversion still passes the file through to the enclosing call.
 func (of *openedFile) deferred(use inspector.Cursor) bool {
 	if !isCloseReceiver(use) && of.destination(use) != calleeBorrows {
 		return false
 	}
 
-	method := use.Parent()
-	if isCloseReceiver(use) && method.ParentEdgeKind() == edge.CallExpr_Fun && !of.inOtherLiteral(use) {
-		return method.Parent().ParentEdgeKind() == edge.DeferStmt_Call
-	}
-
-	for cur := range use.Enclosing((*ast.DeferStmt)(nil), (*ast.CallExpr)(nil)) {
+	for cur := range use.Enclosing((*ast.CallExpr)(nil)) {
 		if cur.Contains(of.assign) {
 			return false
 		}
 
 		call, isCall := cur.Node().(*ast.CallExpr)
-		if !isCall || isTestingCleanupCall(call, of.info) {
+		if !isCall || of.info.Types[call.Fun].IsType() {
+			continue
+		}
+
+		if cur.ParentEdgeKind() == edge.DeferStmt_Call || isTestingCleanupCall(call, of.info) {
 			return true
+		}
+
+		if !of.inOtherLiteral(use) {
+			return false
 		}
 	}
 

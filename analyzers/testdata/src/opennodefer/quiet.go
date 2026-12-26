@@ -628,3 +628,117 @@ func wrapClose(path string, wrap func(error) error) error {
 
 	return wrap(f.Close())
 }
+
+// The conversion does no work before the Close.
+func conversionBeforeClose(path string, join func(error, error) error) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+
+	return join(error(nil), f.Close())
+}
+
+// The callback cannot run until after the Close.
+func callbackBeforeClose(path string, after func(func(), error) error) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+
+	return after(func() { println(path) }, f.Close())
+}
+
+// Both comparisons check whether the same open failed.
+func checkErrorAndFile(path string) error {
+	f, err := os.Open(path)
+	if err != nil || f == nil {
+		return err
+	}
+
+	return f.Close()
+}
+
+// The default case still defers the Close of the original file.
+func fallbackInCase(path, fallback string) error {
+	f, err := os.Open(path)
+	switch {
+	case err != nil:
+		f, err = os.Open(fallback)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+	default:
+		defer f.Close()
+	}
+
+	consume(f)
+
+	return f.Close()
+}
+
+// The defer after the else if still sees the first file when the open succeeded.
+func fallbackInElseIf(path, fallback string) error {
+	f, err := os.Open(path)
+	if err == nil || fallback != "" {
+		if err == nil {
+			consume(f)
+		} else if f, err = os.Open(fallback); err != nil {
+			return err
+		}
+
+		defer f.Close()
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return f.Close()
+}
+
+// The first iteration hands off the original file before the post statement replaces it.
+func replaceInLoopPost(path string, owner *holder) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+
+	for ; owner.file == nil; f, err = os.Open(path) {
+		owner.file = f
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return f.Close()
+}
+
+// The initializer and both comparisons belong to the same failure check.
+func checkBothInInit(path string) error {
+	var (
+		f   *os.File
+		err error
+	)
+
+	if f, err = os.Open(path); nil == f || err != nil {
+		return err
+	}
+
+	return f.Close()
+}
+
+// The conversion passes the same file to the deferred helper.
+func deferredConvertedFile(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer closeQuietly(io.Closer(f))
+
+	consume(f)
+
+	return f.Close()
+}

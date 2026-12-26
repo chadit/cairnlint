@@ -662,3 +662,39 @@ func nilBeforeError(path string) {
 		f.Close()
 	}
 }
+
+// The initializer can open the file even when skip bypasses the Close.
+func skipAfterOpenInInit(path string, skip bool) error {
+	var (
+		f   *os.File
+		err error
+	)
+
+	if f, err = os.Open(path); err != nil || skip { // want `f is opened with os\.Open`
+		return err
+	}
+
+	return f.Close()
+}
+
+// Only report runs later. Both arguments to Join run while evaluating the defer.
+func readAndCloseBeforeReport(path string, report func(error)) error {
+	f, err := os.Open(path) // want `f is opened with os\.Open`
+	if err != nil {
+		return err
+	}
+
+	defer report(errors.Join(fill(f), f.Close()))
+
+	return nil
+}
+
+// An independent return still bypasses the Close after either failure check.
+func skipAfterBothChecks(path string, skip bool) error {
+	f, err := os.Open(path) // want `f is opened with os\.Open`
+	if err != nil || (f == nil || skip) {
+		return err
+	}
+
+	return f.Close()
+}
