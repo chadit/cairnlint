@@ -364,6 +364,14 @@ flag buildergrow/example.go:18 buildergrow
 flag buildergrow/example.go:27 buildergrow
 flag buildergrow/example.go:36 buildergrow
 flag buildergrow/example.go:9 buildergrow
+flag cfgfieldname/example.go:22 cfgfieldname
+flag cfgfieldname/example.go:27 cfgfieldname
+flag cfgfieldname/example.go:32 cfgfieldname
+flag cfgfieldname/example.go:37 cfgfieldname
+flag cfgfieldname/example.go:41 cfgfieldname
+flag cfgfieldname/example.go:45 cfgfieldname
+flag cfgfieldname/example_test.go:11 cfgfieldname
+flag cfgfieldname/example_test.go:22 cfgfieldname
 flag chandirclose/example.go:20 chandirection
 flag chandirclose/example.go:4 chandirection
 flag chandirclose/example.go:5 chandirclose
@@ -1632,6 +1640,10 @@ quiet nogetterprefix/example.go:12 nogetterprefix
 quiet mixedreceiver/example.go:13 mixedreceiver
 quiet consistentreceivername/example.go:14 consistentreceivername
 quiet constmixedcaps/example.go:14 constmixedcaps
+quiet cfgfieldname/example.go:50 cfgfieldname
+quiet cfgfieldname/example.go:75 cfgfieldname
+quiet cfgfieldname/example.go:89 cfgfieldname
+quiet cfgfieldname/example.go:60 cfgfieldname
 quiet emdash/hyphen.go:3 emdash
 quiet docparamblock/example.go:14 docparamblock
 quiet doctutorialvoice/example.go:98 doctutorialvoice

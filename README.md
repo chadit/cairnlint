@@ -770,6 +770,7 @@ is not. A literal passed straight to `WriteHeader`,
 | `mixedreceiver` | A type mixing value and pointer receivers |
 | `consistentreceivername` | Differing receiver names across a type |
 | `constmixedcaps` | Const names with `_` or `k`-prefix |
+| `cfgfieldname` | Struct field named exactly `cfg` whose type is written `*Config` or `*<pkg>.Config`, in named and anonymous structs, test files included |
 
 ### Documentation style
 
