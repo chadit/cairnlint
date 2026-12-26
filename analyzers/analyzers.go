@@ -120,6 +120,7 @@ func Categories() []Category {
 				paramLimitAnalyzer(),
 				singleCallWrapperAnalyzer(),
 				unreadNameAnalyzer(),
+				openNoDeferAnalyzer(),
 			},
 		},
 		{

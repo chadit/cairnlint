@@ -130,7 +130,7 @@ func deferHasClose(stmt ast.Stmt, varName string) bool {
 		}
 
 		sel, isSel := call.Fun.(*ast.SelectorExpr)
-		if !isSel || sel.Sel.Name != "Close" {
+		if !isSel || sel.Sel.Name != closeMethodName {
 			return true
 		}
 
