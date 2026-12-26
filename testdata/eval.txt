@@ -1057,6 +1057,8 @@ flag opennodefer/example.go:67 opennodefer
 flag opennodefer/example.go:673 opennodefer
 flag opennodefer/example.go:682 opennodefer
 flag opennodefer/example.go:694 opennodefer
+flag opennodefer/example.go:709 opennodefer
+flag opennodefer/example.go:711 noelse
 flag opennodefer/example.go:79 opennodefer
 flag opennodefer/example.go:89 opennodefer
 flag opennodefer/example_test.go:26 opennodefer
@@ -1069,6 +1071,8 @@ flag opennodefer/quiet.go:573 namedresultuse
 flag opennodefer/quiet.go:573 namedresultuse
 flag opennodefer/quiet.go:575 namedresultuse
 flag opennodefer/quiet.go:688 noelse
+flag opennodefer/quiet.go:770 noelse
+flag opennodefer/quiet.go:788 noelse
 flag paramlimit/example.go:106 agentstubbody
 flag paramlimit/example.go:106 missingfuncdoc
 flag paramlimit/example.go:113 agentstubbody
@@ -1733,6 +1737,8 @@ quiet opennodefer/quiet.go:702 opennodefer
 quiet opennodefer/quiet.go:720 opennodefer
 quiet opennodefer/quiet.go:734 opennodefer
 quiet opennodefer/quiet.go:747 opennodefer
+quiet opennodefer/quiet.go:761 opennodefer
+quiet opennodefer/quiet.go:779 opennodefer
 quiet opennodefer/example_test.go:89 opennodefer
 quiet opennodefer/example_test.go:100 opennodefer
 quiet opennodefer/example_test.go:111 opennodefer

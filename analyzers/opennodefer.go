@@ -162,7 +162,12 @@ func (of *openedFile) stmtsAfter() ([]inspector.Cursor, bool) {
 			return slices.Collect(stmt.ChildAt(edge.IfStmt_Body, -1).Children()), true
 		}
 
-		if _, _, released := of.scanStmt(stmt.Child(branch.Body)); released {
+		_, _, released := of.scanStmt(stmt.Child(branch.Body))
+		if !released && branch.Else != nil {
+			_, _, released = of.scanStmt(stmt.Child(branch.Else))
+		}
+
+		if released {
 			return nil, false
 		}
 

@@ -698,3 +698,19 @@ func skipAfterBothChecks(path string, skip bool) error {
 
 	return f.Close()
 }
+
+// consumeInElse still owns the file because consume only borrows it.
+func consumeInElse(path string) error {
+	var (
+		f   *os.File
+		err error
+	)
+
+	if f, err = os.Open(path); err != nil { // want `f is opened with os\.Open`
+		return err
+	} else {
+		consume(f)
+	}
+
+	return f.Close()
+}

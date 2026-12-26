@@ -757,3 +757,37 @@ func returnFileFromGuard(path string, keep bool) (*os.File, error) {
 
 	return nil, f.Close()
 }
+
+// deferCloseInElse protects every successful open even if consume panics.
+func deferCloseInElse(path string) error {
+	var (
+		f   *os.File
+		err error
+	)
+
+	if f, err = os.Open(path); err != nil {
+		return err
+	} else {
+		defer f.Close()
+	}
+
+	consume(f)
+
+	return f.Close()
+}
+
+// returnFileFromElseIf would give the caller a closed file if the guard deferred Close.
+func returnFileFromElseIf(path string, keep bool) (*os.File, error) {
+	var (
+		f   *os.File
+		err error
+	)
+
+	if f, err = os.Open(path); err != nil {
+		return nil, err
+	} else if keep {
+		return f, nil
+	}
+
+	return nil, f.Close()
+}
