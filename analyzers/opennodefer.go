@@ -162,6 +162,10 @@ func (of *openedFile) stmtsAfter() ([]inspector.Cursor, bool) {
 			return slices.Collect(stmt.ChildAt(edge.IfStmt_Body, -1).Children()), true
 		}
 
+		if _, _, released := of.scanStmt(stmt.Child(branch.Body)); released {
+			return nil, false
+		}
+
 		onlyChecked = of.checksErr(stmt)
 	}
 
@@ -181,7 +185,8 @@ func (of *openedFile) stmtsAfter() ([]inspector.Cursor, bool) {
 	return stmts, onlyChecked
 }
 
-// usesIn yields every use of the file's variable under root.
+// usesIn compares go/types objects so the analyzer ignores calls to Close
+// on a variable that shadows the one assigned by Open.
 func (of *openedFile) usesIn(root inspector.Cursor) iter.Seq[inspector.Cursor] {
 	return func(yield func(inspector.Cursor) bool) {
 		for cur := range root.Preorder((*ast.Ident)(nil)) {
@@ -306,8 +311,8 @@ func (of *openedFile) checksOpenError(checked inspector.Cursor) bool {
 }
 
 // deferred reports whether a defer statement or a testing Cleanup call closes
-// the file or passes it to a helper. Nested calls in arguments run immediately,
-// but a conversion still passes the file through to the enclosing call.
+// the file or passes it to a helper. Nested calls run immediately, but a
+// helper can return the function that closes the file later.
 func (of *openedFile) deferred(use inspector.Cursor) bool {
 	if !isCloseReceiver(use) && of.destination(use) != calleeBorrows {
 		return false
@@ -328,7 +333,11 @@ func (of *openedFile) deferred(use inspector.Cursor) bool {
 		}
 
 		if !of.inOtherLiteral(use) {
-			return false
+			outer := cur.UnparenEnclosing().Parent()
+			parent, ok := outer.Node().(*ast.CallExpr)
+
+			return ok && (isTestingCleanupCall(parent, of.info) ||
+				ast.Unparen(parent.Fun) == call && outer.ParentEdgeKind() == edge.DeferStmt_Call)
 		}
 	}
 
@@ -386,7 +395,8 @@ func (of *openedFile) inOtherLiteral(use inspector.Cursor) bool {
 	return false
 }
 
-// fileDestination says where an expression that holds the file goes.
+// fileDestination distinguishes calls that borrow the file from uses
+// that may transfer responsibility for closing it, such as returning it.
 type fileDestination int
 
 const (

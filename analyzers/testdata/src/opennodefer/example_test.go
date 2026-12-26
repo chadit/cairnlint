@@ -113,3 +113,28 @@ func TestOpenIsWholeOperation(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 }
+
+// cleanup captures the file so an early test failure still leaves a way to close it.
+func cleanup(file *os.File) func() {
+	return func() { _ = file.Close() }
+}
+
+func TestCleanupWithReturnedFunction(t *testing.T) {
+	f, err := os.Open("testdata/image")
+	require.NoError(t, err)
+	t.Cleanup(cleanup(f))
+
+	_, err = io.ReadAll(f)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+}
+
+func TestDeferWithReturnedFunction(t *testing.T) {
+	f, err := os.Open("testdata/image")
+	require.NoError(t, err)
+	defer cleanup(f)()
+
+	_, err = io.ReadAll(f)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+}

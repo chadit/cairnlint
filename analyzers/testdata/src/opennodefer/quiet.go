@@ -27,7 +27,8 @@ func fill(reader io.Reader) error {
 	return err
 }
 
-// inspect takes the error together with the file.
+// inspect uses the file even when err is nil, so treating the call as
+// just an error check would make Close look like the first use.
 func inspect(file *os.File, err error) { println(file, err) }
 
 // run stands in for a callee that may skip its function literal, which a caller cannot rule out.
@@ -741,4 +742,18 @@ func deferredConvertedFile(path string) error {
 	consume(f)
 
 	return f.Close()
+}
+
+// returnFileFromGuard leaves the Close to the caller when keep is true.
+func returnFileFromGuard(path string, keep bool) (*os.File, error) {
+	var (
+		f   *os.File
+		err error
+	)
+
+	if f, err = os.Open(path); err != nil || keep {
+		return f, err
+	}
+
+	return nil, f.Close()
 }
