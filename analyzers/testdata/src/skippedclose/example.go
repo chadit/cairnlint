@@ -1015,3 +1015,42 @@ func unrelatedLookupError(path string, lookupErr error) error {
 
 	return f.Close()
 }
+
+// breakAfterPayloadCallback reaches the break with a write error because
+// returning from the callback leaves the loop running.
+func breakAfterPayloadCallback(addr string, payload []byte, maxAttempts int) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 1052 can skip`
+	if err != nil {
+		return err
+	}
+
+	for range maxAttempts {
+		_, err = conn.Write([]byte("header"))
+		if err == nil {
+			run(func() error {
+				if _, err = conn.Write(payload); err != nil {
+					return err
+				}
+
+				log.Print("sent")
+
+				return nil
+			})
+
+			break
+		}
+
+		conn.Close()
+
+		conn, err = net.Dial("tcp", addr)
+		if err != nil {
+			return err
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}

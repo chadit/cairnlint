@@ -1316,6 +1316,7 @@ flag singlecallwrapper/wrappers_test.go:1 externaltestpkg
 flag singlecallwrapper/wrappers_test.go:5 missingfuncdoc
 flag singlecallwrapper/wrappers_test.go:5 singlecallwrapper
 flag skippedclose/example.go:1007 skippedclose
+flag skippedclose/example.go:1022 skippedclose
 flag skippedclose/example.go:116 skippedclose
 flag skippedclose/example.go:13 skippedclose
 flag skippedclose/example.go:132 skippedclose

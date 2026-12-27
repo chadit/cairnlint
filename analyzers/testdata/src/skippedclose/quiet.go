@@ -15,7 +15,7 @@ import (
 	"os"
 )
 
-// errEmpty is the error of a value with nothing in it.
+// errEmpty represents a failure after a successful resource open.
 var errEmpty = errors.New("empty")
 
 // handle holds a resource whose Close can't fail.
