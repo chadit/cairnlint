@@ -848,9 +848,100 @@ func breakBeforeRetryWithoutElse(addr string, payload []byte, maxAttempts int) e
 	return conn.Close()
 }
 
+// breakAfterPayloadWrite can leave the payload error in err even though the header went out.
+func breakAfterPayloadWrite(addr string, payload []byte, maxAttempts int) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 875 can skip`
+	if err != nil {
+		return err
+	}
+
+	for range maxAttempts {
+		_, err = conn.Write([]byte("header"))
+		if err == nil {
+			_, err = conn.Write(payload)
+
+			break
+		}
+
+		conn.Close()
+
+		conn, err = net.Dial("tcp", addr)
+		if err != nil {
+			return err
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// breakOnPayloadFailure skips the retry because only a failed header takes the else branch.
+func breakOnPayloadFailure(addr string, payload []byte, maxAttempts int) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 906 can skip`
+	if err != nil {
+		return err
+	}
+
+	for range maxAttempts {
+		if _, err = conn.Write([]byte("header")); err == nil {
+			if _, err = conn.Write(payload); err != nil {
+				break
+			}
+
+			return conn.Close()
+		} else {
+			conn.Close()
+
+			conn, err = net.Dial("tcp", addr)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// breakAfterSuccessfulDial can leave the last write error in err because the outer check tests the dial.
+func breakAfterSuccessfulDial(addr string, payload []byte, maxAttempts int) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 936 can skip`
+	if err == nil {
+		for attempt := range maxAttempts {
+			_, err = conn.Write(payload)
+			if err == nil {
+				return conn.Close()
+			}
+
+			if attempt == maxAttempts-1 {
+				break
+			}
+
+			conn.Close()
+
+			conn, err = net.Dial("tcp", addr)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
 // A successful dial can reach the default with cleanup disabled.
 func conditionalCloseBeforeFallthrough(addr string, keep, done bool) error {
-	conn, err := net.Dial("tcp", addr) // want `the return on line 866 can skip`
+	conn, err := net.Dial("tcp", addr) // want `the return on line 957 can skip`
 	switch {
 	case err != nil:
 		return err
@@ -871,7 +962,7 @@ func conditionalCloseBeforeFallthrough(addr string, keep, done bool) error {
 
 // A successful dial can enter below the case that closes the connection.
 func closedAboveSuccessCase(addr string, keep, skip bool) error {
-	conn, err := net.Dial("tcp", addr) // want `the return on line 887 can skip`
+	conn, err := net.Dial("tcp", addr) // want `the return on line 978 can skip`
 	switch {
 	case err != nil:
 		return err
@@ -892,7 +983,7 @@ func closedAboveSuccessCase(addr string, keep, skip bool) error {
 
 // The first success check cannot rule out a successful retry.
 func retryAfterSuccessReturn(addr, fallback string, stop bool) error {
-	conn, err := net.Dial("tcp", addr) // want `the return on line 903 can skip`
+	conn, err := net.Dial("tcp", addr) // want `the return on line 994 can skip`
 	if fallback != "" {
 		if err == nil {
 			return conn.Close()
@@ -913,7 +1004,7 @@ func retryAfterSuccessReturn(addr, fallback string, stop bool) error {
 
 // An earlier lookup can fail even when Create succeeds.
 func unrelatedLookupError(path string, lookupErr error) error {
-	f, err := os.Create(path) // want `the return on line 922 can skip`
+	f, err := os.Create(path) // want `the return on line 1013 can skip`
 	if os.IsNotExist(lookupErr) {
 		err = lookupErr
 	}

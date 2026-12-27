@@ -406,7 +406,7 @@ func (ov *openedValue) testsOpenError(checked inspector.Cursor) bool {
 	cond, isExpr := checked.Node().(ast.Expr)
 
 	return ov.testsSuccess(checked) ||
-		ov.checksOpenError(checked) && ov.errStillHeld(checked, isExpr && ov.requiresFailure(cond))
+		ov.checksOpenError(checked) && ov.errStillHeld(checked, isExpr && ov.requiresErrComparison(cond, token.NEQ))
 }
 
 // testsSuccess reports whether checked is err == nil on the assigned error.
@@ -525,15 +525,16 @@ func (ov *openedValue) failureArm(arm inspector.Cursor, branch *ast.IfStmt) bool
 		return ov.comparesErr(branch.Cond, token.EQL)
 	}
 
-	return branch.Body == arm.Node() && ov.requiresFailure(branch.Cond)
+	return branch.Body == arm.Node() && ov.requiresErrComparison(branch.Cond, token.NEQ)
 }
 
-// requiresFailure needs both sides of || to rule out success because either
-// side can make the condition true. For && one side suffices.
-func (ov *openedValue) requiresFailure(cond ast.Expr) bool {
+// requiresErrComparison reports whether cond implies the given comparison
+// of err with nil. Either side of && suffices, but both sides of || must
+// imply the comparison because either can make the condition true.
+func (ov *openedValue) requiresErrComparison(cond ast.Expr, operator token.Token) bool {
 	cond = ast.Unparen(cond)
 	if call, ok := cond.(*ast.CallExpr); ok {
-		return errorsCallMatches(call, ov.info, ov.err) || ov.osCheckMatches(call)
+		return operator == token.NEQ && (errorsCallMatches(call, ov.info, ov.err) || ov.osCheckMatches(call))
 	}
 
 	expr, ok := cond.(*ast.BinaryExpr)
@@ -542,14 +543,14 @@ func (ov *openedValue) requiresFailure(cond ast.Expr) bool {
 	}
 
 	if expr.Op == token.LAND {
-		return ov.requiresFailure(expr.X) || ov.requiresFailure(expr.Y)
+		return ov.requiresErrComparison(expr.X, operator) || ov.requiresErrComparison(expr.Y, operator)
 	}
 
 	if expr.Op == token.LOR {
-		return ov.requiresFailure(expr.X) && ov.requiresFailure(expr.Y)
+		return ov.requiresErrComparison(expr.X, operator) && ov.requiresErrComparison(expr.Y, operator)
 	}
 
-	return ov.comparesErr(cond, token.NEQ)
+	return ov.comparesErr(cond, operator)
 }
 
 // osCheckMatches requires the open's own error because a failed operation
@@ -578,17 +579,6 @@ func (ov *openedValue) comparesErr(expr ast.Expr, op token.Token) bool {
 
 	return ok && cond.Op == op && (ov.isVar(ast.Unparen(cond.X), ov.err) && ov.info.Types[cond.Y].IsNil() ||
 		ov.isVar(ast.Unparen(cond.Y), ov.err) && ov.info.Types[cond.X].IsNil())
-}
-
-// commonScope bounds the scan to the smallest subtree that includes
-// both nodes, since either can sit in a nested block.
-func commonScope(earlier, later inspector.Cursor) inspector.Cursor {
-	scope := later
-	for !scope.Contains(earlier) {
-		scope = scope.Parent()
-	}
-
-	return scope
 }
 
 // usesBefore yields the uses of obj after the assignment that may have run by
@@ -690,21 +680,38 @@ func (ov *openedValue) jumpsPastRetry(write, retry, checked inspector.Cursor) bo
 	return false
 }
 
-// jumpOnSuccess rules out a write error only when the guard tests err
-// after the write. An outer guard can still be testing the original dial.
+// jumpOnSuccess only trusts a guard after the last assignment to err that
+// can reach the jump. A payload write can fail after a successful header.
 func (ov *openedValue) jumpOnSuccess(write, jump inspector.Cursor) bool {
+	for use := range ov.usesBefore(jump, ov.err) {
+		if use.ParentEdgeKind() == edge.AssignStmt_Lhs && use.Node().Pos() > write.Node().End() {
+			write = use.Parent()
+		}
+	}
+
 	for arm := range jump.Enclosing() {
 		if arm.Contains(write) {
 			break
 		}
 
 		branch, ok := arm.Parent().Node().(*ast.IfStmt)
-		if ok && branch.Body == arm.Node() && ov.comparesErr(branch.Cond, token.EQL) {
+		if ok && branch.Body == arm.Node() && ov.requiresErrComparison(branch.Cond, token.EQL) {
 			return true
 		}
 	}
 
 	return false
+}
+
+// commonScope bounds the scan to the smallest subtree that includes
+// both nodes, since either can sit in a nested block.
+func commonScope(earlier, later inspector.Cursor) inspector.Cursor {
+	scope := later
+	for !scope.Contains(earlier) {
+		scope = scope.Parent()
+	}
+
+	return scope
 }
 
 // assignmentStatement includes the enclosing if because its initializer

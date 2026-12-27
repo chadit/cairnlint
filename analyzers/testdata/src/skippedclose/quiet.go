@@ -1197,3 +1197,71 @@ func breakOnWriteSuccess(addr string, payload []byte, maxAttempts int) error {
 
 	return conn.Close()
 }
+
+// breakOnReadyReply reaches the final Close because either reply requires a successful read.
+func breakOnReadyReply(addr string, maxAttempts int) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	const replySize = 1
+
+	var reply [replySize]byte
+
+	for range maxAttempts {
+		_, err = conn.Read(reply[:])
+		if err == nil && reply[0] == 'Y' {
+			break
+		}
+
+		if reply[0] == 'N' && err == nil {
+			break
+		}
+
+		conn.Close()
+
+		conn, err = net.Dial("tcp", addr)
+		if err != nil {
+			return err
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// breakBeforeWrite keeps err nil because each failed dial returns before the next attempt.
+func breakBeforeWrite(addr string, stop bool, maxAttempts int) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	for range maxAttempts {
+		if stop {
+			break
+		}
+
+		_, err = conn.Write([]byte("ping"))
+		if err == nil {
+			return conn.Close()
+		}
+
+		conn.Close()
+
+		conn, err = net.Dial("tcp", addr)
+		if err != nil {
+			return err
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}

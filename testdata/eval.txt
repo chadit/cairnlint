@@ -1315,6 +1315,7 @@ flag singlecallwrapper/wrappers.go:99 missingfuncdoc
 flag singlecallwrapper/wrappers_test.go:1 externaltestpkg
 flag singlecallwrapper/wrappers_test.go:5 missingfuncdoc
 flag singlecallwrapper/wrappers_test.go:5 singlecallwrapper
+flag skippedclose/example.go:1007 skippedclose
 flag skippedclose/example.go:116 skippedclose
 flag skippedclose/example.go:13 skippedclose
 flag skippedclose/example.go:132 skippedclose
@@ -1370,10 +1371,13 @@ flag skippedclose/example.go:790 skippedclose
 flag skippedclose/example.go:798 noelse
 flag skippedclose/example.go:821 skippedclose
 flag skippedclose/example.go:853 skippedclose
-flag skippedclose/example.go:874 skippedclose
-flag skippedclose/example.go:895 skippedclose
-flag skippedclose/example.go:916 skippedclose
+flag skippedclose/example.go:883 skippedclose
+flag skippedclose/example.go:895 noelse
+flag skippedclose/example.go:914 skippedclose
+flag skippedclose/example.go:944 skippedclose
+flag skippedclose/example.go:965 skippedclose
 flag skippedclose/example.go:98 skippedclose
+flag skippedclose/example.go:986 skippedclose
 flag skippedclose/example_test.go:10 nodotimport
 flag skippedclose/example_test.go:109 skippedclose
 flag skippedclose/example_test.go:123 skippedclose
@@ -1905,6 +1909,8 @@ quiet skippedclose/quiet.go:1125 skippedclose
 quiet skippedclose/quiet.go:1139 skippedclose
 quiet skippedclose/quiet.go:1157 skippedclose
 quiet skippedclose/quiet.go:1175 skippedclose
+quiet skippedclose/quiet.go:1203 skippedclose
+quiet skippedclose/quiet.go:1239 skippedclose
 quiet skippedclose/example_test.go:192 skippedclose
 quiet skippedclose/example_test.go:203 skippedclose
 quiet skippedclose/example_test.go:211 skippedclose
