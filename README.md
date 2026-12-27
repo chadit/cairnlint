@@ -270,7 +270,12 @@ doc, a lone return of a canned value (nil, a literal, or
 a canned error), or a "not implemented" sentinel. These
 compile and pass the standard linters, so only a reader
 catches the gap. A no-param, no-doc no-op (interface
-satisfier, null object) is left alone; the rest is for an
+satisfier, null object) is left alone. So is a documented
+empty body that has a receiver or a parameter, names none
+of them (each is unnamed or `_`), and says in its comment
+that it does nothing, such as "does nothing", "is a
+no-op", or "has no effect". Other wording, such as
+"records nothing", is still reported. The rest is for an
 LLM to confirm or dismiss.
 
 `agentloneimpl` flags an interface that exactly one type

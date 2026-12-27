@@ -5,6 +5,7 @@ import (
 	"go/token"
 	"go/types"
 	"regexp"
+	"slices"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
@@ -15,14 +16,19 @@ import (
 // mode favors recall, and an LLM dismisses the rare false hit.
 var notImplementedRe = regexp.MustCompile(`(?i)\b(not[ _-]?implemented|unimplemented|to[ _-]?do|stub|placeholder|fixme)\b`)
 
+// noOpDocRe matches the wording a doc comment uses to say that its function
+// does nothing. The gaps match any whitespace because a comment can wrap in
+// the middle of a phrase.
+var noOpDocRe = regexp.MustCompile(`(?i)\bno[-\s]?op(s|eration)?\b|\bdo(es)?[-\s]nothing\b|\bdoes\snot\sdo\sanything\b|\bno\s(behavior|effect|implementation)\b|\bempty\simplementation\b|\bnon-functional\b`)
+
 // errorType (the builtin error interface) is declared in typednilerror.go and
 // reused here to spot canned error constructions by their result type.
 
 // agentStubBodyAnalyzer flags functions whose body does nothing their name or
 // doc claims: an empty body, a lone canned return, or a "not implemented"
-// sentinel. These pass the standard linters. It is agent-only because
-// interface satisfiers and null objects are legitimate no-ops the heuristic
-// cannot tell apart from a stub.
+// sentinel. These pass the standard linters. It is agent-only because an
+// interface satisfier or null object whose doc does not say that it does
+// nothing still looks the same as a stub.
 func agentStubBodyAnalyzer() *analysis.Analyzer {
 	return &analysis.Analyzer{
 		Name: "agentstubbody",
@@ -75,15 +81,54 @@ func checkStubBody(pass *analysis.Pass, funcDecl *ast.FuncDecl) {
 }
 
 // reportEmptyBody flags an empty body only when a doc comment promises behavior.
-// A void function with an empty body and no doc is an intentional no-op.
+// A documented no-op passes when it names none of its inputs and its doc says
+// that it does nothing. Both are needed: revive asks for unused names to be
+// removed, so a stub meets the first condition without anyone deciding that it
+// should stay empty.
 func reportEmptyBody(pass *analysis.Pass, funcDecl *ast.FuncDecl, hasDoc bool) {
 	if !hasDoc {
 		return
 	}
 
+	remedy := "drop the claim"
+
+	if ignoresInputs(funcDecl) {
+		if noOpDocRe.MatchString(funcDecl.Doc.Text()) {
+			return
+		}
+
+		remedy = `say "does nothing" in the doc`
+	}
+
 	pass.Reportf(funcDecl.Name.Pos(),
-		"[agent] %s %s has an empty body but its doc describes behavior: implement it or drop the claim",
-		kindOf(funcDecl), funcDecl.Name.Name)
+		"[agent] %s %s has an empty body but its doc describes behavior: implement it or %s",
+		kindOf(funcDecl), funcDecl.Name.Name, remedy)
+}
+
+// ignoresInputs reports whether funcDecl has a receiver or a parameter and
+// names none of them. A function with neither does not qualify, because its
+// signature provides no evidence that the empty body is deliberate.
+func ignoresInputs(funcDecl *ast.FuncDecl) bool {
+	if funcDecl.Recv == nil && !hasParams(funcDecl) {
+		return false
+	}
+
+	return !namesInput(funcDecl.Recv) && !namesInput(funcDecl.Type.Params)
+}
+
+// namesInput reports whether any field has a name other than the blank
+// identifier. A nil list, which a plain function has for its receiver, names
+// nothing.
+func namesInput(fields *ast.FieldList) bool {
+	if fields == nil {
+		return false
+	}
+
+	return slices.ContainsFunc(fields.List, func(field *ast.Field) bool {
+		return slices.ContainsFunc(field.Names, func(name *ast.Ident) bool {
+			return name.Name != "_"
+		})
+	})
 }
 
 // checkSingleReturn flags a one-statement body whose return hands back a
