@@ -121,6 +121,7 @@ func Categories() []Category {
 				singleCallWrapperAnalyzer(),
 				unreadNameAnalyzer(),
 				openNoDeferAnalyzer(),
+				skippedCloseAnalyzer(),
 			},
 		},
 		{

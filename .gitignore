@@ -11,3 +11,7 @@ cairnlint
 # Re-including them here keeps the toolchain config under version control.
 !/.github/
 !.golangci.yml
+
+# The global gitignore excludes *.com, which matches the directory of a stub
+# that fixtures import by its real path.
+!/analyzers/testdata/src/github.com/

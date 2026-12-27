@@ -1,0 +1,818 @@
+package skippedclose
+
+import (
+	"archive/zip"
+	"compress/flate"
+	"compress/gzip"
+	"context"
+	"database/sql"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"net/smtp"
+	"os"
+)
+
+// errEmpty is the error of a value with nothing in it.
+var errEmpty = errors.New("empty")
+
+// handle holds a resource whose Close can't fail.
+type handle struct{ id int }
+
+// Close releases the resource.
+func (*handle) Close() {}
+
+// openHandle returns a handle that its caller has to close.
+func openHandle() (*handle, error) { return &handle{}, nil }
+
+// takeHandle reports with a bool whether a handle was free.
+func takeHandle() (*handle, bool) { return &handle{}, true }
+
+// hooks has a field named Close, which is no method.
+type hooks struct{ Close func() }
+
+// openHooks returns the hooks of a plugin.
+func openHooks() (*hooks, error) { return &hooks{Close: func() {}}, nil }
+
+// session needs a context to close.
+type session struct{ id int }
+
+// Close ends the session.
+func (*session) Close(ctx context.Context) error { return ctx.Err() }
+
+// openSession returns a session that its caller has to close.
+func openSession() (*session, error) { return &session{}, nil }
+
+// owner keeps a connection that it was given.
+type owner struct{ conn net.Conn }
+
+// run stands in for a callee that may skip its function literal, which a caller cannot rule out.
+func run(work func() error) { _ = work() }
+
+// adopt takes over conn and closes it.
+func adopt(conn net.Conn) error { return conn.Close() }
+
+// Not flagged: the Close is deferred.
+func deferredClose(addr string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: a field may own the Close.
+func assignedToField(addr string, keeper *owner) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	keeper.conn = conn
+
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: a type assertion gives the connection to another variable, which the defer closes.
+func assertedToVariable(addr string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	tcp := conn.(*net.TCPConn)
+	defer tcp.Close()
+
+	if err := tcp.SetNoDelay(true); err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: a type switch gives the connection to another variable too.
+func switchedOnType(addr string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	switch typed := conn.(type) {
+	case *net.TCPConn:
+		return typed.Close()
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: the deferred closure closes whatever connection the literal leaves in the variable.
+func openedInLiteral(addr string, skip bool) error {
+	var conn net.Conn
+
+	dial := func() error {
+		var err error
+
+		conn, err = net.Dial("tcp", addr)
+		if err != nil {
+			return err
+		}
+
+		if skip {
+			return errEmpty
+		}
+
+		return conn.Close()
+	}
+
+	defer func() {
+		if conn != nil {
+			conn.Close()
+		}
+	}()
+
+	return dial()
+}
+
+// Not flagged: the break keeps the first TCP connection, and the defer below the loop closes it.
+func breakKeepsOuterVariable(addrs []string) error {
+	var (
+		conn net.Conn
+		err  error
+	)
+
+	for _, addr := range addrs {
+		conn, err = net.Dial("tcp", addr)
+		if err != nil {
+			return err
+		}
+
+		if conn.RemoteAddr().Network() == "tcp" {
+			break
+		}
+
+		conn.Close()
+	}
+
+	defer conn.Close()
+
+	return nil
+}
+
+// Not flagged: the failed write closes the connection before it returns.
+func closedOnThatPath(addr string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		conn.Close()
+
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: the init of the if closes the connection before the return in its body.
+func closedInInit(addr string, stop bool) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	if stop {
+		if err := conn.Close(); err != nil {
+			return err
+		}
+
+		return nil
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: the condition of the if closes the connection.
+func closedInCondition(addr string, stop bool) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	if stop && conn.Close() == nil {
+		return nil
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: the return closes the connection itself.
+func closedInReturn(addr string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		return errors.Join(err, conn.Close())
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: the nil check closes every connection there is to close.
+func closedUnlessNil(addr string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		if conn != nil {
+			conn.Close()
+		}
+
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: the Close and the return sit in the same case.
+func closedInSameCase(addr string, mode int) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	switch mode {
+	case 1:
+		conn.Close()
+
+		return nil
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: the loop ends after its Close, and the return comes after the loop.
+func closedInLoop(addr string, chunks []string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	for _, chunk := range chunks {
+		if chunk == "" {
+			conn.Close()
+
+			break
+		}
+	}
+
+	if len(chunks) == 0 {
+		return errEmpty
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: the return ends the literal, so this function goes on with the connection closed.
+func closedInLiteral(addr string, stop bool) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	run(func() error { return conn.Close() })
+
+	if stop {
+		return nil
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: every return here means that nothing was opened, and reading err leaves it as it was.
+func openErrorChecks(addr string) error {
+	conn, err := net.Dial("tcp", addr)
+	dialErr := err
+
+	if errors.Is(err, net.ErrClosed) {
+		return dialErr
+	}
+
+	if conn == nil {
+		return err
+	}
+
+	if (err != nil) || conn == nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: the caller wants the open to fail.
+func openMustFail(addr string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err == nil {
+		return errEmpty
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: the else of err == nil only runs on failure.
+func elseOfSuccessCheck(addr string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err == nil {
+		log.Print("connected")
+	} else {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: a successful open already returned, so the second return only runs on failure.
+func returnBelowSuccessCheck(addr string, optional bool) error {
+	conn, err := net.Dial("tcp", addr)
+	if optional {
+		if err == nil {
+			return conn.Close()
+		}
+
+		return errEmpty
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: the case tests the error.
+func caseOnError(addr string) error {
+	conn, err := net.Dial("tcp", addr)
+	switch {
+	case err != nil:
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: the whole switch is on the error.
+func switchOnError(addr string) error {
+	conn, err := net.Dial("tcp", addr)
+	switch err {
+	case nil:
+	default:
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: the loop only runs while the open fails.
+func retriedInLoop(addr string, tries int) error {
+	conn, err := net.Dial("tcp", addr)
+	for err != nil {
+		if tries--; tries == 0 {
+			return err
+		}
+
+		conn, err = net.Dial("tcp", addr)
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: the retry sets both variables, so err is about the connection again.
+func retriedOnce(addr, fallback string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		err = os.WriteFile(addr, nil, 0o600)
+		log.Print(err)
+
+		conn, err = net.Dial("tcp", fallback)
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: adopt may close the connection.
+func passedToReturnedCall(addr string, keep bool) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	if keep {
+		return adopt(conn)
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: the process or the goroutine ends there, so nothing stays open.
+func processEnds(addr string, code int) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	switch code {
+	case 1:
+		log.Fatal("first")
+	case 2:
+		os.Exit(code)
+	case 3:
+		panic("third")
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: the goto lands on the Close.
+func gotoClose(addr string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	if _, err = conn.Write([]byte("ping")); err != nil {
+		goto done
+	}
+
+	log.Print("sent")
+
+done:
+	conn.Close()
+
+	return err
+}
+
+// Not flagged: each jump lands on a statement above the Close.
+func jumpsInsideList(addr string, chunks []string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	for _, chunk := range chunks {
+		if chunk == "" {
+			continue
+		}
+
+		if chunk == "end" {
+			break
+		}
+	}
+
+outer:
+	for _, chunk := range chunks {
+		for range chunk {
+			continue outer
+		}
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: each break ends the switch or the select it sits in, not the loop.
+func breakInSwitch(addrs []string, done <-chan struct{}) {
+	for _, addr := range addrs {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			continue
+		}
+
+		switch addr {
+		case "":
+			break
+		}
+
+		select {
+		case <-done:
+			break
+		default:
+		}
+
+		conn.Close()
+	}
+}
+
+// Not flagged: a fallthrough goes on with the next case.
+func fallthroughInLoop(addrs []string) {
+	for _, addr := range addrs {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			continue
+		}
+
+		switch addr {
+		case "":
+			log.Print("empty")
+
+			fallthrough
+		default:
+			log.Print("dialed")
+		}
+
+		conn.Close()
+	}
+}
+
+// Not flagged: review keeps a goto, even one that skips the Close.
+func gotoRetry(addrs []string, tries int) {
+again:
+	for _, addr := range addrs {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			continue
+		}
+
+		if tries--; tries > 0 {
+			goto again
+		}
+
+		conn.Close()
+	}
+}
+
+// Not flagged: the return ends the literal, not this function.
+func returnInLiteral(addr string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	run(func() error { return errEmpty })
+
+	return conn.Close()
+}
+
+// Not flagged: opennodefer reports a file opened with os.Open.
+func openedForReading(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+
+	content, err := io.ReadAll(f)
+	if err != nil {
+		return nil, err
+	}
+
+	f.Close()
+
+	return content, nil
+}
+
+// Not flagged: stmtnoclose reports a prepared statement.
+func preparedStatement(db *sql.DB, query string) error {
+	stmt, err := db.Prepare(query)
+	if err != nil {
+		return err
+	}
+
+	if _, err := stmt.Exec(); err != nil {
+		return err
+	}
+
+	return stmt.Close()
+}
+
+// Not flagged: sqlclosecheck reports rows.
+func queriedRows(db *sql.DB, query string) error {
+	rows, err := db.Query(query)
+	if err != nil {
+		return err
+	}
+
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	return rows.Close()
+}
+
+// Not flagged: the decompressor wraps a reader that its caller holds.
+func wrappedReader(reader io.Reader) ([]byte, error) {
+	unzipped, err := gzip.NewReader(reader)
+	if err != nil {
+		return nil, err
+	}
+
+	content, err := io.ReadAll(unzipped)
+	if err != nil {
+		return nil, err
+	}
+
+	return content, unzipped.Close()
+}
+
+// Not flagged: the compressor wraps a writer that its caller holds.
+func wrappedWriter(writer io.Writer, content []byte) error {
+	zipped, err := flate.NewWriter(writer, flate.BestSpeed)
+	if err != nil {
+		return err
+	}
+
+	if _, err := zipped.Write(content); err != nil {
+		return err
+	}
+
+	return zipped.Close()
+}
+
+// Not flagged: the archive holds the file behind an entry.
+func openedZipEntry(entry *zip.File) ([]byte, error) {
+	content, err := entry.Open()
+	if err != nil {
+		return nil, err
+	}
+
+	raw, err := io.ReadAll(content)
+	if err != nil {
+		return nil, err
+	}
+
+	return raw, content.Close()
+}
+
+// Not flagged: the client owns the connection that the message goes over.
+func mailBody(client *smtp.Client, text []byte) error {
+	body, err := client.Data()
+	if err != nil {
+		return err
+	}
+
+	if _, err := body.Write(text); err != nil {
+		return err
+	}
+
+	return body.Close()
+}
+
+// Not flagged: no check of a discarded error shows whether the connection is open.
+func blankError(addr string, skip bool) {
+	conn, _ := net.Dial("tcp", addr)
+	if skip {
+		return
+	}
+
+	conn.Close()
+}
+
+// Not flagged: the error goes to a slice element, so its check can't be followed.
+func errorIntoElement(addr string, errs []error) {
+	var conn net.Conn
+
+	conn, errs[0] = net.Dial("tcp", addr)
+	if errs[0] != nil {
+		return
+	}
+
+	conn.Close()
+}
+
+// Not flagged: the check starts from calls that return an error, and this one returns a bool.
+func boolResult() error {
+	target, ok := takeHandle()
+	if !ok {
+		return nil
+	}
+
+	if target.id == 0 {
+		return errEmpty
+	}
+
+	target.Close()
+
+	return nil
+}
+
+// Not flagged: Close is a field.
+func closeField(skip bool) error {
+	plugin, err := openHooks()
+	if err != nil {
+		return err
+	}
+
+	if skip {
+		return nil
+	}
+
+	plugin.Close()
+
+	return nil
+}
+
+// Not flagged: a Close with a parameter is another method.
+func closeWithContext(ctx context.Context, skip bool) error {
+	current, err := openSession()
+	if err != nil {
+		return err
+	}
+
+	if skip {
+		return nil
+	}
+
+	return current.Close(ctx)
+}
+
+// Not flagged: a successful open takes the first case, so the default only runs on failure.
+func defaultBelowSuccessCase(addr string) error {
+	conn, err := net.Dial("tcp", addr)
+	switch {
+	case err == nil:
+		log.Print("connected")
+	default:
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: the wrapped error is still the one from the open.
+func wrappedOpenError(addr string) error {
+	conn, err := net.Dial("tcp", addr)
+	err = &net.OpError{Op: "dial", Err: err}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: only a failed open is wrapped, and the second check still tests it.
+func wrappedInCheck(addr string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		err = &net.OpError{Op: "dial", Err: err}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: the process ends above each return.
+func returnBelowProcessEnd(addr string, code int) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	if code == 1 {
+		log.Fatal("first")
+
+		return errEmpty
+	}
+
+	if code == 2 {
+		os.Exit(code)
+
+		return errEmpty
+	}
+
+	return conn.Close()
+}
+
+// Not flagged: a successful open takes the middle case, so the default above it and the case below it only run on failure.
+func casesAroundSuccessCase(addr string, skip bool) error {
+	conn, err := net.Dial("tcp", addr)
+	switch {
+	default:
+		return err
+	case err == nil:
+		log.Print("connected")
+	case skip:
+		return errEmpty
+	}
+
+	return conn.Close()
+}

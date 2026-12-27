@@ -1,0 +1,564 @@
+package analyzers
+
+import (
+	"go/ast"
+	"go/token"
+	"go/types"
+	"iter"
+	"slices"
+	"strings"
+
+	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/go/analysis/passes/inspect"
+	"golang.org/x/tools/go/ast/edge"
+	"golang.org/x/tools/go/ast/inspector"
+	"golang.org/x/tools/go/types/typeutil"
+)
+
+// requirePkgPath is the import path of testify's require package, whose checks
+// end the test when they fail.
+const requirePkgPath = "github.com/stretchr/testify/require"
+
+// skippedCloseAnalyzer returns an analyzer that flags a value whose plain
+// Close an earlier return, break, continue, or test failure can skip. The
+// value then stays open, because no defer or other owner releases it.
+func skippedCloseAnalyzer() *analysis.Analyzer {
+	return &analysis.Analyzer{
+		Name:     "skippedclose",
+		Doc:      "flags a value closed by a plain Close that an earlier return, break, continue, t.Fatal, or testify require call can skip, which leaks it",
+		Run:      runOnOpened(checkSkippedClose),
+		Requires: []*analysis.Analyzer{inspect.Analyzer},
+	}
+}
+
+// checkSkippedClose reports the assignment and not the exit, because the
+// defer that covers every exit goes right after the error check there.
+func checkSkippedClose(pass *analysis.Pass, opened *openedValue) {
+	if !opened.needsClose() {
+		return
+	}
+
+	exit := opened.openExit()
+	if !exit.Valid() {
+		return
+	}
+
+	name := opened.value.Name()
+	advice := deferAdvice(name, opened.inLoop(), isTestFile(pass, opened.call))
+
+	if types.TypeString(opened.value.Type(), nil) == "*os.File" {
+		advice += "; a file open for writing can keep its checked Close if that path closes it too"
+	}
+
+	pass.Reportf(opened.assign.Node().Pos(), "%s is closed by a plain Close that the %s on line %d can skip, which leaks it; %s",
+		name, exitName(exit), pass.Fset.Position(exit.Node().Pos()).Line, advice)
+}
+
+// exitName spells an exit the way the source does, so the reader can find it
+// on its line.
+func exitName(exit inspector.Cursor) string {
+	switch node := exit.Node().(type) {
+	case *ast.BranchStmt:
+		return node.Tok.String()
+	case *ast.CallExpr:
+		return types.ExprString(node.Fun)
+	default:
+		return "return"
+	}
+}
+
+// needsClose reports whether the call sets an error variable beside a value
+// that the function has to close. Without the variable no check shows whether
+// the value was opened. Close must be a method, since http.Response has a
+// field with that name. A call that takes a stream wraps one the function
+// already holds.
+func (ov *openedValue) needsClose() bool {
+	if ov.err == nil || ov.err.Name() == "_" || !types.Identical(ov.err.Type(), errorType) {
+		return false
+	}
+
+	member, _, _ := types.LookupFieldOrMethod(ov.value.Type(), true, ov.value.Pkg(), closeMethodName)
+	closeMethod, isMethod := member.(*types.Func)
+
+	return isMethod && closeMethod.Signature().Params().Len() == 0 &&
+		!ov.capturedOrGlobal() && !ov.keptElsewhere() && !slices.ContainsFunc(ov.call.Args, ov.isStream)
+}
+
+// capturedOrGlobal reports whether the variable is declared outside the
+// function that opens the value, where another function can still close it.
+func (ov *openedValue) capturedOrGlobal() bool {
+	for function := range ov.assign.Enclosing((*ast.FuncDecl)(nil), (*ast.FuncLit)(nil)) {
+		return !ov.declaredIn(function)
+	}
+
+	return true
+}
+
+// declaredIn compares positions, so it holds for a variable of any block
+// inside scope.
+func (ov *openedValue) declaredIn(scope inspector.Cursor) bool {
+	return scope.Node().Pos() <= ov.value.Pos() && ov.value.Pos() < scope.Node().End()
+}
+
+// keptElsewhere reports whether something else answers for the Close.
+// stmtnoclose and sqlclosecheck follow the database/sql types, opennodefer
+// follows os.Open, a zip entry holds no file of its own, and the SMTP client
+// owns the connection that Data writes to.
+func (ov *openedValue) keptElsewhere() bool {
+	switch types.TypeString(ov.value.Type(), nil) {
+	case "*database/sql.Rows", "*database/sql.Stmt":
+		return true
+	}
+
+	callee, isFunc := typeutil.Callee(ov.info, ov.call).(*types.Func)
+	if !isFunc {
+		return false
+	}
+
+	switch callee.FullName() {
+	case osOpenFunc, "(*archive/zip.File).Open", "(*net/smtp.Client).Data":
+		return true
+	default:
+		return false
+	}
+}
+
+// isStream reports whether arg implements io.Reader or io.Writer. The two
+// interfaces are built here because the package that holds arg may not import
+// io.
+func (ov *openedValue) isStream(arg ast.Expr) bool {
+	buffer := types.NewVar(token.NoPos, nil, "", types.NewSlice(types.Typ[types.Byte]))
+	count := types.NewVar(token.NoPos, nil, "", types.Typ[types.Int])
+	failure := types.NewVar(token.NoPos, nil, "", errorType)
+	signature := types.NewSignatureType(nil, nil, nil, types.NewTuple(buffer), types.NewTuple(count, failure), false)
+
+	return slices.ContainsFunc([]string{"Read", writeMethodName}, func(name string) bool {
+		method := types.NewFunc(token.NoPos, nil, name, signature)
+
+		return types.Implements(ov.info.TypeOf(arg), types.NewInterfaceType([]*types.Func{method}, nil).Complete())
+	})
+}
+
+// openExit returns the first exit that can leave the statement list before
+// its plain Close while the value is open. An if with the assignment in its
+// init is searched too, since its body can run on success.
+func (ov *openedValue) openExit() inspector.Cursor {
+	stmts, _ := ov.stmtsAfter()
+
+	before, closeCall := ov.plainClose(stmts)
+	if !closeCall.Valid() {
+		return inspector.Cursor{}
+	}
+
+	opening := ov.assign
+	if opening.ParentEdgeKind() == edge.IfStmt_Init {
+		opening = opening.Parent()
+	}
+
+	for _, stmt := range slices.Concat([]inspector.Cursor{opening}, stmts[:before]) {
+		if exit := ov.openExitIn(stmt); exit.Valid() {
+			return exit
+		}
+	}
+
+	return inspector.Cursor{}
+}
+
+// openExitIn searches one statement of the list, since a break or continue
+// only counts when it jumps out of that statement.
+func (ov *openedValue) openExitIn(stmt inspector.Cursor) inspector.Cursor {
+	for node := range stmt.Preorder((*ast.ReturnStmt)(nil), (*ast.BranchStmt)(nil), (*ast.CallExpr)(nil)) {
+		if !ov.inOtherLiteral(node) && ov.isExit(node, stmt) && !ov.mayBeClosed(node) &&
+			!ov.passedToReturnedCall(node) && !ov.followsOpenError(node, stmt) {
+			return node
+		}
+	}
+
+	return inspector.Cursor{}
+}
+
+// isExit reports whether node ends the function or jumps out of stmt. A goto
+// is not an exit, because it may jump to the Close. Neither is a break out of
+// a loop below the variable's declaration, which can keep the value for later.
+func (ov *openedValue) isExit(node, stmt inspector.Cursor) bool {
+	switch typed := node.Node().(type) {
+	case *ast.ReturnStmt:
+		return true
+	case *ast.BranchStmt:
+		target := jumpTarget(node, typed)
+
+		return !stmt.Contains(target) && (typed.Tok == token.CONTINUE || ov.declaredIn(target))
+	case *ast.CallExpr:
+		kind := node.ParentEdgeKind()
+
+		return kind != edge.DeferStmt_Call && kind != edge.GoStmt_Call &&
+			(haltsTest(typed, ov.info) || requireCheck(typed, ov.info) != "")
+	default:
+		return false
+	}
+}
+
+// jumpTarget returns the statement that a break or continue ends or repeats.
+// A goto or a fallthrough gets itself, so it never leaves anything.
+func jumpTarget(jump inspector.Cursor, branch *ast.BranchStmt) inspector.Cursor {
+	if branch.Tok != token.BREAK && branch.Tok != token.CONTINUE {
+		return jump
+	}
+
+	for cur := range jump.Enclosing() {
+		if isJumpTarget(cur.Node(), branch) {
+			return cur
+		}
+	}
+
+	return jump
+}
+
+// isJumpTarget matches a label by its name, since labels are unique in a
+// function. A continue passes through a switch or a select to the loop.
+func isJumpTarget(node ast.Node, branch *ast.BranchStmt) bool {
+	switch typed := node.(type) {
+	case *ast.LabeledStmt:
+		return branch.Label != nil && branch.Label.Name == typed.Label.Name
+	case *ast.ForStmt, *ast.RangeStmt:
+		return branch.Label == nil
+	case *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
+		return branch.Label == nil && branch.Tok == token.BREAK
+	default:
+		return false
+	}
+}
+
+// haltsTest resolves the callee instead of the receiver type, so a method
+// promoted from an embedded testing.T counts too.
+func haltsTest(call *ast.CallExpr, info *types.Info) bool {
+	callee := typeutil.Callee(info, call)
+
+	return callee != nil && callee.Pkg() != nil && callee.Pkg().Path() == testingPkgPath && haltingFailMethods[callee.Name()]
+}
+
+// requireCheck returns the name of the testify check that call runs, or ""
+// for any other call. require.New checks nothing.
+func requireCheck(call *ast.CallExpr, info *types.Info) string {
+	callee, isFunc := typeutil.Callee(info, call).(*types.Func)
+	if !isFunc || callee.Pkg() == nil || callee.Pkg().Path() != requirePkgPath || callee.Name() == newFunc {
+		return ""
+	}
+
+	return callee.Name()
+}
+
+// mayBeClosed reports whether a Close on the way to exit, or inside it, can
+// have closed the value.
+func (ov *openedValue) mayBeClosed(exit inspector.Cursor) bool {
+	for use := range ov.usesBefore(exit, ov.value) {
+		if isCloseReceiver(use) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// passedToReturnedCall reports whether exit is a return that passes the value
+// to a call, which may take over the Close.
+func (ov *openedValue) passedToReturnedCall(exit inspector.Cursor) bool {
+	if _, isReturn := exit.Node().(*ast.ReturnStmt); !isReturn {
+		return false
+	}
+
+	for use := range ov.usesIn(exit) {
+		if ov.destination(use) == calleeBorrows {
+			return true
+		}
+	}
+
+	return false
+}
+
+// followsOpenError reports whether exit only runs because the call that opens
+// the value failed. That is a testify check of its error, an exit in a branch
+// of stmt that tests it, or one below a statement that stops every success.
+func (ov *openedValue) followsOpenError(exit, stmt inspector.Cursor) bool {
+	if call, isCall := exit.Node().(*ast.CallExpr); isCall && ov.requiresOpen(exit, call) {
+		return true
+	}
+
+	for cur := range exit.Enclosing() {
+		if ov.failedAbove(cur) {
+			return true
+		}
+
+		if cur == stmt {
+			return false
+		}
+
+		if ov.runsOnOpenError(cur) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// failedAbove reports whether only a failed open gets to node, because of a
+// statement between the assignment and node in the same list as node.
+func (ov *openedValue) failedAbove(node inspector.Cursor) bool {
+	for above, ok := node.PrevSibling(); ok && above.Node().Pos() > ov.assign.Node().Pos(); above, ok = above.PrevSibling() {
+		if ov.stopsSuccess(above, node) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// stopsSuccess reports whether stmt keeps a successful open from getting to
+// node. That is an if err == nil that leaves, a call that ends the process,
+// or a testify check that wants an error, such as require.Error. A check of
+// another error is an open exit itself, so it is reported before node is
+// looked at.
+func (ov *openedValue) stopsSuccess(stmt, node inspector.Cursor) bool {
+	switch typed := stmt.Node().(type) {
+	case *ast.IfStmt:
+		return ov.testsSuccess(stmt.Child(typed.Cond)) && ov.leavesBefore(stmt.Child(typed.Body), node)
+	case *ast.ExprStmt:
+		call, isCall := typed.X.(*ast.CallExpr)
+		if !isCall {
+			return false
+		}
+
+		check := requireCheck(call, ov.info)
+
+		return endsGoroutine(call, ov.info) || strings.HasPrefix(check, errorName) || strings.HasPrefix(check, "EqualError")
+	default:
+		return false
+	}
+}
+
+// requiresOpen reports whether call is a testify check of the assigned error
+// or of a value that must not be nil.
+func (ov *openedValue) requiresOpen(exit inspector.Cursor, call *ast.CallExpr) bool {
+	check := requireCheck(call, ov.info)
+	if check == "" {
+		return false
+	}
+
+	return ov.testsOpenError(exit) || strings.HasPrefix(check, "NotNil") &&
+		slices.ContainsFunc(call.Args, func(arg ast.Expr) bool { return ov.isVar(arg, ov.value) })
+}
+
+// runsOnOpenError reports whether the statement above arm picks it by the
+// assigned error. The else of err != nil runs on success, so an else counts
+// only below err == nil.
+func (ov *openedValue) runsOnOpenError(arm inspector.Cursor) bool {
+	parent := arm.Parent()
+
+	switch node := parent.Node().(type) {
+	case *ast.IfStmt:
+		if arm.ParentEdgeKind() == edge.IfStmt_Else {
+			return ov.testsSuccess(parent.Child(node.Cond))
+		}
+
+		return ov.testsOpenError(parent.Child(node.Cond))
+	case *ast.ForStmt:
+		return node.Cond != nil && ov.testsOpenError(parent.Child(node.Cond))
+	case *ast.CaseClause:
+		return ov.casePicksError(parent)
+	default:
+		return false
+	}
+}
+
+// casePicksError reports whether the switch around clause tests the assigned
+// error, clause itself does, or another case leaves only a failed open for it.
+func (ov *openedValue) casePicksError(clause inspector.Cursor) bool {
+	block := clause.Parent()
+
+	for tag := range block.Parent().Children() {
+		if tag != block && ov.testsOpenError(tag) {
+			return true
+		}
+	}
+
+	return slices.ContainsFunc(caseTests(clause), ov.testsOpenError) || ov.caseTakesSuccess(clause)
+}
+
+// caseTakesSuccess reports whether a case that is tried before clause takes
+// every successful open. A default is tried last wherever it is written.
+func (ov *openedValue) caseTakesSuccess(clause inspector.Cursor) bool {
+	isDefault := len(caseTests(clause)) == 0
+
+	for tried := range clause.Parent().Children() {
+		if tried == clause && !isDefault {
+			return false
+		}
+
+		if slices.ContainsFunc(caseTests(tried), ov.testsSuccess) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// caseTests returns the expressions that pick clause, which its body follows
+// as siblings in the tree. A default has none.
+func caseTests(clause inspector.Cursor) []inspector.Cursor {
+	var tests []inspector.Cursor
+
+	for child := range clause.Children() {
+		if child.ParentEdgeKind() == edge.CaseClause_List {
+			tests = append(tests, child)
+		}
+	}
+
+	return tests
+}
+
+// testsOpenError reports whether checked tests the outcome of the assigned
+// call. err == nil is included, since a test that wants the call to fail
+// exits there.
+func (ov *openedValue) testsOpenError(checked inspector.Cursor) bool {
+	return ov.testsSuccess(checked) || ov.checksOpenError(checked) && ov.errStillHeld(checked)
+}
+
+// testsSuccess reports whether checked is err == nil on the assigned error.
+func (ov *openedValue) testsSuccess(checked inspector.Cursor) bool {
+	cond, isExpr := checked.Unparen().Node().(ast.Expr)
+	if !isExpr {
+		return false
+	}
+
+	obj, isNilCheck := errEqNilObject(cond, ov.info)
+
+	return isNilCheck && obj == ov.err && ov.errStillHeld(checked)
+}
+
+// errStillHeld reports whether err comes from an assignment of the value when
+// checked runs. The last write before it decides, so a retry that sets both
+// variables counts and an io.ReadAll that reuses err does not.
+func (ov *openedValue) errStillHeld(checked inspector.Cursor) bool {
+	held := true
+
+	for use := range ov.usesBefore(checked, ov.err) {
+		write, isAssign := use.Parent().Node().(*ast.AssignStmt)
+		if isAssign && !ov.keepsErr(use, write) {
+			held = slices.ContainsFunc(write.Lhs, func(target ast.Expr) bool { return ov.isVar(target, ov.value) })
+		}
+	}
+
+	return held
+}
+
+// keepsErr reports whether err is still about the same call after assign,
+// where use is one of its operands. That holds when the right side at the
+// position of use reads err to wrap or copy it. One that also uses the value
+// can fail after a successful open. A single call on the right belongs to
+// every position.
+func (ov *openedValue) keepsErr(use inspector.Cursor, assign *ast.AssignStmt) bool {
+	source := assign.Rhs[min(use.ParentEdgeIndex(), len(assign.Rhs)-1)]
+
+	var readsErr bool
+
+	for cur := range use.Parent().Child(source).Preorder((*ast.Ident)(nil)) {
+		if ov.isVar(cur.Node(), ov.value) {
+			return false
+		}
+
+		readsErr = readsErr || ov.isVar(cur.Node(), ov.err)
+	}
+
+	return readsErr
+}
+
+// usesBefore yields the uses of obj after the assignment that may have run by
+// the time later does.
+func (ov *openedValue) usesBefore(later inspector.Cursor, obj types.Object) iter.Seq[inspector.Cursor] {
+	scope := later
+	for !scope.Contains(ov.assign) {
+		scope = scope.Parent()
+	}
+
+	return func(yield func(inspector.Cursor) bool) {
+		for use := range scope.Preorder((*ast.Ident)(nil)) {
+			if ov.isVar(use.Node(), obj) && use.Node().Pos() > ov.assign.Node().End() && ov.mayReach(use, later) && !yield(use) {
+				return
+			}
+		}
+	}
+}
+
+// mayReach reports whether later can run after earlier. It cannot when it
+// comes first in the source, when it is in another arm of the same branch, or
+// when the block around earlier leaves. A literal's own return does not end
+// the function around it.
+func (ov *openedValue) mayReach(earlier, later inspector.Cursor) bool {
+	if earlier.Node().Pos() > later.Node().End() {
+		return false
+	}
+
+	for cur := range earlier.Enclosing() {
+		if cur.Contains(later) {
+			return true
+		}
+
+		if !ov.inOtherLiteral(cur) && (inOtherArm(cur, later) || ov.leavesBefore(cur, later)) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// inOtherArm reports whether arm and later are in two arms of one statement,
+// of which only one runs.
+func inOtherArm(arm, later inspector.Cursor) bool {
+	parent := arm.Parent()
+
+	kind := arm.ParentEdgeKind()
+	if kind == edge.IfStmt_Body {
+		return parent.Contains(later)
+	}
+
+	return (kind == edge.CaseClause_Body || kind == edge.CommClause_Body) &&
+		!parent.Contains(later) && parent.Parent().Contains(later)
+}
+
+// leavesBefore reports whether block ends in a statement that always leaves,
+// so later never runs after it. A break or continue has to leave the statement
+// that holds later.
+func (ov *openedValue) leavesBefore(block, later inspector.Cursor) bool {
+	last, hasLast := block.LastChild()
+	if !hasLast {
+		return false
+	}
+
+	switch node := last.Node().(type) {
+	case *ast.ReturnStmt:
+		return true
+	case *ast.BranchStmt:
+		return jumpTarget(last, node).Contains(later)
+	case *ast.ExprStmt:
+		call, isCall := node.X.(*ast.CallExpr)
+
+		return isCall && (haltsTest(call, ov.info) || endsGoroutine(call, ov.info))
+	default:
+		return false
+	}
+}
+
+// endsGoroutine reports whether call is a panic, a log.Fatal, or an os.Exit,
+// none of which returns to the statements after it.
+func endsGoroutine(call *ast.CallExpr, info *types.Info) bool {
+	if isBuiltinCall(call, info, "panic") {
+		return true
+	}
+
+	callee := typeutil.StaticCallee(info, call)
+	if callee == nil || callee.Pkg() == nil {
+		return false
+	}
+
+	return callee.FullName() == "os.Exit" || callee.Pkg().Path() == "log" && strings.HasPrefix(callee.Name(), "Fatal")
+}

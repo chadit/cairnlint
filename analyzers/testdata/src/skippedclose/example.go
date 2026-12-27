@@ -1,0 +1,548 @@
+package skippedclose
+
+import (
+	"errors"
+	"io"
+	"log"
+	"net"
+	"os"
+)
+
+// Flagged: a failed write returns before the Close, with the full default message.
+func returnBeforeClose(addr string) error {
+	conn, err := net.Dial("tcp", addr) // want `^conn is closed by a plain Close that the return on line 19 can skip, which leaks it; add defer conn\.Close\(\) after the error check$`
+	if err != nil {
+		return err
+	}
+
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Flagged: a file can be open for writing, so the message also offers a Close on that path.
+func failedCopy(path string, reader io.Reader) error {
+	f, err := os.Create(path) // want `^f is closed by a plain Close that the return on line 33 can skip, which leaks it; add defer f\.Close\(\) after the error check; a file open for writing can keep its checked Close if that path closes it too$`
+	if err != nil {
+		return err
+	}
+
+	if _, err := io.Copy(f, reader); err != nil {
+		return err
+	}
+
+	return f.Close()
+}
+
+// Flagged: a defer per iteration would hold every connection, so the message asks for a function.
+func continueBeforeClose(addrs []string) {
+	for _, addr := range addrs {
+		conn, err := net.Dial("tcp", addr) // want `^conn is closed by a plain Close that the continue on line 48 can skip, which leaks it; move the loop body into a function that defers conn\.Close\(\)$`
+		if err != nil {
+			continue
+		}
+
+		if _, err := conn.Write([]byte("ping")); err != nil {
+			continue
+		}
+
+		conn.Close()
+	}
+}
+
+// Flagged: the break ends the loop that opens the connection.
+func breakBeforeClose(addrs []string, limit int) {
+	for sent, addr := range addrs {
+		conn, err := net.Dial("tcp", addr) // want `the break on line 64 can skip`
+		if err != nil {
+			continue
+		}
+
+		if sent == limit {
+			break
+		}
+
+		conn.Close()
+	}
+}
+
+// Flagged: the label names the loop outside the one that the continue sits in.
+func labeledContinue(addrs []string, blocked []string) {
+next:
+	for _, addr := range addrs {
+		conn, err := net.Dial("tcp", addr) // want `the continue on line 82 can skip`
+		if err != nil {
+			continue
+		}
+
+		for _, other := range blocked {
+			if other == addr {
+				continue next
+			}
+		}
+
+		conn.Close()
+	}
+}
+
+// Flagged: the next pass overwrites the variable, though its declaration is outside the loop.
+func continueDropsOuterVariable(addrs []string) error {
+	var (
+		conn net.Conn
+		err  error
+	)
+
+	for _, addr := range addrs {
+		conn, err = net.Dial("tcp", addr) // want `the continue on line 104 can skip`
+		if err != nil {
+			return err
+		}
+
+		if conn.RemoteAddr().Network() == "unix" {
+			continue
+		}
+
+		conn.Close()
+	}
+
+	return nil
+}
+
+// Flagged: a continue in a switch goes on with the loop around it.
+func continueInSwitch(addrs []string) {
+	for _, addr := range addrs {
+		conn, err := net.Dial("tcp", addr) // want `the continue on line 123 can skip`
+		if err != nil {
+			continue
+		}
+
+		switch conn.RemoteAddr().Network() {
+		case "unix":
+			continue
+		}
+
+		conn.Close()
+	}
+}
+
+// Flagged: a method on a value that is no stream opens the file.
+func openInRoot(root *os.Root, path string) ([]byte, error) {
+	f, err := root.Open(path) // want `the return on line 139 can skip`
+	if err != nil {
+		return nil, err
+	}
+
+	content, err := io.ReadAll(f)
+	if err != nil {
+		return nil, err
+	}
+
+	f.Close()
+
+	return content, nil
+}
+
+// Flagged: the Close has no result.
+func closeWithoutResult() error {
+	target, err := openHandle() // want `the return on line 155 can skip`
+	if err != nil {
+		return err
+	}
+
+	if target.id == 0 {
+		return errEmpty
+	}
+
+	target.Close()
+
+	return nil
+}
+
+// Flagged: skip returns after a successful open too.
+func independentCondition(addr string, skip bool) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 167 can skip`
+	if err != nil || skip {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Flagged: the else of the error check runs on success.
+func elseOfErrorCheck(addr string, skip bool) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 179 can skip`
+	if err != nil {
+		log.Print(err)
+	} else if skip {
+		return nil
+	}
+
+	return conn.Close()
+}
+
+// Flagged: the second case runs on success, unlike the one above it.
+func otherCase(addr string, skip bool) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 194 can skip`
+	switch {
+	case err != nil:
+		return err
+	case skip:
+		log.Print(err)
+
+		return nil
+	}
+
+	return conn.Close()
+}
+
+// Flagged: by the second check, err belongs to the write.
+func reusedError(addr string) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 209 can skip`
+	if err != nil {
+		return err
+	}
+
+	_, err = conn.Write([]byte("ping"))
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Flagged: the else belongs to a check of the write, since err was reused.
+func elseOfReusedError(addr string) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 226 can skip`
+	if err != nil {
+		return err
+	}
+
+	_, err = conn.Write([]byte("ping"))
+	if err == nil {
+		log.Print("sent")
+	} else {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Flagged: a success check that goes on to the next statement stops nothing.
+func successCheckGoesOn(addr string, skip bool) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 240 can skip`
+	if err == nil {
+		log.Print("connected")
+	}
+
+	if skip {
+		return nil
+	}
+
+	return conn.Close()
+}
+
+// Flagged: the check above the open is about the call before it.
+func successCheckAboveOpen(addr string, skip bool) error {
+	err := os.Remove(addr)
+	if err == nil {
+		return nil
+	}
+
+	conn, err := net.Dial("tcp", addr) // want `the return on line 259 can skip`
+	if err != nil {
+		return err
+	}
+
+	if skip {
+		return nil
+	}
+
+	return conn.Close()
+}
+
+// Flagged: only the first path closes the connection.
+func closedBeforeOtherReturn(addr string, skip, stop bool) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 279 can skip`
+	if err != nil {
+		return err
+	}
+
+	if skip {
+		conn.Close()
+
+		return nil
+	}
+
+	if stop {
+		return nil
+	}
+
+	return conn.Close()
+}
+
+// Flagged: nothing after the panic, the log.Fatal, or the os.Exit sees the closed connection.
+func closedBeforeProcessEnds(addrs []string, code int) error {
+	first, err := net.Dial("tcp", addrs[0]) // want `the return on line 298 can skip`
+	if err != nil {
+		return err
+	}
+
+	if code == 1 {
+		first.Close()
+		panic("first")
+	}
+
+	if code == 2 {
+		return nil
+	}
+
+	first.Close()
+
+	second, err := net.Dial("tcp", addrs[1]) // want `the return on line 314 can skip`
+	if err != nil {
+		return err
+	}
+
+	if code == 3 {
+		second.Close()
+		log.Fatalf("second: %d", code)
+	}
+
+	if code == 4 {
+		return nil
+	}
+
+	second.Close()
+
+	third, err := net.Dial("tcp", addrs[2]) // want `the return on line 330 can skip`
+	if err != nil {
+		return err
+	}
+
+	if code == 5 {
+		third.Close()
+		os.Exit(code)
+	}
+
+	if code == 6 {
+		return nil
+	}
+
+	return third.Close()
+}
+
+// Flagged: the break leaves the loop that holds the return, so the return never follows that Close.
+func closedBeforeBreak(addr string, chunks []string) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 351 can skip`
+	if err != nil {
+		return err
+	}
+
+	for _, chunk := range chunks {
+		if chunk == "" {
+			conn.Close()
+
+			break
+		}
+
+		if _, err := conn.Write([]byte(chunk)); err != nil {
+			return err
+		}
+	}
+
+	return conn.Close()
+}
+
+// Flagged: the Close and the return sit in opposite arms of an if.
+func closedInOtherArm(addr string, keep bool) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 368 can skip`
+	if err != nil {
+		return err
+	}
+
+	if keep {
+		conn.Close()
+	} else {
+		return nil
+	}
+
+	return conn.Close()
+}
+
+// Flagged: the Close and the return sit in two cases of a switch.
+func closedInOtherCase(addr string, mode int) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 385 can skip`
+	if err != nil {
+		return err
+	}
+
+	switch mode {
+	case 1:
+		conn.Close()
+	case 2:
+		return nil
+	}
+
+	return conn.Close()
+}
+
+// Flagged: the Close and the return sit in two cases of a select.
+func closedInOtherComm(addr string, stop, done <-chan struct{}) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 402 can skip`
+	if err != nil {
+		return err
+	}
+
+	select {
+	case <-stop:
+		conn.Close()
+	case <-done:
+		return nil
+	}
+
+	return conn.Close()
+}
+
+// Flagged: the init of an if opens the connection, and the body can run on success.
+func openInCheckInit(addr string, skip bool) error {
+	var (
+		conn net.Conn
+		err  error
+	)
+
+	if conn, err = net.Dial("tcp", addr); err != nil || skip { // want `the return on line 416 can skip`
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Flagged: the connection is open for the whole body, and the return skips the Close there.
+func openInSuccessInit(addr string, skip bool) {
+	if conn, err := net.Dial("tcp", addr); err == nil { // want `the return on line 426 can skip`
+		if skip {
+			return
+		}
+
+		conn.Close()
+	}
+}
+
+// Flagged: the returned call takes the address, not the connection.
+func returnedCallTakesAddress(addr string, skip bool) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 441 can skip`
+	if err != nil {
+		return err
+	}
+
+	if skip {
+		return errors.New(conn.LocalAddr().String())
+	}
+
+	return conn.Close()
+}
+
+// Flagged: a method called through a type assertion only borrows the connection.
+func assertedForMethod(addr string) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 455 can skip`
+	if err != nil {
+		return err
+	}
+
+	if err := conn.(*net.TCPConn).SetNoDelay(true); err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Flagged: no case tests the error, so the default runs on success.
+func defaultWithoutErrorCase(addr string, mode int) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 472 can skip`
+	if err != nil {
+		return err
+	}
+
+	switch {
+	case mode == 1:
+		log.Print("first")
+	default:
+		return nil
+	}
+
+	return conn.Close()
+}
+
+// Flagged: the case above takes every failed open, so the default runs on success.
+func defaultBelowFailureCase(addr string) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 485 can skip`
+	switch {
+	case err != nil:
+		log.Print(err)
+	default:
+		return nil
+	}
+
+	return conn.Close()
+}
+
+// Flagged: the first case runs before the one that tests for success.
+func caseAboveSuccessCase(addr string, skip bool) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 496 can skip`
+	switch {
+	case skip:
+		return nil
+	case err == nil:
+		log.Print("connected")
+	}
+
+	return conn.Close()
+}
+
+// Flagged: the wrapped error is the one from the write.
+func wrappedReusedError(addr string) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 515 can skip`
+	if err != nil {
+		return err
+	}
+
+	_, err = conn.Write([]byte("ping"))
+	err = &net.OpError{Op: "write", Err: err}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Flagged: the open error moves to dialErr, and err gets the one from the removal.
+func movedOpenError(addr string) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 529 can skip`
+
+	var dialErr error
+
+	dialErr, err = err, os.Remove(addr)
+	if err != nil {
+		return errors.Join(dialErr, err)
+	}
+
+	return conn.Close()
+}
+
+// Flagged: the joined error can be the one from the Sync, which needs an open file.
+func joinedWithLaterError(path string) error {
+	f, err := os.Create(path) // want `the return on line 544 can skip`
+	if err != nil {
+		return err
+	}
+
+	err = errors.Join(err, f.Sync())
+	if err != nil {
+		return err
+	}
+
+	return f.Close()
+}
