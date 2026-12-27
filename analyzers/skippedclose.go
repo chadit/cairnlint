@@ -150,10 +150,7 @@ func (ov *openedValue) openExit() inspector.Cursor {
 		return inspector.Cursor{}
 	}
 
-	opening := ov.assign
-	if opening.ParentEdgeKind() == edge.IfStmt_Init {
-		opening = opening.Parent()
-	}
+	opening := assignmentStatement(ov.assign)
 
 	for _, stmt := range slices.Concat([]inspector.Cursor{opening}, stmts[:before]) {
 		if exit := ov.openExitIn(stmt); exit.Valid() {
@@ -433,9 +430,11 @@ func (ov *openedValue) errStillHeld(checked inspector.Cursor, failureOnly bool) 
 }
 
 // openStateAt tracks the latest assignment whose success can reach checked.
-// A retry that returns on success leaves the earlier failure guard in effect.
+// The first write that breaks the link between err and the open matters
+// because a retry in another branch can leave that write in effect.
 func (ov *openedValue) openStateAt(checked inspector.Cursor, failureOnly bool) (inspector.Cursor, bool) {
-	held := true
+	var changed inspector.Cursor
+
 	latest := ov.assign
 
 	for use := range ov.usesBefore(checked, ov.err) {
@@ -449,16 +448,20 @@ func (ov *openedValue) openStateAt(checked inspector.Cursor, failureOnly bool) (
 		}
 
 		if slices.ContainsFunc(write.Lhs, func(target ast.Expr) bool { return ov.isVar(target, ov.value) }) {
-			next := ov.latestOpen(latest, use.Parent(), checked)
-			latest, held = next, held || next != latest
+			latest = ov.latestOpen(latest, use.Parent(), checked)
+			changed = remainingWrite(changed, use.Parent(), checked)
 
 			continue
 		}
 
-		held = held && (ov.keepsErr(use, write, latest) || failureOnly && ov.closesOnError(use.Parent(), checked))
+		if changed.Valid() || ov.keepsErr(use, write, latest) || failureOnly && ov.closesOnError(use.Parent(), checked) {
+			continue
+		}
+
+		changed = use.Parent()
 	}
 
-	return latest, held
+	return latest, !changed.Valid()
 }
 
 // latestOpen keeps the earlier guard when only a failed retry can reach
@@ -617,6 +620,27 @@ func (ov *openedValue) leavesBefore(block, later inspector.Cursor) bool {
 	default:
 		return false
 	}
+}
+
+// remainingWrite keeps an unrelated error when the check can follow the
+// write without running the retry, as in opposite arms of an if.
+func remainingWrite(write, retry, checked inspector.Cursor) inspector.Cursor {
+	block := assignmentStatement(retry).Parent()
+	if write.Valid() && (block.Contains(write) || block.Contains(checked)) {
+		return inspector.Cursor{}
+	}
+
+	return write
+}
+
+// assignmentStatement includes the enclosing if because its initializer
+// runs before either branch.
+func assignmentStatement(write inspector.Cursor) inspector.Cursor {
+	if write.ParentEdgeKind() == edge.IfStmt_Init {
+		return write.Parent()
+	}
+
+	return write
 }
 
 // assignmentGuard includes the enclosing if when the assignment is its

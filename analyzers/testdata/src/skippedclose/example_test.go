@@ -350,3 +350,16 @@ func TestRequireWriteBeforeFallback(t *testing.T) {
 	require.NoError(t, err, "connection %v", conn)
 	conn.Close()
 }
+
+// TestRequireWriteOrFallback checks that a failed write can skip Close when both branches reach NoError.
+func TestRequireWriteOrFallback(t *testing.T) {
+	conn, err := net.Dial("tcp", "127.0.0.1:80") // want `the require\.NoError on line 363 can skip`
+	if err == nil {
+		_, err = conn.Write([]byte("payload"))
+	} else {
+		conn, err = net.Dial("tcp", "127.0.0.1:81")
+	}
+
+	require.NoError(t, err)
+	conn.Close()
+}

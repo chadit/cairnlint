@@ -1042,3 +1042,64 @@ func closedBetweenFallthroughs(addr string, keep, skip bool) error {
 
 	return conn.Close()
 }
+
+const parentDirMode = 0o750
+
+// createdAfterMkdir reaches the final error check with the result of whichever Create ran last.
+func createdAfterMkdir(dir, path string) error {
+	f, err := os.Create(path)
+	if os.IsNotExist(err) {
+		if err = os.MkdirAll(dir, parentDirMode); err != nil {
+			return err
+		}
+
+		f, err = os.Create(path)
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return f.Close()
+}
+
+// closedOnRetrySuccess reaches the final error check after a retry only when that retry failed.
+func closedOnRetrySuccess(dir, path string) error {
+	f, err := os.Create(path)
+	if os.IsNotExist(err) {
+		if err = os.MkdirAll(dir, parentDirMode); err != nil {
+			return err
+		}
+
+		f, err = os.Create(path)
+		if err == nil {
+			return f.Close()
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return f.Close()
+}
+
+// createWithFallback checks the fallback error inside the branch, so the retry always precedes that check.
+func createWithFallback(dir, path, fallback string) error {
+	f, err := os.Create(path)
+	if os.IsNotExist(err) {
+		err = os.MkdirAll(dir, parentDirMode)
+		if err != nil {
+			return err
+		}
+	}
+
+	if f == nil {
+		f, err = os.Create(fallback)
+		if err != nil {
+			return err
+		}
+	}
+
+	return f.Close()
+}
