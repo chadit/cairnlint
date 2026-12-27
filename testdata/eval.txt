@@ -1356,6 +1356,12 @@ flag skippedclose/example.go:573 skippedclose
 flag skippedclose/example.go:58 skippedclose
 flag skippedclose/example.go:584 skippedclose
 flag skippedclose/example.go:601 skippedclose
+flag skippedclose/example.go:616 skippedclose
+flag skippedclose/example.go:636 skippedclose
+flag skippedclose/example.go:653 skippedclose
+flag skippedclose/example.go:672 skippedclose
+flag skippedclose/example.go:695 skippedclose
+flag skippedclose/example.go:709 skippedclose
 flag skippedclose/example.go:75 skippedclose
 flag skippedclose/example.go:98 skippedclose
 flag skippedclose/example_test.go:10 nodotimport
@@ -1379,6 +1385,7 @@ flag skippedclose/quiet.go:339 noelse
 flag skippedclose/quiet.go:445 nopanicinlib
 flag skippedclose/quiet.go:572 opennodefer
 flag skippedclose/quiet.go:589 stmtnoclose
+flag skippedclose/quiet.go:843 noelse
 flag skippedclose/quiet.go:95 typeassertnocheck
 flag sqlinjection/example.go:11 singlecallwrapper
 flag sqlinjection/example.go:12 sqlinjection
@@ -1857,6 +1864,11 @@ quiet skippedclose/quiet.go:770 skippedclose
 quiet skippedclose/quiet.go:784 skippedclose
 quiet skippedclose/quiet.go:806 skippedclose
 quiet skippedclose/quiet.go:821 skippedclose
+quiet skippedclose/quiet.go:840 skippedclose
+quiet skippedclose/quiet.go:856 skippedclose
+quiet skippedclose/quiet.go:870 skippedclose
+quiet skippedclose/quiet.go:888 skippedclose
+quiet skippedclose/quiet.go:911 skippedclose
 quiet skippedclose/example_test.go:192 skippedclose
 quiet skippedclose/example_test.go:201 skippedclose
 quiet skippedclose/example_test.go:224 skippedclose

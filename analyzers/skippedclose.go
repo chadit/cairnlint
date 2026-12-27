@@ -202,8 +202,32 @@ func (ov *openedValue) isExit(node, stmt inspector.Cursor) bool {
 // have closed the value.
 func (ov *openedValue) mayBeClosed(exit inspector.Cursor) bool {
 	for use := range ov.usesBefore(exit, ov.value) {
-		if isCloseReceiver(use) && !loopCanSkipClose(use, exit) {
+		if isCloseReceiver(use) && !loopCanSkipClose(use, exit) && !ov.caseCanSkipClose(use, exit) {
 			return true
+		}
+	}
+
+	return false
+}
+
+// caseCanSkipClose checks for direct entry after a fallthrough. Once a case
+// matches every successful open, later cases can only see that open through
+// fallthrough, so an unconditional Close along the way covers them.
+func (ov *openedValue) caseCanSkipClose(use, exit inspector.Cursor) bool {
+	for stmt := range use.Enclosing() {
+		if stmt.Contains(exit) {
+			break
+		}
+
+		if stmt.ParentEdgeKind() != edge.CaseClause_Body {
+			continue
+		}
+
+		clause := stmt.Parent()
+		if !clause.Contains(exit) && clause.Parent().Contains(exit) {
+			success := ov.successCase(clause.Parent())
+
+			return !runsWith(use, stmt) || !success.Valid() || success.Node().Pos() > clause.Node().Pos()
 		}
 	}
 
@@ -335,17 +359,24 @@ func (ov *openedValue) casePicksError(clause inspector.Cursor) bool {
 
 	tests := caseTests(clause)
 
-	for tried := range block.Children() {
-		if tried == clause && len(tests) != 0 {
-			break
-		}
-
-		if slices.ContainsFunc(caseTests(tried), ov.testsSuccess) {
-			return !fallsThroughTo(tried, clause)
-		}
+	success := ov.successCase(block)
+	if success.Valid() && (len(tests) == 0 || success.Node().Pos() < clause.Node().Pos()) {
+		return !fallsThroughTo(success, clause)
 	}
 
 	return slices.ContainsFunc(tests, ov.testsOpenError)
+}
+
+// successCase finds the first err == nil case because later cases can
+// only receive a successful open through fallthrough.
+func (ov *openedValue) successCase(block inspector.Cursor) inspector.Cursor {
+	for tried := range block.Children() {
+		if slices.ContainsFunc(caseTests(tried), ov.testsSuccess) {
+			return tried
+		}
+	}
+
+	return inspector.Cursor{}
 }
 
 // testsOpenError reports whether checked tests the outcome of the assigned
@@ -367,11 +398,12 @@ func (ov *openedValue) testsSuccess(checked inspector.Cursor) bool {
 	return isNilCheck && obj == ov.err && ov.errStillHeld(checked)
 }
 
-// errStillHeld reports whether err comes from an assignment of the value when
-// checked runs. The last write before it decides, so a retry that sets both
-// variables counts and an io.ReadAll that reuses err does not.
+// errStillHeld reports whether a successful open still leaves err nil while
+// the value remains open. A retry replaces both variables, so guards on the
+// previous error no longer tell us whether the current value needs a Close.
 func (ov *openedValue) errStillHeld(checked inspector.Cursor) bool {
 	held := true
+	latest := ov.assign
 
 	for use := range ov.usesBefore(checked, ov.err) {
 		if use.ParentEdgeKind() != edge.AssignStmt_Lhs {
@@ -379,26 +411,57 @@ func (ov *openedValue) errStillHeld(checked inspector.Cursor) bool {
 		}
 
 		write, isAssign := use.Parent().Node().(*ast.AssignStmt)
-		if isAssign {
-			held = slices.ContainsFunc(write.Lhs, func(target ast.Expr) bool { return ov.isVar(target, ov.value) }) ||
-				held && ov.keepsErr(use, write)
+		if !isAssign {
+			continue
 		}
+
+		if slices.ContainsFunc(write.Lhs, func(target ast.Expr) bool { return ov.isVar(target, ov.value) }) {
+			latest, held = use.Parent(), true
+
+			continue
+		}
+
+		held = held && (ov.keepsErr(use, write, latest) || ov.closesOnError(use.Parent(), checked))
 	}
 
 	return held
 }
 
+// closesOnError allows a loop to run zero times. The assignment can leave a
+// non-nil error at a later check only if it ran, in which case the following
+// guard must close the value on every error.
+func (ov *openedValue) closesOnError(write, checked inspector.Cursor) bool {
+	next, hasNext := write.NextSibling()
+	if !hasNext || next.Node().End() > checked.Node().Pos() {
+		return false
+	}
+
+	branch, isIf := next.Node().(*ast.IfStmt)
+	if !isIf || branch.Init != nil || !ov.comparesErr(branch.Cond, token.NEQ) {
+		return false
+	}
+
+	first, hasFirst := next.Child(branch.Body).FirstChild()
+	if !hasFirst {
+		return false
+	}
+
+	closeCall, _, _ := ov.scanStmt(first)
+
+	return closeCall.Valid()
+}
+
 // keepsErr reports whether a successful open still leaves err nil. A direct
 // copy preserves nil. A wrapper can create an error from nil, so it only
 // counts when the assignment runs on failure alone.
-func (ov *openedValue) keepsErr(use inspector.Cursor, assign *ast.AssignStmt) bool {
+func (ov *openedValue) keepsErr(use inspector.Cursor, assign *ast.AssignStmt, latest inspector.Cursor) bool {
 	source := assign.Rhs[min(use.ParentEdgeIndex(), len(assign.Rhs)-1)]
 	if ov.isVar(ast.Unparen(source), ov.err) {
 		return true
 	}
 
 	for arm := range use.Enclosing() {
-		if arm.Contains(ov.assign) {
+		if arm.Contains(latest) {
 			break
 		}
 
@@ -410,17 +473,36 @@ func (ov *openedValue) keepsErr(use inspector.Cursor, assign *ast.AssignStmt) bo
 	return false
 }
 
-// failureArm recognizes either operand order of an error guard. The else
-// branch runs on failure when the condition checks for success.
+// failureArm treats an else as a failure guard only when the condition
+// covers every success.
 func (ov *openedValue) failureArm(arm inspector.Cursor, branch *ast.IfStmt) bool {
-	cond, ok := ast.Unparen(branch.Cond).(*ast.BinaryExpr)
-	if !ok {
-		return false
+	if branch.Else == arm.Node() {
+		return ov.comparesErr(branch.Cond, token.EQL)
 	}
 
-	onFailure := branch.Body == arm.Node() && cond.Op == token.NEQ || branch.Else == arm.Node() && cond.Op == token.EQL
+	return branch.Body == arm.Node() && ov.requiresFailure(branch.Cond)
+}
 
-	return onFailure && (ov.isVar(ast.Unparen(cond.X), ov.err) && ov.info.Types[cond.Y].IsNil() ||
+// requiresFailure accepts either side of a conjunction as proof of failure.
+// An arbitrary predicate or errors.Is(err, nil) can also match a success.
+func (ov *openedValue) requiresFailure(cond ast.Expr) bool {
+	cond = ast.Unparen(cond)
+	if call, ok := cond.(*ast.CallExpr); ok {
+		return errorsCallMatches(call, ov.info, ov.err)
+	}
+
+	if expr, ok := cond.(*ast.BinaryExpr); ok && expr.Op == token.LAND {
+		return ov.requiresFailure(expr.X) || ov.requiresFailure(expr.Y)
+	}
+
+	return ov.comparesErr(cond, token.NEQ)
+}
+
+// comparesErr accepts either operand order and ignores a shadowed error.
+func (ov *openedValue) comparesErr(expr ast.Expr, op token.Token) bool {
+	cond, ok := ast.Unparen(expr).(*ast.BinaryExpr)
+
+	return ok && cond.Op == op && (ov.isVar(ast.Unparen(cond.X), ov.err) && ov.info.Types[cond.Y].IsNil() ||
 		ov.isVar(ast.Unparen(cond.Y), ov.err) && ov.info.Types[cond.X].IsNil())
 }
 

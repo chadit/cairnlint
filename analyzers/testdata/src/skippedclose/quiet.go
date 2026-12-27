@@ -834,3 +834,95 @@ func closedBeforeFallthrough(addr string, keep bool) error {
 
 	return conn.Close()
 }
+
+// Only a failed dial reaches the else branch.
+func wrappedInElse(addr string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err == nil {
+		log.Print("connected")
+	} else {
+		err = fmt.Errorf("dial: %w", err)
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// A successful create cannot match the permission error.
+func wrappedPermissionError(path string) error {
+	f, err := os.Create(path)
+	if errors.Is(err, os.ErrPermission) {
+		err = fmt.Errorf("%s needs write access: %w", path, err)
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return f.Close()
+}
+
+// Both operand orders require a dial failure before wrapping.
+func wrappedWithFlag(addr string, annotate, verbose bool) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil && annotate {
+		err = &net.OpError{Op: "dial", Err: err}
+	}
+
+	if verbose && nil != err {
+		err = fmt.Errorf("dial %s: %w", addr, err)
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// An empty loop leaves err nil and every write failure closes the connection.
+func closedOnWriteFailure(addr string, chunks []string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	for _, chunk := range chunks {
+		_, err = conn.Write([]byte(chunk))
+		if err != nil {
+			conn.Close()
+
+			break
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// A successful dial reaches the default only through the middle case.
+func closedBetweenFallthroughs(addr string, keep, skip bool) error {
+	conn, err := net.Dial("tcp", addr)
+	switch {
+	case err != nil:
+		return err
+	case keep:
+		break
+	case err == nil:
+		fallthrough
+	case skip:
+		conn.Close()
+
+		fallthrough
+	default:
+		return err
+	}
+
+	return conn.Close()
+}

@@ -610,3 +610,110 @@ func chainedFallthrough(addr string, skip bool) error {
 
 	return conn.Close()
 }
+
+// The loop can skip its only Close when limit is zero.
+func closedInForLoop(addr string, limit int) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 628 can skip`
+	if err != nil {
+		return err
+	}
+
+	for limit > 0 {
+		conn.Close()
+
+		break
+	}
+
+	if limit == 0 {
+		return errEmpty
+	}
+
+	return conn.Close()
+}
+
+// The first dial failed, but the write needs an open connection from the retry.
+func writeAfterRetry(addr, fallback string) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 645 can skip`
+	if err != nil {
+		conn, err = net.Dial("tcp", fallback)
+		if err == nil {
+			_, err = conn.Write([]byte("ping"))
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Direct entry to case 2 skips the Close in case 1.
+func directEntryAfterFallthrough(addr string, mode int) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 664 can skip`
+	if err != nil {
+		return err
+	}
+
+	switch mode {
+	case 1:
+		conn.Close()
+
+		fallthrough
+	case 2:
+		return nil
+	}
+
+	return conn.Close()
+}
+
+// A write can fail on a chunk for which cleanup is disabled.
+func conditionalCloseOnWriteError(addr string, chunks []string, cleanup bool) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 687 can skip`
+	if err != nil {
+		return err
+	}
+
+	for _, chunk := range chunks {
+		_, err = conn.Write([]byte(chunk))
+		if err != nil && cleanup {
+			conn.Close()
+
+			break
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// The flag can force an error even when the dial succeeds.
+func wrappedOnEitherCondition(addr string, annotate bool) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 701 can skip`
+	if err != nil || annotate {
+		err = &net.OpError{Op: "dial", Err: err}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Matching nil creates a new error on success and skips the Close.
+func wrappedOnSuccess(addr string) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 715 can skip`
+	if errors.Is(err, nil) {
+		err = &net.OpError{Op: "dial", Err: err}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
