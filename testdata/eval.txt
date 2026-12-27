@@ -70,6 +70,17 @@ flag agentpassthrough/passthrough.go:39 agentpassthrough
 flag agentpassthrough/passthrough.go:71 agentpassthrough
 flag agentpassthrough/passthrough.go:88 agentpassthrough
 flag agentpassthrough/passthrough.go:99 agentpassthrough
+flag agentstubbody/noops.go:100 agentstubbody
+flag agentstubbody/noops.go:104 agentstubbody
+flag agentstubbody/noops.go:109 agentstubbody
+flag agentstubbody/noops.go:113 agentstubbody
+flag agentstubbody/noops.go:117 agentstubbody
+flag agentstubbody/noops.go:76 agentstubbody
+flag agentstubbody/noops.go:80 agentstubbody
+flag agentstubbody/noops.go:84 agentstubbody
+flag agentstubbody/noops.go:88 agentstubbody
+flag agentstubbody/noops.go:92 agentstubbody
+flag agentstubbody/noops.go:96 agentstubbody
 flag agentstubbody/stubs.go:18 agentstubbody
 flag agentstubbody/stubs.go:23 agentstubbody
 flag agentstubbody/stubs.go:28 agentstubbody
@@ -1977,6 +1988,8 @@ quiet aibuzzwords/plain.go:3 aibuzzwords
 quiet ../gomod121/gomod121.go:15 prefererrorsastype
 quiet ../gomod121/gomod121.go:23 rangeint
 quiet agentstubbody/stubs.go:58 agentstubbody
+quiet agentstubbody/noops.go:25 agentstubbody
+quiet agentstubbody/noops.go:35 agentstubbody
 quiet agentloneimpl/iface.go:18 agentloneimpl
 quiet agentloneimpl/iface.go:47 agentloneimpl
 quiet agentloneimpl/iface.go:61 agentloneimpl
