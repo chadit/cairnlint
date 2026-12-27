@@ -1394,6 +1394,7 @@ flag skippedclose/example_test.go:60 skippedclose
 flag skippedclose/example_test.go:71 skippedclose
 flag skippedclose/example_test.go:82 skippedclose
 flag skippedclose/example_test.go:93 skippedclose
+flag skippedclose/quiet.go:1143 noelse
 flag skippedclose/quiet.go:19 sentinelerrors
 flag skippedclose/quiet.go:25 agentstubbody
 flag skippedclose/quiet.go:277 slicescontains
@@ -1897,6 +1898,7 @@ quiet skippedclose/quiet.go:1068 skippedclose
 quiet skippedclose/quiet.go:1084 skippedclose
 quiet skippedclose/quiet.go:1105 skippedclose
 quiet skippedclose/quiet.go:1125 skippedclose
+quiet skippedclose/quiet.go:1139 skippedclose
 quiet skippedclose/example_test.go:192 skippedclose
 quiet skippedclose/example_test.go:203 skippedclose
 quiet skippedclose/example_test.go:211 skippedclose

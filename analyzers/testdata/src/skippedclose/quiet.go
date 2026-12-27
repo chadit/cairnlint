@@ -1133,3 +1133,21 @@ func wrappedFileErrors(path string) error {
 
 	return f.Close()
 }
+
+// retryInElseIf reaches the final error return only when both Create calls failed.
+func retryInElseIf(dir, name string) error {
+	f, err := os.Create(name)
+	if f == nil {
+		if err = os.MkdirAll(dir, parentDirMode); err != nil {
+			return err
+		} else if f, err = os.Create(name); err == nil {
+			return f.Close()
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return f.Close()
+}

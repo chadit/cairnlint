@@ -449,7 +449,7 @@ func (ov *openedValue) openStateAt(checked inspector.Cursor, failureOnly bool) (
 
 		if slices.ContainsFunc(write.Lhs, func(target ast.Expr) bool { return ov.isVar(target, ov.value) }) {
 			latest = ov.latestOpen(latest, use.Parent(), checked)
-			changed = remainingWrite(changed, use.Parent(), checked)
+			changed = ov.remainingWrite(changed, use.Parent(), checked)
 
 			continue
 		}
@@ -643,10 +643,20 @@ func (ov *openedValue) leavesBefore(block, later inspector.Cursor) bool {
 }
 
 // remainingWrite keeps an unrelated error when the check can follow the
-// write without running the retry, as in opposite arms of an if.
-func remainingWrite(write, retry, checked inspector.Cursor) inspector.Cursor {
+// write without running the retry. If the first arm exits, every path
+// from the initializer to the later check runs the retry in the else.
+func (ov *openedValue) remainingWrite(write, retry, checked inspector.Cursor) inspector.Cursor {
+	if !write.Valid() {
+		return write
+	}
+
 	block := writeScope(retry, assignmentStatement(retry).Parent())
-	if write.Valid() && (block.Contains(write) || block.Contains(checked)) {
+	for block.ParentEdgeKind() == edge.IfStmt_Else &&
+		ov.leavesBefore(block.Parent().ChildAt(edge.IfStmt_Body, -1), checked) {
+		block = block.Parent()
+	}
+
+	if block.Contains(write) || block.Contains(checked) {
 		return inspector.Cursor{}
 	}
 
