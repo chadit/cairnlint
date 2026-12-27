@@ -20,7 +20,7 @@ func size(reader io.Reader) int {
 	return len(stored)
 }
 
-// wrapped gets the methods of testing.T by embedding it.
+// wrapped embeds *testing.T to test whether skippedclose recognizes calls to the promoted Fatal method.
 type wrapped struct{ *testing.T }
 
 // TestDownload checks the full diagnostic when a read error leads to t.Fatalf before reader.Close.

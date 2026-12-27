@@ -688,12 +688,17 @@ func (ov *openedValue) jumpsPastRetry(write, retry, checked inspector.Cursor) bo
 }
 
 // jumpOnSuccess can trust the header check when a failed payload write
-// exits before the jump. A callback can return and leave err set at the jump.
+// exits before the jump. A callback can leave err set in the caller even
+// when it returns before its own break, so the failure must also close the value.
 func (ov *openedValue) jumpOnSuccess(write, jump inspector.Cursor) bool {
 	for use := range ov.usesBefore(jump, ov.err) {
-		if use.ParentEdgeKind() == edge.AssignStmt_Lhs && use.Node().Pos() > write.Node().End() &&
-			(ov.inOtherLiteral(use) || !ov.leavesOnErrComparison(use.Parent(), jump, token.NEQ)) {
-			write = use.Parent()
+		if use.ParentEdgeKind() != edge.AssignStmt_Lhs || use.Node().Pos() <= write.Node().End() {
+			continue
+		}
+
+		next := use.Parent()
+		if !ov.leavesOnErrComparison(next, jump, token.NEQ) || ov.inOtherLiteral(use) && !ov.closesOnError(next, jump) {
+			write = next
 		}
 	}
 

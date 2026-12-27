@@ -1054,3 +1054,41 @@ func breakAfterPayloadCallback(addr string, payload []byte, maxAttempts int) err
 
 	return conn.Close()
 }
+
+// returnFromRetryCallback skips the break on a failed payload write, but
+// the caller still sees the error and returns with the connection open.
+func returnFromRetryCallback(addr string, payload []byte, maxAttempts int) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 1090 can skip`
+	if err != nil {
+		return err
+	}
+
+	run(func() error {
+		for range maxAttempts {
+			_, err = conn.Write([]byte("header"))
+			if err == nil {
+				_, err = conn.Write(payload)
+				if err != nil {
+					return err
+				}
+
+				break
+			}
+
+			conn.Close()
+
+			conn, err = net.Dial("tcp", addr)
+			if err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}

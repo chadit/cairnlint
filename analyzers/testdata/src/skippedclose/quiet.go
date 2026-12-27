@@ -1270,6 +1270,87 @@ func breakAfterCheckedPayload(addr string, payload []byte, maxAttempts int) erro
 	return conn.Close()
 }
 
+// breakInsideRetryCallback reaches the break only on success because the
+// callback closes the connection and returns on a failed payload write.
+func breakInsideRetryCallback(addr string, payload []byte, maxAttempts int) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	run(func() error {
+		for range maxAttempts {
+			_, err = conn.Write([]byte("header"))
+			if err == nil {
+				_, err = conn.Write(payload)
+				if err != nil {
+					conn.Close()
+
+					return err
+				}
+
+				break
+			}
+
+			conn.Close()
+
+			conn, err = net.Dial("tcp", addr)
+			if err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// payloadCallbackClosesOnError reaches the break even on failure, but the
+// callback has already closed the connection in that case.
+func payloadCallbackClosesOnError(addr string, payload []byte, maxAttempts int) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	for range maxAttempts {
+		_, err = conn.Write([]byte("header"))
+		if err == nil {
+			run(func() error {
+				if _, err = conn.Write(payload); err != nil {
+					conn.Close()
+
+					return err
+				}
+
+				log.Print("sent")
+
+				return nil
+			})
+
+			break
+		}
+
+		conn.Close()
+
+		conn, err = net.Dial("tcp", addr)
+		if err != nil {
+			return err
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
 // breakBeforeWrite keeps err nil because each failed dial returns before the next attempt.
 func breakBeforeWrite(addr string, stop bool, maxAttempts int) error {
 	conn, err := net.Dial("tcp", addr)
