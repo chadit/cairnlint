@@ -70,8 +70,8 @@ func exitName(exit inspector.Cursor) string {
 // needsClose reports whether the call sets an error variable beside a value
 // that the function has to close. Without the variable no check shows whether
 // the value was opened. Close must be a method, since http.Response has a
-// field with that name. A call that takes a stream wraps one the function
-// already holds.
+// field with that name. The analyzer skips calls that take a stream
+// because they may return a wrapper around it.
 func (ov *openedValue) needsClose() bool {
 	if ov.err == nil || ov.err.Name() == "_" || !types.Identical(ov.err.Type(), errorType) {
 		return false
@@ -259,8 +259,13 @@ func (ov *openedValue) followsOpenError(exit, stmt inspector.Cursor) bool {
 		return true
 	}
 
+	latest, _ := ov.openStateAt(exit)
 	for cur := range exit.Enclosing() {
-		if ov.failedAbove(cur) {
+		if cur.Contains(latest) {
+			return false
+		}
+
+		if ov.failedAbove(cur, latest) {
 			return true
 		}
 
@@ -277,9 +282,9 @@ func (ov *openedValue) followsOpenError(exit, stmt inspector.Cursor) bool {
 }
 
 // failedAbove reports whether only a failed open gets to node, because of a
-// statement between the assignment and node in the same list as node.
-func (ov *openedValue) failedAbove(node inspector.Cursor) bool {
-	for above, ok := node.PrevSibling(); ok && above.Node().Pos() > ov.assign.Node().Pos(); above, ok = above.PrevSibling() {
+// statement between the latest assignment and node in the same list as node.
+func (ov *openedValue) failedAbove(node, latest inspector.Cursor) bool {
+	for above, ok := node.PrevSibling(); ok && above.Node().Pos() > latest.Node().Pos(); above, ok = above.PrevSibling() {
 		if ov.stopsSuccess(above, node) {
 			return true
 		}
@@ -399,9 +404,17 @@ func (ov *openedValue) testsSuccess(checked inspector.Cursor) bool {
 }
 
 // errStillHeld reports whether a successful open still leaves err nil while
-// the value remains open. A retry replaces both variables, so guards on the
-// previous error no longer tell us whether the current value needs a Close.
+// the value remains open.
 func (ov *openedValue) errStillHeld(checked inspector.Cursor) bool {
+	_, held := ov.openStateAt(checked)
+
+	return held
+}
+
+// openStateAt returns the latest assignment to both variables and whether
+// the error still identifies a failed open. A retry can succeed inside a
+// branch that required the first attempt to fail.
+func (ov *openedValue) openStateAt(checked inspector.Cursor) (inspector.Cursor, bool) {
 	held := true
 	latest := ov.assign
 
@@ -424,31 +437,42 @@ func (ov *openedValue) errStillHeld(checked inspector.Cursor) bool {
 		held = held && (ov.keepsErr(use, write, latest) || ov.closesOnError(use.Parent(), checked))
 	}
 
-	return held
+	return latest, held
 }
 
-// closesOnError allows a loop to run zero times. The assignment can leave a
-// non-nil error at a later check only if it ran, in which case the following
-// guard must close the value on every error.
+// closesOnError only covers a later exit that requires failure. A successful
+// write or an empty loop can leave the value open with a nil error.
 func (ov *openedValue) closesOnError(write, checked inspector.Cursor) bool {
-	next, hasNext := write.NextSibling()
-	if !hasNext || next.Node().End() > checked.Node().Pos() {
+	cond, isExpr := checked.Node().(ast.Expr)
+	if !isExpr || !ov.requiresFailure(cond) {
 		return false
 	}
 
-	branch, isIf := next.Node().(*ast.IfStmt)
-	if !isIf || branch.Init != nil || !ov.comparesErr(branch.Cond, token.NEQ) {
+	guard, hasGuard := write.NextSibling()
+	if write.ParentEdgeKind() == edge.IfStmt_Init {
+		guard, hasGuard = write.Parent(), true
+	}
+
+	if !hasGuard || guard.Node().End() > checked.Node().Pos() {
 		return false
 	}
 
-	first, hasFirst := next.Child(branch.Body).FirstChild()
-	if !hasFirst {
+	branch, isIf := guard.Node().(*ast.IfStmt)
+	if !isIf || branch.Init != nil && branch.Init != write.Node() || !ov.comparesErr(branch.Cond, token.NEQ) {
 		return false
 	}
 
-	closeCall, _, _ := ov.scanStmt(first)
+	for stmt := range guard.Child(branch.Body).Children() {
+		if closeCall, _, _ := ov.scanStmt(stmt); closeCall.Valid() {
+			return true
+		}
 
-	return closeCall.Valid()
+		if _, isExprStmt := stmt.Node().(*ast.ExprStmt); !isExprStmt {
+			return false
+		}
+	}
+
+	return false
 }
 
 // keepsErr reports whether a successful open still leaves err nil. A direct
@@ -483,16 +507,25 @@ func (ov *openedValue) failureArm(arm inspector.Cursor, branch *ast.IfStmt) bool
 	return branch.Body == arm.Node() && ov.requiresFailure(branch.Cond)
 }
 
-// requiresFailure accepts either side of a conjunction as proof of failure.
-// An arbitrary predicate or errors.Is(err, nil) can also match a success.
+// requiresFailure needs both sides of || to rule out success because either
+// side can make the condition true. For && one side suffices.
 func (ov *openedValue) requiresFailure(cond ast.Expr) bool {
 	cond = ast.Unparen(cond)
 	if call, ok := cond.(*ast.CallExpr); ok {
 		return errorsCallMatches(call, ov.info, ov.err)
 	}
 
-	if expr, ok := cond.(*ast.BinaryExpr); ok && expr.Op == token.LAND {
+	expr, ok := cond.(*ast.BinaryExpr)
+	if !ok {
+		return false
+	}
+
+	if expr.Op == token.LAND {
 		return ov.requiresFailure(expr.X) || ov.requiresFailure(expr.Y)
+	}
+
+	if expr.Op == token.LOR {
+		return ov.requiresFailure(expr.X) && ov.requiresFailure(expr.Y)
 	}
 
 	return ov.comparesErr(cond, token.NEQ)

@@ -120,8 +120,8 @@ func openedValues(insp *inspector.Inspector, info *types.Info) iter.Seq[*openedV
 	}
 }
 
-// inLoop reports whether the assignment repeats before its function returns.
-// A function literal inside the loop returns on every iteration.
+// inLoop reports whether the assignment is in a loop within the same function.
+// Each invocation of a function literal has its own defer scope.
 func (ov *openedValue) inLoop() bool {
 	var stack []ast.Node
 	for cur := range ov.assign.Enclosing() {

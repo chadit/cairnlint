@@ -429,7 +429,7 @@ func passedToReturnedCall(addr string, keep bool) error {
 	return conn.Close()
 }
 
-// Not flagged: the process or the goroutine ends there, so nothing stays open.
+// The analyzer excludes paths that end in log.Fatal, os.Exit, or panic.
 func processEnds(addr string, code int) error {
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
@@ -865,6 +865,20 @@ func wrappedPermissionError(path string) error {
 	return f.Close()
 }
 
+// Neither sentinel matches a successful create.
+func wrappedCreateErrors(path string) error {
+	f, err := os.Create(path)
+	if errors.Is(err, os.ErrPermission) || errors.Is(err, os.ErrNotExist) {
+		err = fmt.Errorf("create %s: %w", path, err)
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return f.Close()
+}
+
 // Both operand orders require a dial failure before wrapping.
 func wrappedWithFlag(addr string, annotate, verbose bool) error {
 	conn, err := net.Dial("tcp", addr)
@@ -893,6 +907,52 @@ func closedOnWriteFailure(addr string, chunks []string) error {
 	for _, chunk := range chunks {
 		_, err = conn.Write([]byte(chunk))
 		if err != nil {
+			conn.Close()
+
+			break
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// The initializer sets the error that triggers cleanup.
+func closedInWriteGuard(addr string, chunks []string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	for _, chunk := range chunks {
+		if _, err = conn.Write([]byte(chunk)); err != nil {
+			conn.Close()
+
+			break
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Logging cannot skip the Close on a failed write.
+func loggedBeforeClose(addr string, chunks []string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	for _, chunk := range chunks {
+		_, err = conn.Write([]byte(chunk))
+		if err != nil {
+			log.Print(err)
 			conn.Close()
 
 			break

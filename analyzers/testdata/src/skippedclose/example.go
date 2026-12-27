@@ -717,3 +717,133 @@ func wrappedOnSuccess(addr string) error {
 
 	return conn.Close()
 }
+
+// A successful retry leaves the connection open if the write fails.
+func writeInsideRetry(addr, fallback string) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 732 can skip`
+	if err != nil {
+		conn, err = net.Dial("tcp", fallback)
+		if err != nil {
+			return err
+		}
+
+		_, err = conn.Write([]byte("ping"))
+		if err != nil {
+			return err
+		}
+	}
+
+	return conn.Close()
+}
+
+// Only failed writes close the connection inside the loop.
+func returnAfterSuccessfulWrite(addr string, chunks []string, stop bool) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 756 can skip`
+	if err != nil {
+		return err
+	}
+
+	for _, chunk := range chunks {
+		_, err = conn.Write([]byte(chunk))
+		if err != nil {
+			conn.Close()
+
+			break
+		}
+	}
+
+	if err == nil && stop {
+		return nil
+	}
+
+	return conn.Close()
+}
+
+// The first break can leave the loop with the connection open.
+func breakBeforeWriteCleanup(addr string, chunks []string, skip bool) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 782 can skip`
+	if err != nil {
+		return err
+	}
+
+	for _, chunk := range chunks {
+		if _, err = conn.Write([]byte(chunk)); err != nil {
+			if skip {
+				break
+			}
+
+			conn.Close()
+
+			break
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// A successful dial can reach the default with cleanup disabled.
+func conditionalCloseBeforeFallthrough(addr string, keep, done bool) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 803 can skip`
+	switch {
+	case err != nil:
+		return err
+	case keep:
+		break
+	case err == nil:
+		if done {
+			conn.Close()
+		}
+
+		fallthrough
+	default:
+		return nil
+	}
+
+	return conn.Close()
+}
+
+// A successful dial can enter below the case that closes the connection.
+func closedAboveSuccessCase(addr string, keep, skip bool) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 824 can skip`
+	switch {
+	case err != nil:
+		return err
+	case keep:
+		break
+	case skip:
+		conn.Close()
+
+		fallthrough
+	case err == nil:
+		fallthrough
+	default:
+		return nil
+	}
+
+	return conn.Close()
+}
+
+// The first success check cannot rule out a successful retry.
+func retryAfterSuccessReturn(addr, fallback string, stop bool) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 840 can skip`
+	if fallback != "" {
+		if err == nil {
+			return conn.Close()
+		}
+
+		conn, err = net.Dial("tcp", fallback)
+		if stop {
+			return err
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
