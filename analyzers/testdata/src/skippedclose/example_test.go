@@ -23,7 +23,7 @@ func size(reader io.Reader) int {
 // wrapped gets the methods of testing.T by embedding it.
 type wrapped struct{ *testing.T }
 
-// Flagged: the shape a review found, with the full test message.
+// TestDownload checks the full diagnostic when a read error leads to t.Fatalf before reader.Close.
 func TestDownload(t *testing.T) {
 	reader, err := download("key") // want `^reader is closed by a plain Close that the t\.Fatalf on line 35 can skip, which leaks it; add defer reader\.Close\(\) after the error check, or close it in t\.Cleanup$`
 	if err != nil {
@@ -44,7 +44,7 @@ func TestDownload(t *testing.T) {
 	}
 }
 
-// Flagged: Fatal, FailNow, and the three Skip methods end the test as well.
+// TestHaltingMethods checks that Fatal, FailNow, Skip, Skipf, and SkipNow can each skip Close.
 func TestHaltingMethods(t *testing.T) {
 	first, err := download("first") // want `the t\.Fatal on line 55 can skip`
 	if err != nil {
@@ -102,7 +102,7 @@ func TestHaltingMethods(t *testing.T) {
 	fifth.Close()
 }
 
-// Flagged: the embedded testing.T promotes Fatal to the type around it.
+// TestPromotedFatal checks that Fatal can skip Close when the suite embeds *testing.T.
 func TestPromotedFatal(t *testing.T) {
 	suite := wrapped{t}
 
@@ -118,7 +118,7 @@ func TestPromotedFatal(t *testing.T) {
 	reader.Close()
 }
 
-// Flagged: only the first path closes the reader, since the test ends there.
+// TestClosedBeforeFatal checks that only the verbose branch calls Fatal with the reader still open.
 func TestClosedBeforeFatal(t *testing.T) {
 	reader, err := download("key") // want `the t\.Fatal on line 134 can skip`
 	if err != nil {
@@ -137,7 +137,7 @@ func TestClosedBeforeFatal(t *testing.T) {
 	reader.Close()
 }
 
-// Flagged: the second check is about the read, though it reuses err.
+// TestRequireAfterRead checks that NoError can skip Close when the read reuses err and fails.
 func TestRequireAfterRead(t *testing.T) {
 	reader, err := download("key") // want `the require\.NoError on line 146 can skip`
 	require.NoError(t, err)
@@ -148,7 +148,7 @@ func TestRequireAfterRead(t *testing.T) {
 	reader.Close()
 }
 
-// Flagged: a method of Assertions ends the test too, and require.New does not.
+// TestRequireMethod checks that a failed Len assertion can skip reader.Close.
 func TestRequireMethod(t *testing.T) {
 	reader, err := download("key") // want `the checks\.Len on line 159 can skip`
 	require.NoError(t, err)
@@ -161,7 +161,7 @@ func TestRequireMethod(t *testing.T) {
 	reader.Close()
 }
 
-// Flagged: each check reads the open value, so it can fail while the value is open.
+// TestRequireReadsValue checks that Equal can skip Close whether it compares the reader or its size.
 func TestRequireReadsValue(t *testing.T) {
 	first, err := download("first") // want `the require\.Equal on line 168 can skip`
 	require.NoError(t, err)
@@ -176,7 +176,7 @@ func TestRequireReadsValue(t *testing.T) {
 	second.Close()
 }
 
-// Flagged: a dot import hides the package name, not the check.
+// TestDotImportedCheck verifies that the analyzer recognizes a dot-imported NoError after a read.
 func TestDotImportedCheck(t *testing.T) {
 	reader, err := download("key") // want `the NoError on line 185 can skip`
 	NoError(t, err)
@@ -187,7 +187,7 @@ func TestDotImportedCheck(t *testing.T) {
 	reader.Close()
 }
 
-// Not flagged: both checks only fail when nothing was opened.
+// TestRequireOpen checks that NoError and NotNil let a successful download reach reader.Close.
 func TestRequireOpen(t *testing.T) {
 	reader, err := download("key")
 	require.NoError(t, err)
@@ -196,7 +196,17 @@ func TestRequireOpen(t *testing.T) {
 	reader.Close()
 }
 
-// A failed write closes the connection before NoError can end the test.
+// TestRequireMethodOpen checks that a bound NoError can only stop the test when the download failed.
+func TestRequireMethodOpen(t *testing.T) {
+	checks := require.New(t)
+
+	reader, err := download("key")
+	checks.NoError(err)
+
+	reader.Close()
+}
+
+// TestRequireAfterWriteCleanup checks that the loop closes the connection on a write error before NoError can fail.
 func TestRequireAfterWriteCleanup(t *testing.T) {
 	conn, err := net.Dial("tcp", "127.0.0.1:80")
 	require.NoError(t, err)
@@ -214,7 +224,25 @@ func TestRequireAfterWriteCleanup(t *testing.T) {
 	conn.Close()
 }
 
-// Not flagged: each return only runs after a check that the open failed.
+// TestRequireMethodAfterWriteCleanup checks that NoErrorf only fails after the loop has closed the connection.
+func TestRequireMethodAfterWriteCleanup(t *testing.T) {
+	conn, err := net.Dial("tcp", "127.0.0.1:80")
+	require.NoError(t, err)
+
+	for _, chunk := range []string{"first", "second"} {
+		_, err = conn.Write([]byte(chunk))
+		if err != nil {
+			conn.Close()
+
+			break
+		}
+	}
+
+	require.New(t).NoErrorf(err, "write failed")
+	conn.Close()
+}
+
+// TestRequireError checks that each early return follows an assertion that the download failed.
 func TestRequireError(t *testing.T) {
 	first, err := download("first")
 	if testing.Short() {
@@ -237,7 +265,7 @@ func TestRequireError(t *testing.T) {
 	second.Close()
 }
 
-// Not flagged: require.New checks nothing.
+// TestRequireNew checks that require.New creates the assertion object without running a check.
 func TestRequireNew(t *testing.T) {
 	reader, err := download("key")
 	if err != nil {
@@ -250,7 +278,7 @@ func TestRequireNew(t *testing.T) {
 	checks.Len("body", 4)
 }
 
-// Not flagged: the Cleanup closes the reader.
+// TestCleanup checks that t.Cleanup closes the reader even if NoError stops the test after a read error.
 func TestCleanup(t *testing.T) {
 	reader, err := download("key")
 	require.NoError(t, err)
@@ -261,7 +289,7 @@ func TestCleanup(t *testing.T) {
 	require.NoError(t, reader.Close())
 }
 
-// Not flagged: a deferred SkipNow runs after the Close, and one behind go ends another goroutine.
+// TestDeferredSkip checks that neither a deferred SkipNow nor one in another goroutine skips listener.Close.
 func TestDeferredSkip(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -272,7 +300,7 @@ func TestDeferredSkip(t *testing.T) {
 	listener.Close()
 }
 
-// Not flagged: the Fatal ends the subtest, and this test goes on to the Close.
+// TestFatalInSubtest checks that the parent still reaches reader.Close when Fatal ends the subtest.
 func TestFatalInSubtest(t *testing.T) {
 	reader, err := download("key")
 	require.NoError(t, err)
@@ -286,9 +314,9 @@ func TestFatalInSubtest(t *testing.T) {
 	reader.Close()
 }
 
-// The final write can fail after every chunk in the loop succeeded.
+// TestRequireWriteErrorInMessage checks that NoError can skip Close when the loop error appears only in the message.
 func TestRequireWriteErrorInMessage(t *testing.T) {
-	conn, err := net.Dial("tcp", "127.0.0.1:80") // want `the require\.NoError on line 304 can skip`
+	conn, err := net.Dial("tcp", "127.0.0.1:80") // want `the require\.NoError on line 332 can skip`
 	require.NoError(t, err)
 
 	for _, chunk := range []string{"first", "second"} {
@@ -302,5 +330,23 @@ func TestRequireWriteErrorInMessage(t *testing.T) {
 
 	_, other := conn.Write([]byte("end"))
 	require.NoError(t, other, "previous write: %v", err)
+	conn.Close()
+}
+
+// TestRequireWriteBeforeFallback checks that a failed write can skip Close even though a successful retry returns early.
+func TestRequireWriteBeforeFallback(t *testing.T) {
+	conn, err := net.Dial("tcp", "127.0.0.1:80") // want `the require\.NoError on line 350 can skip`
+	if err == nil {
+		_, err = conn.Write([]byte("payload"))
+	} else {
+		conn, err = net.Dial("tcp", "127.0.0.1:81")
+		if err == nil {
+			conn.Close()
+
+			return
+		}
+	}
+
+	require.NoError(t, err, "connection %v", conn)
 	conn.Close()
 }

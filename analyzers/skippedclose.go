@@ -449,7 +449,8 @@ func (ov *openedValue) openStateAt(checked inspector.Cursor, failureOnly bool) (
 		}
 
 		if slices.ContainsFunc(write.Lhs, func(target ast.Expr) bool { return ov.isVar(target, ov.value) }) {
-			latest, held = ov.latestOpen(latest, use.Parent(), checked), true
+			next := ov.latestOpen(latest, use.Parent(), checked)
+			latest, held = next, held || next != latest
 
 			continue
 		}
@@ -469,26 +470,6 @@ func (ov *openedValue) latestOpen(previous, retry, later inspector.Cursor) inspe
 	}
 
 	return retry
-}
-
-// assignmentGuard includes the enclosing if when the assignment is its
-// initializer. A separate initializer could overwrite the assigned error.
-func assignmentGuard(write, later inspector.Cursor) (inspector.Cursor, *ast.IfStmt) {
-	guard, hasGuard := write.NextSibling()
-	if write.ParentEdgeKind() == edge.IfStmt_Init {
-		guard, hasGuard = write.Parent(), true
-	}
-
-	if !hasGuard || guard.Node().End() > later.Node().Pos() {
-		return inspector.Cursor{}, nil
-	}
-
-	branch, isIf := guard.Node().(*ast.IfStmt)
-	if !isIf || branch.Init != nil && branch.Init != write.Node() {
-		return inspector.Cursor{}, nil
-	}
-
-	return guard, branch
 }
 
 // closesOnError requires the write failure to reach Close before any
@@ -636,6 +617,26 @@ func (ov *openedValue) leavesBefore(block, later inspector.Cursor) bool {
 	default:
 		return false
 	}
+}
+
+// assignmentGuard includes the enclosing if when the assignment is its
+// initializer. A separate initializer could overwrite the assigned error.
+func assignmentGuard(write, later inspector.Cursor) (inspector.Cursor, *ast.IfStmt) {
+	guard, hasGuard := write.NextSibling()
+	if write.ParentEdgeKind() == edge.IfStmt_Init {
+		guard, hasGuard = write.Parent(), true
+	}
+
+	if !hasGuard || guard.Node().End() > later.Node().Pos() {
+		return inspector.Cursor{}, nil
+	}
+
+	branch, isIf := guard.Node().(*ast.IfStmt)
+	if !isIf || branch.Init != nil && branch.Init != write.Node() {
+		return inspector.Cursor{}, nil
+	}
+
+	return guard, branch
 }
 
 // jumpTarget returns the statement that a break or continue ends or repeats.

@@ -63,3 +63,13 @@ func (as *Assertions) Len(text string, want int) {
 		as.t.FailNow()
 	}
 }
+
+// NoError stops the bound test when err is non-nil.
+func (as *Assertions) NoError(err error, _ ...any) {
+	NoError(as.t, err)
+}
+
+// NoErrorf ignores the failure message because only err can end the test.
+func (as *Assertions) NoErrorf(err error, _ string, _ ...any) {
+	NoError(as.t, err)
+}
