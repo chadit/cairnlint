@@ -18,12 +18,12 @@ const errorsPkgPath = "errors"
 // Their presence in an `if err == nil` body marks it as an "expected an
 // error" assertion rather than a production happy-path branch.
 var testFailMethods = map[string]bool{ //nolint:gochecknoglobals // package-internal lookup table
-	"Fatal":   true,
-	"Fatalf":  true,
-	"FailNow": true,
-	errorName: true,
-	"Errorf":  true,
-	"Fail":    true,
+	fatalMethodName: true,
+	"Fatalf":        true,
+	"FailNow":       true,
+	errorName:       true,
+	"Errorf":        true,
+	"Fail":          true,
 }
 
 // redundantErrNilCheckAnalyzer returns an analyzer that flags a test-file

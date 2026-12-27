@@ -19,9 +19,9 @@ import (
 // end the test when they fail.
 const requirePkgPath = "github.com/stretchr/testify/require"
 
-// skippedCloseAnalyzer returns an analyzer that flags a value whose plain
-// Close an earlier return, break, continue, or test failure can skip. The
-// value then stays open, because no defer or other owner releases it.
+// skippedCloseAnalyzer returns an analyzer that flags values that may remain
+// open when a return, break, continue, or test failure skips a plain Close.
+// The analyzer can miss other cleanup or a transfer of ownership.
 func skippedCloseAnalyzer() *analysis.Analyzer {
 	return &analysis.Analyzer{
 		Name:     "skippedclose",
@@ -132,7 +132,7 @@ func (ov *openedValue) isStream(arg ast.Expr) bool {
 	failure := types.NewVar(token.NoPos, nil, "", errorType)
 	signature := types.NewSignatureType(nil, nil, nil, types.NewTuple(buffer), types.NewTuple(count, failure), false)
 
-	return slices.ContainsFunc([]string{"Read", writeMethodName}, func(name string) bool {
+	return slices.ContainsFunc([]string{readMethodName, writeMethodName}, func(name string) bool {
 		method := types.NewFunc(token.NoPos, nil, name, signature)
 
 		return types.Implements(ov.info.TypeOf(arg), types.NewInterfaceType([]*types.Func{method}, nil).Complete())
@@ -198,61 +198,11 @@ func (ov *openedValue) isExit(node, stmt inspector.Cursor) bool {
 	}
 }
 
-// jumpTarget returns the statement that a break or continue ends or repeats.
-// A goto or a fallthrough gets itself, so it never leaves anything.
-func jumpTarget(jump inspector.Cursor, branch *ast.BranchStmt) inspector.Cursor {
-	if branch.Tok != token.BREAK && branch.Tok != token.CONTINUE {
-		return jump
-	}
-
-	for cur := range jump.Enclosing() {
-		if isJumpTarget(cur.Node(), branch) {
-			return cur
-		}
-	}
-
-	return jump
-}
-
-// isJumpTarget matches a label by its name, since labels are unique in a
-// function. A continue passes through a switch or a select to the loop.
-func isJumpTarget(node ast.Node, branch *ast.BranchStmt) bool {
-	switch typed := node.(type) {
-	case *ast.LabeledStmt:
-		return branch.Label != nil && branch.Label.Name == typed.Label.Name
-	case *ast.ForStmt, *ast.RangeStmt:
-		return branch.Label == nil
-	case *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
-		return branch.Label == nil && branch.Tok == token.BREAK
-	default:
-		return false
-	}
-}
-
-// haltsTest resolves the callee instead of the receiver type, so a method
-// promoted from an embedded testing.T counts too.
-func haltsTest(call *ast.CallExpr, info *types.Info) bool {
-	callee := typeutil.Callee(info, call)
-
-	return callee != nil && callee.Pkg() != nil && callee.Pkg().Path() == testingPkgPath && haltingFailMethods[callee.Name()]
-}
-
-// requireCheck returns the name of the testify check that call runs, or ""
-// for any other call. require.New checks nothing.
-func requireCheck(call *ast.CallExpr, info *types.Info) string {
-	callee, isFunc := typeutil.Callee(info, call).(*types.Func)
-	if !isFunc || callee.Pkg() == nil || callee.Pkg().Path() != requirePkgPath || callee.Name() == newFunc {
-		return ""
-	}
-
-	return callee.Name()
-}
-
 // mayBeClosed reports whether a Close on the way to exit, or inside it, can
 // have closed the value.
 func (ov *openedValue) mayBeClosed(exit inspector.Cursor) bool {
 	for use := range ov.usesBefore(exit, ov.value) {
-		if isCloseReceiver(use) {
+		if isCloseReceiver(use) && !loopCanSkipClose(use, exit) {
 			return true
 		}
 	}
@@ -276,9 +226,10 @@ func (ov *openedValue) passedToReturnedCall(exit inspector.Cursor) bool {
 	return false
 }
 
-// followsOpenError reports whether exit only runs because the call that opens
-// the value failed. That is a testify check of its error, an exit in a branch
-// of stmt that tests it, or one below a statement that stops every success.
+// followsOpenError uses testify checks, enclosing branches, and earlier
+// statements to infer whether exit handles a failed open. It also suppresses
+// exits in an err == nil branch after a successful open because a test may
+// expect the open to fail.
 func (ov *openedValue) followsOpenError(exit, stmt inspector.Cursor) bool {
 	if call, isCall := exit.Node().(*ast.CallExpr); isCall && ov.requiresOpen(exit, call) {
 		return true
@@ -370,8 +321,9 @@ func (ov *openedValue) runsOnOpenError(arm inspector.Cursor) bool {
 	}
 }
 
-// casePicksError reports whether the switch around clause tests the assigned
-// error, clause itself does, or another case leaves only a failed open for it.
+// casePicksError reports whether the switch or clause tests the assigned
+// error or another case leaves only a failed open for it. A default is tried
+// last wherever it is written, but fallthrough skips the next case's tests.
 func (ov *openedValue) casePicksError(clause inspector.Cursor) bool {
 	block := clause.Parent()
 
@@ -381,39 +333,19 @@ func (ov *openedValue) casePicksError(clause inspector.Cursor) bool {
 		}
 	}
 
-	return slices.ContainsFunc(caseTests(clause), ov.testsOpenError) || ov.caseTakesSuccess(clause)
-}
+	tests := caseTests(clause)
 
-// caseTakesSuccess reports whether a case that is tried before clause takes
-// every successful open. A default is tried last wherever it is written.
-func (ov *openedValue) caseTakesSuccess(clause inspector.Cursor) bool {
-	isDefault := len(caseTests(clause)) == 0
-
-	for tried := range clause.Parent().Children() {
-		if tried == clause && !isDefault {
-			return false
+	for tried := range block.Children() {
+		if tried == clause && len(tests) != 0 {
+			break
 		}
 
 		if slices.ContainsFunc(caseTests(tried), ov.testsSuccess) {
-			return true
+			return !fallsThroughTo(tried, clause)
 		}
 	}
 
-	return false
-}
-
-// caseTests returns the expressions that pick clause, which its body follows
-// as siblings in the tree. A default has none.
-func caseTests(clause inspector.Cursor) []inspector.Cursor {
-	var tests []inspector.Cursor
-
-	for child := range clause.Children() {
-		if child.ParentEdgeKind() == edge.CaseClause_List {
-			tests = append(tests, child)
-		}
-	}
-
-	return tests
+	return slices.ContainsFunc(tests, ov.testsOpenError)
 }
 
 // testsOpenError reports whether checked tests the outcome of the assigned
@@ -442,34 +374,54 @@ func (ov *openedValue) errStillHeld(checked inspector.Cursor) bool {
 	held := true
 
 	for use := range ov.usesBefore(checked, ov.err) {
+		if use.ParentEdgeKind() != edge.AssignStmt_Lhs {
+			continue
+		}
+
 		write, isAssign := use.Parent().Node().(*ast.AssignStmt)
-		if isAssign && !ov.keepsErr(use, write) {
-			held = slices.ContainsFunc(write.Lhs, func(target ast.Expr) bool { return ov.isVar(target, ov.value) })
+		if isAssign {
+			held = slices.ContainsFunc(write.Lhs, func(target ast.Expr) bool { return ov.isVar(target, ov.value) }) ||
+				held && ov.keepsErr(use, write)
 		}
 	}
 
 	return held
 }
 
-// keepsErr reports whether err is still about the same call after assign,
-// where use is one of its operands. That holds when the right side at the
-// position of use reads err to wrap or copy it. One that also uses the value
-// can fail after a successful open. A single call on the right belongs to
-// every position.
+// keepsErr reports whether a successful open still leaves err nil. A direct
+// copy preserves nil. A wrapper can create an error from nil, so it only
+// counts when the assignment runs on failure alone.
 func (ov *openedValue) keepsErr(use inspector.Cursor, assign *ast.AssignStmt) bool {
 	source := assign.Rhs[min(use.ParentEdgeIndex(), len(assign.Rhs)-1)]
-
-	var readsErr bool
-
-	for cur := range use.Parent().Child(source).Preorder((*ast.Ident)(nil)) {
-		if ov.isVar(cur.Node(), ov.value) {
-			return false
-		}
-
-		readsErr = readsErr || ov.isVar(cur.Node(), ov.err)
+	if ov.isVar(ast.Unparen(source), ov.err) {
+		return true
 	}
 
-	return readsErr
+	for arm := range use.Enclosing() {
+		if arm.Contains(ov.assign) {
+			break
+		}
+
+		if branch, ok := arm.Parent().Node().(*ast.IfStmt); ok && ov.failureArm(arm, branch) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// failureArm recognizes either operand order of an error guard. The else
+// branch runs on failure when the condition checks for success.
+func (ov *openedValue) failureArm(arm inspector.Cursor, branch *ast.IfStmt) bool {
+	cond, ok := ast.Unparen(branch.Cond).(*ast.BinaryExpr)
+	if !ok {
+		return false
+	}
+
+	onFailure := branch.Body == arm.Node() && cond.Op == token.NEQ || branch.Else == arm.Node() && cond.Op == token.EQL
+
+	return onFailure && (ov.isVar(ast.Unparen(cond.X), ov.err) && ov.info.Types[cond.Y].IsNil() ||
+		ov.isVar(ast.Unparen(cond.Y), ov.err) && ov.info.Types[cond.X].IsNil())
 }
 
 // usesBefore yields the uses of obj after the assignment that may have run by
@@ -511,20 +463,6 @@ func (ov *openedValue) mayReach(earlier, later inspector.Cursor) bool {
 	return true
 }
 
-// inOtherArm reports whether arm and later are in two arms of one statement,
-// of which only one runs.
-func inOtherArm(arm, later inspector.Cursor) bool {
-	parent := arm.Parent()
-
-	kind := arm.ParentEdgeKind()
-	if kind == edge.IfStmt_Body {
-		return parent.Contains(later)
-	}
-
-	return (kind == edge.CaseClause_Body || kind == edge.CommClause_Body) &&
-		!parent.Contains(later) && parent.Parent().Contains(later)
-}
-
 // leavesBefore reports whether block ends in a statement that always leaves,
 // so later never runs after it. A break or continue has to leave the statement
 // that holds later.
@@ -548,10 +486,132 @@ func (ov *openedValue) leavesBefore(block, later inspector.Cursor) bool {
 	}
 }
 
+// jumpTarget returns the statement that a break or continue ends or repeats.
+// A goto or a fallthrough gets itself, so it never leaves anything.
+func jumpTarget(jump inspector.Cursor, branch *ast.BranchStmt) inspector.Cursor {
+	if branch.Tok != token.BREAK && branch.Tok != token.CONTINUE {
+		return jump
+	}
+
+	for cur := range jump.Enclosing() {
+		if isJumpTarget(cur.Node(), branch) {
+			return cur
+		}
+	}
+
+	return jump
+}
+
+// isJumpTarget matches a label by its name, since labels are unique in a
+// function. A continue passes through a switch or a select to the loop.
+func isJumpTarget(node ast.Node, branch *ast.BranchStmt) bool {
+	switch typed := node.(type) {
+	case *ast.LabeledStmt:
+		return branch.Label != nil && branch.Label.Name == typed.Label.Name
+	case *ast.ForStmt, *ast.RangeStmt:
+		return branch.Label == nil
+	case *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
+		return branch.Label == nil && branch.Tok == token.BREAK
+	default:
+		return false
+	}
+}
+
+// haltsTest resolves the callee instead of the receiver type, so a method
+// promoted from an embedded testing.T counts too.
+func haltsTest(call *ast.CallExpr, info *types.Info) bool {
+	callee := typeutil.Callee(info, call)
+
+	return callee != nil && callee.Pkg() != nil && callee.Pkg().Path() == testingPkgPath && haltingFailMethods[callee.Name()]
+}
+
+// requireCheck returns the name of the testify check that call runs, or ""
+// for any other call. require.New checks nothing.
+func requireCheck(call *ast.CallExpr, info *types.Info) string {
+	callee, isFunc := typeutil.Callee(info, call).(*types.Func)
+	if !isFunc || callee.Pkg() == nil || callee.Pkg().Path() != requirePkgPath || callee.Name() == newFunc {
+		return ""
+	}
+
+	return callee.Name()
+}
+
+// caseTests returns the expressions that pick clause, which its body follows
+// as siblings in the tree. A default has none.
+func caseTests(clause inspector.Cursor) []inspector.Cursor {
+	var tests []inspector.Cursor
+
+	for child := range clause.Children() {
+		if child.ParentEdgeKind() == edge.CaseClause_List {
+			tests = append(tests, child)
+		}
+	}
+
+	return tests
+}
+
+// loopCanSkipClose reports whether exit can follow a loop without a single
+// iteration. The initializer and first condition still run in that case.
+func loopCanSkipClose(use, exit inspector.Cursor) bool {
+	for cur := range use.Enclosing() {
+		if cur.Contains(exit) {
+			break
+		}
+
+		if cur.ParentEdgeKind() == edge.RangeStmt_Body || cur.ParentEdgeKind() == edge.ForStmt_Post {
+			return true
+		}
+
+		if loop, ok := cur.Parent().Node().(*ast.ForStmt); ok && loop.Body == cur.Node() && loop.Cond != nil {
+			return true
+		}
+	}
+
+	return false
+}
+
+// fallsThroughTo follows consecutive fallthroughs because each one skips
+// the next case's tests, even when that case is the default.
+func fallsThroughTo(clause, later inspector.Cursor) bool {
+	for next, ok := clause.NextSibling(); ok; next, ok = clause.NextSibling() {
+		last, hasLast := clause.LastChild()
+		if !hasLast {
+			return false
+		}
+
+		branch, isBranch := last.Node().(*ast.BranchStmt)
+		if !isBranch || branch.Tok != token.FALLTHROUGH {
+			return false
+		}
+
+		if next.Contains(later) {
+			return true
+		}
+
+		clause = next
+	}
+
+	return false
+}
+
+// inOtherArm reports whether arm and later are in two arms of one statement,
+// of which only one runs.
+func inOtherArm(arm, later inspector.Cursor) bool {
+	parent := arm.Parent()
+
+	kind := arm.ParentEdgeKind()
+	if kind == edge.IfStmt_Body {
+		return parent.Contains(later)
+	}
+
+	return (kind == edge.CaseClause_Body || kind == edge.CommClause_Body) &&
+		!parent.Contains(later) && parent.Parent().Contains(later) && !fallsThroughTo(parent, later)
+}
+
 // endsGoroutine reports whether call is a panic, a log.Fatal, or an os.Exit,
 // none of which returns to the statements after it.
 func endsGoroutine(call *ast.CallExpr, info *types.Info) bool {
-	if isBuiltinCall(call, info, "panic") {
+	if isBuiltinCall(call, info, builtinPanic) {
 		return true
 	}
 
@@ -560,5 +620,5 @@ func endsGoroutine(call *ast.CallExpr, info *types.Info) bool {
 		return false
 	}
 
-	return callee.FullName() == "os.Exit" || callee.Pkg().Path() == "log" && strings.HasPrefix(callee.Name(), "Fatal")
+	return callee.FullName() == "os.Exit" || callee.Pkg().Path() == "log" && strings.HasPrefix(callee.Name(), fatalMethodName)
 }

@@ -14,12 +14,12 @@ import (
 // haltingFailMethods are testing.TB methods that stop the test goroutine via
 // runtime.Goexit. Their presence means a missing error cannot fall through.
 var haltingFailMethods = map[string]bool{ //nolint:gochecknoglobals // package-internal lookup table
-	"Fatal":   true,
-	"Fatalf":  true,
-	"FailNow": true,
-	"SkipNow": true,
-	"Skip":    true,
-	"Skipf":   true,
+	fatalMethodName: true,
+	"Fatalf":        true,
+	"FailNow":       true,
+	"SkipNow":       true,
+	"Skip":          true,
+	"Skipf":         true,
 }
 
 // nonHaltingFailMethods are testing.TB methods that record a failure but let
@@ -242,7 +242,7 @@ func lastStmtTerminates(body *ast.BlockStmt) bool {
 
 		ident, isIdent := call.Fun.(*ast.Ident)
 
-		return isIdent && ident.Name == "panic"
+		return isIdent && ident.Name == builtinPanic
 	default:
 		return false
 	}

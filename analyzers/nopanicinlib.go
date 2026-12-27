@@ -52,7 +52,7 @@ func runNoPanicInLib(pass *analysis.Pass) (any, error) {
 		}
 
 		ident, isIdent := call.Fun.(*ast.Ident)
-		if !isIdent || ident.Name != "panic" || inProgramEntry(pass.Pkg, stack) {
+		if !isIdent || ident.Name != builtinPanic || inProgramEntry(pass.Pkg, stack) {
 			return true
 		}
 

@@ -503,14 +503,13 @@ func caseAboveSuccessCase(addr string, skip bool) error {
 
 // Flagged: the wrapped error is the one from the write.
 func wrappedReusedError(addr string) error {
-	conn, err := net.Dial("tcp", addr) // want `the return on line 515 can skip`
+	conn, err := net.Dial("tcp", addr) // want `the return on line 514 can skip`
 	if err != nil {
 		return err
 	}
 
 	_, err = conn.Write([]byte("ping"))
 	err = &net.OpError{Op: "write", Err: err}
-
 	if err != nil {
 		return err
 	}
@@ -520,7 +519,7 @@ func wrappedReusedError(addr string) error {
 
 // Flagged: the open error moves to dialErr, and err gets the one from the removal.
 func movedOpenError(addr string) error {
-	conn, err := net.Dial("tcp", addr) // want `the return on line 529 can skip`
+	conn, err := net.Dial("tcp", addr) // want `the return on line 528 can skip`
 
 	var dialErr error
 
@@ -534,7 +533,7 @@ func movedOpenError(addr string) error {
 
 // Flagged: the joined error can be the one from the Sync, which needs an open file.
 func joinedWithLaterError(path string) error {
-	f, err := os.Create(path) // want `the return on line 544 can skip`
+	f, err := os.Create(path) // want `the return on line 543 can skip`
 	if err != nil {
 		return err
 	}
@@ -545,4 +544,69 @@ func joinedWithLaterError(path string) error {
 	}
 
 	return f.Close()
+}
+
+// An empty slice skips the loop and its Close.
+func closedInLoop(addr string, chunks []string) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 565 can skip`
+	if err != nil {
+		return err
+	}
+
+	for _, chunk := range chunks {
+		if chunk == "" {
+			conn.Close()
+
+			break
+		}
+	}
+
+	if len(chunks) == 0 {
+		return errEmpty
+	}
+
+	return conn.Close()
+}
+
+// The new error is non-nil even when the dial succeeds.
+func wrappedOpenError(addr string) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 576 can skip`
+	err = &net.OpError{Op: "dial", Err: err}
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// A successful dial reaches the default through fallthrough.
+func fallthroughOnSuccess(addr string, skip bool) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 592 can skip`
+	switch {
+	case err != nil:
+		return err
+	case err == nil:
+		fallthrough
+	default:
+		if skip {
+			return errEmpty
+		}
+	}
+
+	return conn.Close()
+}
+
+// Both fallthroughs bypass the tests, including the final error check.
+func chainedFallthrough(addr string, skip bool) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 608 can skip`
+	switch {
+	case err == nil:
+		fallthrough
+	case skip:
+		fallthrough
+	case err != nil:
+		return err
+	}
+
+	return conn.Close()
 }

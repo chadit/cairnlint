@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -266,8 +267,8 @@ func closedInSameCase(addr string, mode int) error {
 	return conn.Close()
 }
 
-// Not flagged: the loop ends after its Close, and the return comes after the loop.
-func closedInLoop(addr string, chunks []string) error {
+// The return inside the loop only runs after the connection closes.
+func closeBeforeLoopReturn(addr string, chunks []string) error {
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
 		return err
@@ -277,12 +278,8 @@ func closedInLoop(addr string, chunks []string) error {
 		if chunk == "" {
 			conn.Close()
 
-			break
+			return errEmpty
 		}
-	}
-
-	if len(chunks) == 0 {
-		return errEmpty
 	}
 
 	return conn.Close()
@@ -754,10 +751,12 @@ func defaultBelowSuccessCase(addr string) error {
 	return conn.Close()
 }
 
-// Not flagged: the wrapped error is still the one from the open.
-func wrappedOpenError(addr string) error {
+// A failed dial can include the connection in the error message.
+func wrappedWithConn(addr string) error {
 	conn, err := net.Dial("tcp", addr)
-	err = &net.OpError{Op: "dial", Err: err}
+	if err != nil {
+		err = fmt.Errorf("dial %v: %w", conn, err)
+	}
 
 	if err != nil {
 		return err
@@ -812,6 +811,25 @@ func casesAroundSuccessCase(addr string, skip bool) error {
 		log.Print("connected")
 	case skip:
 		return errEmpty
+	}
+
+	return conn.Close()
+}
+
+// The only successful dial that reaches the default already ran Close.
+func closedBeforeFallthrough(addr string, keep bool) error {
+	conn, err := net.Dial("tcp", addr)
+	switch {
+	case err != nil:
+		return err
+	case keep:
+		break
+	case err == nil:
+		conn.Close()
+
+		fallthrough
+	default:
+		return nil
 	}
 
 	return conn.Close()

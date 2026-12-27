@@ -7,11 +7,14 @@ import (
 	"go.uber.org/goleak"
 )
 
-// TestMain verifies no goroutines leak across the test suite. It lowers the GC target because the
-// parallel analyzer tests each type-check a standard library closure from source, and at the
-// default target the uncollected garbage takes the race build to about 8 GiB.
+// suiteGCPercent sets the target for new allocations as a percentage of
+// the live heap after the last collection. At Go's default of 100, parallel
+// type checking takes the race build to about 8 GiB.
+const suiteGCPercent = 25
+
+// TestMain verifies no goroutines leak across the test suite.
 func TestMain(m *testing.M) {
-	debug.SetGCPercent(25)
+	debug.SetGCPercent(suiteGCPercent)
 
 	goleak.VerifyTestMain(m)
 }
