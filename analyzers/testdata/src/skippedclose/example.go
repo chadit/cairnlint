@@ -816,9 +816,41 @@ func breakBeforeWriteRetry(addr string, payload []byte, maxAttempts int) error {
 	return conn.Close()
 }
 
+// The last attempt can skip cleanup even when the retry shares the loop body with the write.
+func breakBeforeRetryWithoutElse(addr string, payload []byte, maxAttempts int) error {
+	conn, err := net.Dial("tcp", addr) // want `the return on line 845 can skip`
+	if err != nil {
+		return err
+	}
+
+	for attempt := range maxAttempts {
+		_, err = conn.Write(payload)
+		if err == nil {
+			return conn.Close()
+		}
+
+		if attempt == maxAttempts-1 {
+			break
+		}
+
+		conn.Close()
+
+		conn, err = net.Dial("tcp", addr)
+		if err != nil {
+			return err
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
 // A successful dial can reach the default with cleanup disabled.
 func conditionalCloseBeforeFallthrough(addr string, keep, done bool) error {
-	conn, err := net.Dial("tcp", addr) // want `the return on line 834 can skip`
+	conn, err := net.Dial("tcp", addr) // want `the return on line 866 can skip`
 	switch {
 	case err != nil:
 		return err
@@ -839,7 +871,7 @@ func conditionalCloseBeforeFallthrough(addr string, keep, done bool) error {
 
 // A successful dial can enter below the case that closes the connection.
 func closedAboveSuccessCase(addr string, keep, skip bool) error {
-	conn, err := net.Dial("tcp", addr) // want `the return on line 855 can skip`
+	conn, err := net.Dial("tcp", addr) // want `the return on line 887 can skip`
 	switch {
 	case err != nil:
 		return err
@@ -860,7 +892,7 @@ func closedAboveSuccessCase(addr string, keep, skip bool) error {
 
 // The first success check cannot rule out a successful retry.
 func retryAfterSuccessReturn(addr, fallback string, stop bool) error {
-	conn, err := net.Dial("tcp", addr) // want `the return on line 871 can skip`
+	conn, err := net.Dial("tcp", addr) // want `the return on line 903 can skip`
 	if fallback != "" {
 		if err == nil {
 			return conn.Close()
@@ -881,7 +913,7 @@ func retryAfterSuccessReturn(addr, fallback string, stop bool) error {
 
 // An earlier lookup can fail even when Create succeeds.
 func unrelatedLookupError(path string, lookupErr error) error {
-	f, err := os.Create(path) // want `the return on line 890 can skip`
+	f, err := os.Create(path) // want `the return on line 922 can skip`
 	if os.IsNotExist(lookupErr) {
 		err = lookupErr
 	}

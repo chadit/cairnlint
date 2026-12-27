@@ -580,13 +580,21 @@ func (ov *openedValue) comparesErr(expr ast.Expr, op token.Token) bool {
 		ov.isVar(ast.Unparen(cond.Y), ov.err) && ov.info.Types[cond.X].IsNil())
 }
 
+// commonScope bounds the scan to the smallest subtree that includes
+// both nodes, since either can sit in a nested block.
+func commonScope(earlier, later inspector.Cursor) inspector.Cursor {
+	scope := later
+	for !scope.Contains(earlier) {
+		scope = scope.Parent()
+	}
+
+	return scope
+}
+
 // usesBefore yields the uses of obj after the assignment that may have run by
 // the time later does.
 func (ov *openedValue) usesBefore(later inspector.Cursor, obj types.Object) iter.Seq[inspector.Cursor] {
-	scope := later
-	for !scope.Contains(ov.assign) {
-		scope = scope.Parent()
-	}
+	scope := commonScope(ov.assign, later)
 
 	return func(yield func(inspector.Cursor) bool) {
 		for use := range scope.Preorder((*ast.Ident)(nil)) {
@@ -643,17 +651,16 @@ func (ov *openedValue) leavesBefore(block, later inspector.Cursor) bool {
 }
 
 // remainingWrite keeps an unrelated error when the check can follow the
-// write without running the retry. Even if the first arm returns, a break
-// in the else block can leave the initializer's error in effect.
+// write without running the retry. A break can skip the retry even when
+// both assignments share a block.
 func (ov *openedValue) remainingWrite(write, retry, checked inspector.Cursor) inspector.Cursor {
-	if !write.Valid() {
+	if !write.Valid() || ov.jumpsPastRetry(write, retry, checked) {
 		return write
 	}
 
 	block := writeScope(retry, assignmentStatement(retry).Parent())
 	for block.ParentEdgeKind() == edge.IfStmt_Else &&
-		ov.leavesBefore(block.Parent().ChildAt(edge.IfStmt_Body, -1), checked) &&
-		!jumpsPastRetry(block.Parent(), retry, checked) {
+		ov.leavesBefore(block.Parent().ChildAt(edge.IfStmt_Body, -1), checked) {
 		block = block.Parent()
 	}
 
@@ -666,15 +673,33 @@ func (ov *openedValue) remainingWrite(write, retry, checked inspector.Cursor) in
 
 // jumpsPastRetry reports a break or continue that can skip the retry
 // without also skipping the later error check.
-func jumpsPastRetry(branch, retry, checked inspector.Cursor) bool {
-	for jump := range branch.Preorder((*ast.BranchStmt)(nil)) {
+func (ov *openedValue) jumpsPastRetry(write, retry, checked inspector.Cursor) bool {
+	scope := commonScope(write, retry)
+	for jump := range scope.Preorder((*ast.BranchStmt)(nil)) {
 		stmt, ok := jump.Node().(*ast.BranchStmt)
-		if !ok || stmt.Pos() >= retry.Node().Pos() {
+		if !ok || stmt.Pos() < write.Node().End() || stmt.Pos() >= retry.Node().Pos() {
 			continue
 		}
 
 		target := jumpTarget(jump, stmt)
-		if target.Contains(retry) && !target.Contains(checked) {
+		if target.Contains(retry) && !target.Contains(checked) && !ov.jumpOnSuccess(write, jump) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// jumpOnSuccess rules out a write error only when the guard tests err
+// after the write. An outer guard can still be testing the original dial.
+func (ov *openedValue) jumpOnSuccess(write, jump inspector.Cursor) bool {
+	for arm := range jump.Enclosing() {
+		if arm.Contains(write) {
+			break
+		}
+
+		branch, ok := arm.Parent().Node().(*ast.IfStmt)
+		if ok && branch.Body == arm.Node() && ov.comparesErr(branch.Cond, token.EQL) {
 			return true
 		}
 	}

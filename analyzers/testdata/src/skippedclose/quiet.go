@@ -1169,3 +1169,31 @@ func retryInElse(dir, name string) error {
 
 	return f.Close()
 }
+
+// A break after a successful write leaves err nil, so the final Close still runs.
+func breakOnWriteSuccess(addr string, payload []byte, maxAttempts int) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	for range maxAttempts {
+		_, err = conn.Write(payload)
+		if err == nil {
+			break
+		}
+
+		conn.Close()
+
+		conn, err = net.Dial("tcp", addr)
+		if err != nil {
+			return err
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
