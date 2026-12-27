@@ -1910,7 +1910,8 @@ quiet skippedclose/quiet.go:1139 skippedclose
 quiet skippedclose/quiet.go:1157 skippedclose
 quiet skippedclose/quiet.go:1175 skippedclose
 quiet skippedclose/quiet.go:1203 skippedclose
-quiet skippedclose/quiet.go:1239 skippedclose
+quiet skippedclose/quiet.go:1240 skippedclose
+quiet skippedclose/quiet.go:1275 skippedclose
 quiet skippedclose/example_test.go:192 skippedclose
 quiet skippedclose/example_test.go:203 skippedclose
 quiet skippedclose/example_test.go:211 skippedclose

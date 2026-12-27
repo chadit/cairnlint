@@ -467,12 +467,19 @@ func (ov *openedValue) openStateAt(checked inspector.Cursor, failureOnly bool) (
 // latestOpen keeps the earlier guard when only a failed retry can reach
 // later. An intervening assignment could make a later check test another error.
 func (ov *openedValue) latestOpen(previous, retry, later inspector.Cursor) inspector.Cursor {
-	guard, branch := assignmentGuard(retry, later)
-	if branch != nil && ov.comparesErr(branch.Cond, token.EQL) && ov.leavesBefore(guard.Child(branch.Body), later) {
+	if ov.leavesOnErrComparison(retry, later, token.EQL) {
 		return previous
 	}
 
 	return retry
+}
+
+// leavesOnErrComparison rules out one outcome of the assignment at later
+// because the guard immediately after the assignment exits on that outcome.
+func (ov *openedValue) leavesOnErrComparison(write, later inspector.Cursor, operator token.Token) bool {
+	guard, branch := assignmentGuard(write, later)
+
+	return branch != nil && ov.comparesErr(branch.Cond, operator) && ov.leavesBefore(guard.Child(branch.Body), later)
 }
 
 // closesOnError requires the write failure to reach Close before any
@@ -680,11 +687,12 @@ func (ov *openedValue) jumpsPastRetry(write, retry, checked inspector.Cursor) bo
 	return false
 }
 
-// jumpOnSuccess only trusts a guard after the last assignment to err that
-// can reach the jump. A payload write can fail after a successful header.
+// jumpOnSuccess can still trust a successful header check after a payload
+// write if a failed write exits before the jump.
 func (ov *openedValue) jumpOnSuccess(write, jump inspector.Cursor) bool {
 	for use := range ov.usesBefore(jump, ov.err) {
-		if use.ParentEdgeKind() == edge.AssignStmt_Lhs && use.Node().Pos() > write.Node().End() {
+		if use.ParentEdgeKind() == edge.AssignStmt_Lhs && use.Node().Pos() > write.Node().End() &&
+			!ov.leavesOnErrComparison(use.Parent(), jump, token.NEQ) {
 			write = use.Parent()
 		}
 	}

@@ -1234,6 +1234,42 @@ func breakOnReadyReply(addr string, maxAttempts int) error {
 	return conn.Close()
 }
 
+// breakAfterCheckedPayload reaches the break only on success because a failed
+// payload write closes the connection and returns.
+func breakAfterCheckedPayload(addr string, payload []byte, maxAttempts int) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	for range maxAttempts {
+		_, err = conn.Write([]byte("header"))
+		if err == nil {
+			_, err = conn.Write(payload)
+			if err != nil {
+				conn.Close()
+
+				return err
+			}
+
+			break
+		}
+
+		conn.Close()
+
+		conn, err = net.Dial("tcp", addr)
+		if err != nil {
+			return err
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
 // breakBeforeWrite keeps err nil because each failed dial returns before the next attempt.
 func breakBeforeWrite(addr string, stop bool, maxAttempts int) error {
 	conn, err := net.Dial("tcp", addr)

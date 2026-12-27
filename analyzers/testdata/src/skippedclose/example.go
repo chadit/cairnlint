@@ -919,7 +919,7 @@ func breakAfterSuccessfulDial(addr string, payload []byte, maxAttempts int) erro
 				return conn.Close()
 			}
 
-			if attempt == maxAttempts-1 {
+			if attempt == maxAttempts-1 && os.IsTimeout(err) {
 				break
 			}
 
