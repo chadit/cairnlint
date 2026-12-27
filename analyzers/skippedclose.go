@@ -533,7 +533,7 @@ func (ov *openedValue) failureArm(arm inspector.Cursor, branch *ast.IfStmt) bool
 func (ov *openedValue) requiresFailure(cond ast.Expr) bool {
 	cond = ast.Unparen(cond)
 	if call, ok := cond.(*ast.CallExpr); ok {
-		return errorsCallMatches(call, ov.info, ov.err)
+		return errorsCallMatches(call, ov.info, ov.err) || ov.osCheckMatches(call)
 	}
 
 	expr, ok := cond.(*ast.BinaryExpr)
@@ -550,6 +550,26 @@ func (ov *openedValue) requiresFailure(cond ast.Expr) bool {
 	}
 
 	return ov.comparesErr(cond, token.NEQ)
+}
+
+// osCheckMatches requires the open's own error because a failed operation
+// on another file says nothing about whether this one opened.
+func (ov *openedValue) osCheckMatches(call *ast.CallExpr) bool {
+	if len(call.Args) != 1 || !ov.isVar(ast.Unparen(call.Args[0]), ov.err) {
+		return false
+	}
+
+	callee := typeutil.StaticCallee(ov.info, call)
+	if callee == nil {
+		return false
+	}
+
+	switch callee.FullName() {
+	case "os.IsExist", "os.IsNotExist", "os.IsPermission", "os.IsTimeout":
+		return true
+	default:
+		return false
+	}
 }
 
 // comparesErr accepts either operand order and ignores a shadowed error.
@@ -625,7 +645,7 @@ func (ov *openedValue) leavesBefore(block, later inspector.Cursor) bool {
 // remainingWrite keeps an unrelated error when the check can follow the
 // write without running the retry, as in opposite arms of an if.
 func remainingWrite(write, retry, checked inspector.Cursor) inspector.Cursor {
-	block := assignmentStatement(retry).Parent()
+	block := writeScope(retry, assignmentStatement(retry).Parent())
 	if write.Valid() && (block.Contains(write) || block.Contains(checked)) {
 		return inspector.Cursor{}
 	}

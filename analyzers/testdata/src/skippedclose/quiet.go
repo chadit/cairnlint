@@ -1048,7 +1048,7 @@ const parentDirMode = 0o750
 // createdAfterMkdir reaches the final error check with the result of whichever Create ran last.
 func createdAfterMkdir(dir, path string) error {
 	f, err := os.Create(path)
-	if os.IsNotExist(err) {
+	if f == nil {
 		if err = os.MkdirAll(dir, parentDirMode); err != nil {
 			return err
 		}
@@ -1063,10 +1063,26 @@ func createdAfterMkdir(dir, path string) error {
 	return f.Close()
 }
 
+// createdAfterSuccessfulMkdir can return a directory error only when the first Create failed.
+func createdAfterSuccessfulMkdir(dir, path string) error {
+	f, err := os.Create(path)
+	if os.IsNotExist(err) {
+		if err = os.MkdirAll(dir, parentDirMode); err == nil {
+			f, err = os.Create(path)
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return f.Close()
+}
+
 // closedOnRetrySuccess reaches the final error check after a retry only when that retry failed.
 func closedOnRetrySuccess(dir, path string) error {
 	f, err := os.Create(path)
-	if os.IsNotExist(err) {
+	if f == nil {
 		if err = os.MkdirAll(dir, parentDirMode); err != nil {
 			return err
 		}
@@ -1087,7 +1103,7 @@ func closedOnRetrySuccess(dir, path string) error {
 // createWithFallback checks the fallback error inside the branch, so the retry always precedes that check.
 func createWithFallback(dir, path, fallback string) error {
 	f, err := os.Create(path)
-	if os.IsNotExist(err) {
+	if f == nil {
 		err = os.MkdirAll(dir, parentDirMode)
 		if err != nil {
 			return err
@@ -1099,6 +1115,20 @@ func createWithFallback(dir, path, fallback string) error {
 		if err != nil {
 			return err
 		}
+	}
+
+	return f.Close()
+}
+
+// wrappedFileErrors leaves err nil on success because none of the os checks match nil.
+func wrappedFileErrors(path string) error {
+	f, err := os.Create(path)
+	if os.IsExist(err) || os.IsPermission(err) || os.IsTimeout(err) {
+		err = fmt.Errorf("creating %s: %w", path, err)
+	}
+
+	if err != nil {
+		return err
 	}
 
 	return f.Close()

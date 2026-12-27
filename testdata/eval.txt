@@ -1369,6 +1369,7 @@ flag skippedclose/example.go:764 skippedclose
 flag skippedclose/example.go:790 skippedclose
 flag skippedclose/example.go:811 skippedclose
 flag skippedclose/example.go:832 skippedclose
+flag skippedclose/example.go:853 skippedclose
 flag skippedclose/example.go:98 skippedclose
 flag skippedclose/example_test.go:10 nodotimport
 flag skippedclose/example_test.go:109 skippedclose
@@ -1384,6 +1385,10 @@ flag skippedclose/example_test.go:338 skippedclose
 flag skippedclose/example_test.go:341 noelse
 flag skippedclose/example_test.go:356 skippedclose
 flag skippedclose/example_test.go:359 noelse
+flag skippedclose/example_test.go:369 skippedclose
+flag skippedclose/example_test.go:372 noelse
+flag skippedclose/example_test.go:384 skippedclose
+flag skippedclose/example_test.go:387 noelse
 flag skippedclose/example_test.go:49 skippedclose
 flag skippedclose/example_test.go:60 skippedclose
 flag skippedclose/example_test.go:71 skippedclose
@@ -1889,7 +1894,9 @@ quiet skippedclose/quiet.go:1003 skippedclose
 quiet skippedclose/quiet.go:1027 skippedclose
 quiet skippedclose/quiet.go:1050 skippedclose
 quiet skippedclose/quiet.go:1068 skippedclose
-quiet skippedclose/quiet.go:1089 skippedclose
+quiet skippedclose/quiet.go:1084 skippedclose
+quiet skippedclose/quiet.go:1105 skippedclose
+quiet skippedclose/quiet.go:1125 skippedclose
 quiet skippedclose/example_test.go:192 skippedclose
 quiet skippedclose/example_test.go:203 skippedclose
 quiet skippedclose/example_test.go:211 skippedclose

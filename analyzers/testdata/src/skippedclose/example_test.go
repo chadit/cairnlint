@@ -363,3 +363,31 @@ func TestRequireWriteOrFallback(t *testing.T) {
 	require.NoError(t, err)
 	conn.Close()
 }
+
+// TestRequireWriteAfterFallbackReturn checks that only the fallback connection gets closed early.
+func TestRequireWriteAfterFallbackReturn(t *testing.T) {
+	conn, err := net.Dial("tcp", "127.0.0.1:80") // want `the require\.NoError on line 378 can skip`
+	if err == nil {
+		_, err = conn.Write([]byte("payload"))
+	} else if conn, err = net.Dial("tcp", "127.0.0.1:81"); err == nil {
+		conn.Close()
+
+		return
+	}
+
+	require.NoError(t, err)
+	conn.Close()
+}
+
+// TestRequireWriteOrFallbackFatal checks that a failed write can reach NoError without a second dial.
+func TestRequireWriteOrFallbackFatal(t *testing.T) {
+	conn, err := net.Dial("tcp", "127.0.0.1:80") // want `the require\.NoError on line 391 can skip`
+	if err == nil {
+		_, err = conn.Write([]byte("payload"))
+	} else if conn, err = net.Dial("tcp", "127.0.0.1:81"); err != nil {
+		t.Fatal(err)
+	}
+
+	require.NoError(t, err)
+	conn.Close()
+}

@@ -847,3 +847,17 @@ func retryAfterSuccessReturn(addr, fallback string, stop bool) error {
 
 	return conn.Close()
 }
+
+// An earlier lookup can fail even when Create succeeds.
+func unrelatedLookupError(path string, lookupErr error) error {
+	f, err := os.Create(path) // want `the return on line 859 can skip`
+	if os.IsNotExist(lookupErr) {
+		err = lookupErr
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return f.Close()
+}
