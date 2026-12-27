@@ -14,6 +14,10 @@ import (
 	"golang.org/x/tools/go/types/typeutil"
 )
 
+// osOpenFunc is the full name go/types gives os.Open. skippedclose leaves
+// that call to opennodefer, so both analyzers match it.
+const osOpenFunc = "os.Open"
+
 // openNoDeferAnalyzer returns an analyzer that flags an os.Open call when
 // an unconditional plain Close follows intervening work and no defer or
 // other owner releases the file. A return or panic during that work can
@@ -22,80 +26,44 @@ func openNoDeferAnalyzer() *analysis.Analyzer {
 	return &analysis.Analyzer{
 		Name:     "opennodefer",
 		Doc:      "flags a file opened with os.Open and closed by a plain Close; a return or panic before the Close leaks a file that defer would release",
-		Run:      runOpenNoDefer,
+		Run:      runOnOpened(checkOpenNoDefer),
 		Requires: []*analysis.Analyzer{inspect.Analyzer},
 	}
 }
 
-// runOpenNoDefer starts from the assignment, because the variable it sets is
-// the one whose Close the rest of the statement list has to defer. A bare
-// return can hand a named result to the caller without naming the file.
-func runOpenNoDefer(pass *analysis.Pass) (any, error) {
-	insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
-	if !castOK {
-		return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
+// checkOpenNoDefer reports the assignment, because the defer that fixes it
+// goes right after the error check there.
+func checkOpenNoDefer(pass *analysis.Pass, opened *openedValue) {
+	callee := typeutil.StaticCallee(pass.TypesInfo, opened.call)
+	if callee == nil || callee.FullName() != osOpenFunc || !opened.closedWithoutDefer() {
+		return
 	}
 
-	nodeFilter := []ast.Node{
-		(*ast.AssignStmt)(nil),
-	}
-
-	insp.WithStack(nodeFilter, func(node ast.Node, push bool, stack []ast.Node) bool {
-		if !push {
-			return true
-		}
-
-		assign, isAssign := node.(*ast.AssignStmt)
-		if !isAssign || len(assign.Lhs) != 2 || len(assign.Rhs) != 1 {
-			return true
-		}
-
-		call, isCall := assign.Rhs[0].(*ast.CallExpr)
-		if !isCall {
-			return true
-		}
-
-		callee := typeutil.StaticCallee(pass.TypesInfo, call)
-		if callee == nil || callee.FullName() != "os.Open" {
-			return true
-		}
-
-		fileIdent, isIdent := assign.Lhs[0].(*ast.Ident)
-		if !isIdent {
-			return true
-		}
-
-		file := pass.TypesInfo.ObjectOf(fileIdent)
-		if fileVar, isVar := file.(*types.Var); isVar && fileVar.Kind() == types.ResultVar {
-			return true
-		}
-
-		cursor, found := insp.Root().FindNode(assign)
-		if !found {
-			return true
-		}
-
-		opened := &openedFile{info: pass.TypesInfo, file: file, assign: cursor}
-		if errIdent, isErrIdent := assign.Lhs[1].(*ast.Ident); isErrIdent {
-			opened.err = pass.TypesInfo.ObjectOf(errIdent)
-		}
-
-		if !opened.closedWithoutDefer() {
-			return true
-		}
-
-		name := file.Name()
-		pass.Reportf(node.Pos(), "%s is opened with os.Open and closed without defer, so a return or panic before the Close leaks it; %s",
-			name, deferAdvice(name, isInsideLoop(stack), isTestFile(pass, node)))
-
-		return true
-	})
-
-	return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
+	name := opened.value.Name()
+	pass.Reportf(opened.assign.Node().Pos(), "%s is opened with os.Open and closed without defer, so a return or panic before the Close leaks it; %s",
+		name, deferAdvice(name, opened.inLoop(), isTestFile(pass, opened.call)))
 }
 
-// deferAdvice names the fix that fits where the open sits. In a loop a defer
-// or a t.Cleanup would hold every file until the function or test ends.
+// runOnOpened returns the Run function of an analyzer that looks at one
+// assignment at a time. The variable it sets is the one whose Close the rest
+// of the statement list has to protect.
+func runOnOpened(check func(*analysis.Pass, *openedValue)) func(*analysis.Pass) (any, error) {
+	return func(pass *analysis.Pass) (any, error) {
+		insp, castOK := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
+		if !castOK {
+			return nil, nil
+		}
+
+		for opened := range openedValues(insp, pass.TypesInfo) {
+			check(pass, opened)
+		}
+
+		return nil, nil
+	}
+}
+
+// deferAdvice names the fix that fits where the value is opened. In a loop a
+// defer or a t.Cleanup would hold every value until the function or test ends.
 func deferAdvice(name string, inLoop, inTest bool) string {
 	advice := "add defer " + name + ".Close() after the error check"
 
@@ -109,69 +77,136 @@ func deferAdvice(name string, inLoop, inTest bool) string {
 	}
 }
 
-// openedFile is one os.Open assignment and the variables it sets. A blank or a
-// field in the error's place leaves err without an object to follow.
-type openedFile struct {
+// openedValue is one assignment of a call's value and error, and the
+// variables it sets. A blank or a field in the error's place leaves err
+// without an object to follow.
+type openedValue struct {
 	info   *types.Info
-	file   types.Object
+	call   *ast.CallExpr
+	value  types.Object
 	err    types.Object
 	assign inspector.Cursor
 }
 
-// closedWithoutDefer reports whether the statements after the open hold a
-// plain Close that runs whenever execution reaches its statement, with no
-// deferred Close and no other owner. A Close immediately after the error
-// check needs no defer because there is no intervening work.
-func (of *openedFile) closedWithoutDefer() bool {
-	var closed bool
+// openedValues yields every assignment that sets a variable and one other
+// operand from a single call. It leaves out a named result, because a bare
+// return can hand that to the caller without naming the value.
+func openedValues(insp *inspector.Inspector, info *types.Info) iter.Seq[*openedValue] {
+	return func(yield func(*openedValue) bool) {
+		for cur := range insp.Root().Preorder((*ast.AssignStmt)(nil)) {
+			assign, isAssign := cur.Node().(*ast.AssignStmt)
+			if !isAssign || len(assign.Lhs) != 2 || len(assign.Rhs) != 1 {
+				continue
+			}
 
-	stmts, onlyChecked := of.stmtsAfter()
+			call, isCall := assign.Rhs[0].(*ast.CallExpr)
+			value, hasValue := identObject(assign.Lhs[0], info)
 
-	for _, stmt := range stmts {
-		closeCall, reassigned, released := of.scanStmt(stmt)
+			if !isCall || !hasValue {
+				continue
+			}
+
+			if valueVar, isVar := value.(*types.Var); isVar && valueVar.Kind() == types.ResultVar {
+				continue
+			}
+
+			opened := &openedValue{info: info, call: call, value: value, assign: cur}
+			opened.err, _ = identObject(assign.Lhs[1], info)
+
+			if !yield(opened) {
+				return
+			}
+		}
+	}
+}
+
+// inLoop reports whether the assignment is in a loop within the same function.
+// Each invocation of a function literal has its own defer scope.
+func (ov *openedValue) inLoop() bool {
+	var stack []ast.Node
+	for cur := range ov.assign.Enclosing() {
+		stack = append(stack, cur.Node())
+	}
+
+	slices.Reverse(stack)
+
+	return isInsideLoop(stack)
+}
+
+// closedWithoutDefer reports whether the statements after the assignment
+// leave the Close to a plain call. A Close immediately after the error check
+// needs no defer because there is no intervening work.
+func (ov *openedValue) closedWithoutDefer() bool {
+	stmts, onlyChecked := ov.stmtsAfter()
+
+	before, closeCall := ov.plainClose(stmts)
+	if !closeCall.Valid() {
+		return false
+	}
+
+	for _, stmt := range stmts[:before] {
+		onlyChecked = onlyChecked && ov.checksErr(stmt)
+	}
+
+	return !onlyChecked || !ov.firstUseIn(stmts[before], closeCall)
+}
+
+// plainClose returns the first Close in stmts that runs whenever execution
+// reaches its statement, and how many statements come before that one. The
+// Close is invalid when there is none, or when a defer or another owner may
+// release the value.
+func (ov *openedValue) plainClose(stmts []inspector.Cursor) (int, inspector.Cursor) {
+	var (
+		before int
+		first  inspector.Cursor
+	)
+
+	for idx, stmt := range stmts {
+		closeCall, reassigned, released := ov.scanStmt(stmt)
 		if released {
-			return false
+			return 0, inspector.Cursor{}
 		}
 
-		if closeCall.Valid() && onlyChecked && of.firstUseIn(stmt, closeCall) {
-			return false
+		if !first.Valid() {
+			before, first = idx, closeCall
 		}
-
-		closed = closed || closeCall.Valid()
-		onlyChecked = onlyChecked && of.checksErr(stmt)
 
 		if reassigned || leavesList(stmt) {
 			break
 		}
 	}
 
-	return closed && !of.capturedBefore()
+	if !first.Valid() || ov.capturedBefore() {
+		return 0, inspector.Cursor{}
+	}
+
+	return before, first
 }
 
-// stmtsAfter returns the statements after the open and whether only a
-// failure check could have intervened. An open in an if initializer can
-// reach the success body directly or pass a guard before the next statement.
-func (of *openedFile) stmtsAfter() ([]inspector.Cursor, bool) {
-	stmt := of.assign
+// stmtsAfter returns the statements after the assignment and whether only a
+// failure check could have intervened. An if with the assignment in its init
+// can run its body on success or be a guard before the next statement.
+func (ov *openedValue) stmtsAfter() ([]inspector.Cursor, bool) {
+	stmt := ov.assign
 	onlyChecked := true
 
 	if branch, ok := stmt.Parent().Node().(*ast.IfStmt); ok && branch.Init == stmt.Node() {
 		stmt = stmt.Parent()
 
-		if obj, ok := errEqNilObject(ast.Unparen(branch.Cond), of.info); ok && obj == of.err {
+		if ov.testsSuccess(stmt.Child(branch.Cond)) {
 			return slices.Collect(stmt.ChildAt(edge.IfStmt_Body, -1).Children()), true
 		}
 
-		_, _, released := of.scanStmt(stmt.Child(branch.Body))
+		_, _, released := ov.scanStmt(stmt.Child(branch.Body))
 		if !released && branch.Else != nil {
-			_, _, released = of.scanStmt(stmt.Child(branch.Else))
+			_, _, released = ov.scanStmt(stmt.Child(branch.Else))
 		}
 
 		if released {
 			return nil, false
 		}
 
-		onlyChecked = of.checksErr(stmt)
+		onlyChecked = ov.checksErr(stmt)
 	}
 
 	if stmt.ParentEdgeKind() == edge.LabeledStmt_Stmt {
@@ -190,12 +225,12 @@ func (of *openedFile) stmtsAfter() ([]inspector.Cursor, bool) {
 	return stmts, onlyChecked
 }
 
-// usesIn compares go/types objects so the analyzer ignores calls to Close
-// on a variable that shadows the one assigned by Open.
-func (of *openedFile) usesIn(root inspector.Cursor) iter.Seq[inspector.Cursor] {
+// usesIn compares go/types objects so an analyzer ignores calls to Close on
+// a variable that shadows the assigned one.
+func (ov *openedValue) usesIn(root inspector.Cursor) iter.Seq[inspector.Cursor] {
 	return func(yield func(inspector.Cursor) bool) {
 		for cur := range root.Preorder((*ast.Ident)(nil)) {
-			if of.isVar(cur.Node(), of.file) && !yield(cur) {
+			if ov.isVar(cur.Node(), ov.value) && !yield(cur) {
 				return
 			}
 		}
@@ -204,23 +239,23 @@ func (of *openedFile) usesIn(root inspector.Cursor) iter.Seq[inspector.Cursor] {
 
 // isVar reports whether node is a use of obj. A declaration has no use entry,
 // so without the nil check it would match an error that has no object.
-func (of *openedFile) isVar(node ast.Node, obj types.Object) bool {
+func (ov *openedValue) isVar(node ast.Node, obj types.Object) bool {
 	ident, isIdent := node.(*ast.Ident)
 
-	return isIdent && obj != nil && of.info.Uses[ident] == obj
+	return isIdent && obj != nil && ov.info.Uses[ident] == obj
 }
 
 // scanStmt returns the first unconditional Close, whether the variable gets
 // replaced unconditionally, and whether another owner or a defer releases it.
-// The right side of a write still sees the old file. A conditional write
+// The right side of a write still sees the old value. A conditional write
 // hides it only for the rest of that branch.
-func (of *openedFile) scanStmt(stmt inspector.Cursor) (inspector.Cursor, bool, bool) {
+func (ov *openedValue) scanStmt(stmt inspector.Cursor) (inspector.Cursor, bool, bool) {
 	var (
 		closeCall, write, scope inspector.Cursor
 		reassigned              bool
 	)
 
-	for use := range of.usesIn(stmt) {
+	for use := range ov.usesIn(stmt) {
 		if scope.Valid() && scope.Contains(use) && !write.Contains(use) {
 			continue
 		}
@@ -233,7 +268,7 @@ func (of *openedFile) scanStmt(stmt inspector.Cursor) (inspector.Cursor, bool, b
 			continue
 		}
 
-		if of.deferred(use) || of.handedOver(use) {
+		if ov.deferred(use) || ov.handedOver(use) {
 			return inspector.Cursor{}, false, true
 		}
 
@@ -247,19 +282,19 @@ func (of *openedFile) scanStmt(stmt inspector.Cursor) (inspector.Cursor, bool, b
 }
 
 // firstUseIn excludes work before the Close, even when that work never
-// touches the file. An enclosing call runs after its arguments.
-func (of *openedFile) firstUseIn(stmt, closeCall inspector.Cursor) bool {
+// touches the value. An enclosing call runs after its arguments.
+func (ov *openedValue) firstUseIn(stmt, closeCall inspector.Cursor) bool {
 	for cur := range stmt.Preorder((*ast.CallExpr)(nil), (*ast.Ident)(nil)) {
 		if cur == closeCall {
 			return true
 		}
 
 		if call, ok := cur.Node().(*ast.CallExpr); ok && !cur.Contains(closeCall) &&
-			!of.info.Types[call.Fun].IsType() && !of.inOtherLiteral(cur) {
+			!ov.info.Types[call.Fun].IsType() && !ov.inOtherLiteral(cur) {
 			return false
 		}
 
-		if cur.ParentEdgeKind() != edge.AssignStmt_Lhs && of.isVar(cur.Node(), of.file) {
+		if cur.ParentEdgeKind() != edge.AssignStmt_Lhs && ov.isVar(cur.Node(), ov.value) {
 			return false
 		}
 	}
@@ -267,81 +302,81 @@ func (of *openedFile) firstUseIn(stmt, closeCall inspector.Cursor) bool {
 	return false
 }
 
-// checksErr accepts a failure guard or an assertion on the open error.
+// checksErr accepts a failure guard or an assertion on the assigned error.
 // A different initializer may replace the error, and an else can run on success.
-func (of *openedFile) checksErr(stmt inspector.Cursor) bool {
+func (ov *openedValue) checksErr(stmt inspector.Cursor) bool {
 	switch node := stmt.Node().(type) {
 	case *ast.IfStmt:
-		if node.Init != nil && node.Init != of.assign.Node() || node.Else != nil {
+		if node.Init != nil && node.Init != ov.assign.Node() || node.Else != nil {
 			return false
 		}
 
-		for range of.usesIn(stmt.Child(node.Body)) {
+		for range ov.usesIn(stmt.Child(node.Body)) {
 			return false
 		}
 
-		return of.checksOpenError(stmt.Child(node.Cond))
+		return ov.checksOpenError(stmt.Child(node.Cond))
 	case *ast.ExprStmt:
-		return of.checksOpenError(stmt.Child(node.X))
+		return ov.checksOpenError(stmt.Child(node.X))
 	default:
 		return false
 	}
 }
 
 // checksOpenError requires each side of || to check the error or a nil
-// file because an independent condition can skip the Close on success.
-func (of *openedFile) checksOpenError(checked inspector.Cursor) bool {
+// value because an independent condition can skip the Close on success.
+func (ov *openedValue) checksOpenError(checked inspector.Cursor) bool {
 	checked = checked.Unparen()
 	if binary, ok := checked.Node().(*ast.BinaryExpr); ok {
 		if binary.Op == token.LOR {
-			return of.checksOpenError(checked.Child(binary.X)) && of.checksOpenError(checked.Child(binary.Y))
+			return ov.checksOpenError(checked.Child(binary.X)) && ov.checksOpenError(checked.Child(binary.Y))
 		}
 
-		if obj, matched := errEqNilObject(binary, of.info); matched {
-			return obj == of.file
+		if obj, matched := errEqNilObject(binary, ov.info); matched {
+			return obj == ov.value
 		}
 	}
 
 	var checksError bool
 
 	for cur := range checked.Preorder((*ast.Ident)(nil)) {
-		if of.isVar(cur.Node(), of.file) {
+		if ov.isVar(cur.Node(), ov.value) {
 			return false
 		}
 
-		checksError = checksError || of.isVar(cur.Node(), of.err)
+		checksError = checksError || ov.isVar(cur.Node(), ov.err)
 	}
 
 	return checksError
 }
 
 // deferred reports whether a defer statement or a testing Cleanup call closes
-// the file or passes it to a helper. Nested calls run immediately, but a
-// helper can return the function that closes the file later.
-func (of *openedFile) deferred(use inspector.Cursor) bool {
-	if !isCloseReceiver(use) && of.destination(use) != calleeBorrows {
+// the value or passes it to a helper. Nested calls run immediately, but a
+// helper can return the function that closes the value later.
+func (ov *openedValue) deferred(use inspector.Cursor) bool {
+	if !isCloseReceiver(use) && ov.destination(use) != calleeBorrows {
 		return false
 	}
 
 	for cur := range use.Enclosing((*ast.CallExpr)(nil)) {
-		if cur.Contains(of.assign) {
+		if cur.Contains(ov.assign) {
 			return false
 		}
 
 		call, isCall := cur.Node().(*ast.CallExpr)
-		if !isCall || of.info.Types[call.Fun].IsType() {
+		if !isCall || ov.info.Types[call.Fun].IsType() {
 			continue
 		}
 
-		if cur.ParentEdgeKind() == edge.DeferStmt_Call || isTestingCleanupCall(call, of.info) {
+		if cur.ParentEdgeKind() == edge.DeferStmt_Call || isTestingCleanupCall(call, ov.info) {
 			return true
 		}
 
-		if !of.inOtherLiteral(use) {
+		if !ov.inOtherLiteral(use) {
 			outer := cur.UnparenEnclosing().Parent()
 			parent, ok := outer.Node().(*ast.CallExpr)
 
-			return ok && (isTestingCleanupCall(parent, of.info) ||
+			return ok && (isTestingCleanupCall(parent, ov.info) ||
 				ast.Unparen(parent.Fun) == call && outer.ParentEdgeKind() == edge.DeferStmt_Call)
 		}
 	}
@@ -349,10 +384,10 @@ func (of *openedFile) deferred(use inspector.Cursor) bool {
 	return false
 }
 
-// handedOver reports whether use gives the file, its Close method, or a
+// handedOver reports whether use gives the value, its Close method, or a
 // function literal that closes it to something that may own the Close.
-func (of *openedFile) handedOver(use inspector.Cursor) bool {
-	if of.destination(use) == otherOwner {
+func (ov *openedValue) handedOver(use inspector.Cursor) bool {
+	if ov.destination(use) == otherOwner {
 		return true
 	}
 
@@ -360,12 +395,12 @@ func (of *openedFile) handedOver(use inspector.Cursor) bool {
 		return false
 	}
 
-	if of.destination(use.Parent()) == otherOwner {
+	if ov.destination(use.Parent()) == otherOwner {
 		return true
 	}
 
 	for lit := range use.Enclosing((*ast.FuncLit)(nil)) {
-		if !lit.Contains(of.assign) && of.destination(lit) == otherOwner {
+		if !lit.Contains(ov.assign) && ov.destination(lit) == otherOwner {
 			return true
 		}
 	}
@@ -373,16 +408,16 @@ func (of *openedFile) handedOver(use inspector.Cursor) bool {
 	return false
 }
 
-// capturedBefore reports whether a function literal written above the open
+// capturedBefore reports whether a function literal above the assignment
 // already defers the Close or owns it. The literal shares the variable, so it
-// closes whatever file is in there when it runs.
-func (of *openedFile) capturedBefore() bool {
-	for use := range of.usesIn(of.assign.Inspector().Root()) {
-		if use.Node().Pos() >= of.assign.Node().Pos() {
+// closes whatever value is in there when it runs.
+func (ov *openedValue) capturedBefore() bool {
+	for use := range ov.usesIn(ov.assign.Inspector().Root()) {
+		if use.Node().Pos() >= ov.assign.Node().Pos() {
 			return false
 		}
 
-		if of.inOtherLiteral(use) && (of.deferred(use) || of.handedOver(use)) {
+		if ov.inOtherLiteral(use) && (ov.deferred(use) || ov.handedOver(use)) {
 			return true
 		}
 	}
@@ -391,22 +426,22 @@ func (of *openedFile) capturedBefore() bool {
 }
 
 // inOtherLiteral reports whether use sits in a function literal that does not
-// hold the open.
-func (of *openedFile) inOtherLiteral(use inspector.Cursor) bool {
+// hold the assignment.
+func (ov *openedValue) inOtherLiteral(use inspector.Cursor) bool {
 	for lit := range use.Enclosing((*ast.FuncLit)(nil)) {
-		return !lit.Contains(of.assign)
+		return !lit.Contains(ov.assign)
 	}
 
 	return false
 }
 
-// fileDestination distinguishes calls that borrow the file from uses
+// valueDestination distinguishes calls that borrow the value from uses
 // that may transfer responsibility for closing it, such as returning it.
-type fileDestination int
+type valueDestination int
 
 const (
 	// staysPut covers a read, a comparison, and an assignment to blank.
-	staysPut fileDestination = iota
+	staysPut valueDestination = iota
 
 	// calleeBorrows is a call argument. The caller still owns the Close.
 	calleeBorrows
@@ -417,21 +452,22 @@ const (
 )
 
 // destination follows value outward through the expressions that still hold
-// the file. A composite literal is another owner unless it is a call argument.
-func (of *openedFile) destination(value inspector.Cursor) fileDestination {
+// it, such as a type assertion. A composite literal is another owner unless it
+// is a call argument.
+func (ov *openedValue) destination(value inspector.Cursor) valueDestination {
 	holder := value.Parent()
 
 	switch node := holder.Node().(type) {
-	case *ast.ParenExpr, *ast.UnaryExpr, *ast.KeyValueExpr:
-		return of.destination(holder)
+	case *ast.ParenExpr, *ast.UnaryExpr, *ast.KeyValueExpr, *ast.TypeAssertExpr:
+		return ov.destination(holder)
 	case *ast.CompositeLit:
-		if of.destination(holder) != calleeBorrows {
+		if ov.destination(holder) != calleeBorrows {
 			return otherOwner
 		}
 
 		return calleeBorrows
 	case *ast.CallExpr:
-		return of.callDestination(holder, node)
+		return ov.callDestination(holder, node)
 	case *ast.ReturnStmt, *ast.SendStmt, *ast.ValueSpec:
 		return otherOwner
 	case *ast.AssignStmt:
@@ -443,22 +479,22 @@ func (of *openedFile) destination(value inspector.Cursor) fileDestination {
 	return staysPut
 }
 
-// callDestination says where the file goes when it is an argument of the call
-// at holder. A conversion still holds the file, append stores it in a slice,
+// callDestination says where the value goes when it is an argument of the call
+// at holder. A conversion still holds the value, append stores it in a slice,
 // and any other call borrows its arguments.
-func (of *openedFile) callDestination(holder inspector.Cursor, call *ast.CallExpr) fileDestination {
+func (ov *openedValue) callDestination(holder inspector.Cursor, call *ast.CallExpr) valueDestination {
 	switch {
-	case of.info.Types[call.Fun].IsType():
-		return of.destination(holder)
-	case isBuiltinCall(call, of.info, builtinAppend):
+	case ov.info.Types[call.Fun].IsType():
+		return ov.destination(holder)
+	case isBuiltinCall(call, ov.info, builtinAppend):
 		return otherOwner
 	default:
 		return calleeBorrows
 	}
 }
 
-// writeScope bounds the statements that see a replacement file. A sibling
-// branch or the next statement outside the block can still use the old file.
+// writeScope bounds the statements that see a replacement value. A sibling
+// branch or the next statement outside the block can still use the old one.
 func writeScope(write, stmt inspector.Cursor) inspector.Cursor {
 	for cur := write; cur != stmt; cur = cur.Parent() {
 		switch cur.Node().(type) {

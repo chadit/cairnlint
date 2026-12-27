@@ -55,7 +55,7 @@ func hasErrDotErrorArg(call *ast.CallExpr, pass *analysis.Pass) bool {
 	containsMatchers := []callMatcher{
 		{pkgPath: stringsPkgPath, funcName: containsFunc},
 		{pkgPath: "github.com/stretchr/testify/assert", funcName: containsFunc},
-		{pkgPath: "github.com/stretchr/testify/require", funcName: containsFunc},
+		{pkgPath: requirePkgPath, funcName: containsFunc},
 		{pkgPath: "github.com/stretchr/testify/suite", funcName: containsFunc},
 	}
 

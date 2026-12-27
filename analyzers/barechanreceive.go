@@ -2923,7 +2923,7 @@ func (bf *bareReceiveFacts) stmtEndsFunction(stmt ast.Stmt) bool {
 	case *ast.ExprStmt:
 		call, isCall := typed.X.(*ast.CallExpr)
 
-		return isCall && (isBuiltinCall(call, bf.info, "panic") || isTestingMethodCall(call, bf.info, haltingFailMethods))
+		return isCall && (isBuiltinCall(call, bf.info, builtinPanic) || isTestingMethodCall(call, bf.info, haltingFailMethods))
 	}
 
 	return false

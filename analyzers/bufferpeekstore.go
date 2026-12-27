@@ -24,20 +24,20 @@ func bufferPeekStoreAnalyzer() *analysis.Analyzer {
 // bufferMutators lists every *bytes.Buffer method that modifies internal
 // memory, invalidating any slice returned by Peek.
 var bufferMutators = map[string]bool{ //nolint:gochecknoglobals // package-internal lookup table, not mutable state
-	"Write":       true,
-	"WriteString": true,
-	"WriteByte":   true,
-	"WriteRune":   true,
-	"ReadFrom":    true,
-	"Reset":       true,
-	"Truncate":    true,
-	"Grow":        true,
-	"Read":        true,
-	"ReadByte":    true,
-	"ReadRune":    true,
-	"ReadBytes":   true,
-	"ReadString":  true,
-	"Next":        true,
+	"Write":        true,
+	"WriteString":  true,
+	"WriteByte":    true,
+	"WriteRune":    true,
+	"ReadFrom":     true,
+	"Reset":        true,
+	"Truncate":     true,
+	"Grow":         true,
+	readMethodName: true,
+	"ReadByte":     true,
+	"ReadRune":     true,
+	"ReadBytes":    true,
+	"ReadString":   true,
+	"Next":         true,
 }
 
 // runBufferPeekStore works on SSA form, because the peeked slice can pass

@@ -46,6 +46,8 @@ const mainPkgName = "main"
 const (
 	benchmarkPrefix = "Benchmark"
 	closeMethodName = "Close"
+	fatalMethodName = "Fatal"
+	readMethodName  = "Read"
 	examplePrefix   = "Example"
 	goMethodName    = "Go"
 	fuzzPrefix      = "Fuzz"
@@ -62,6 +64,7 @@ const (
 const (
 	builtinAppend = "append"
 	builtinLen    = "len"
+	builtinPanic  = "panic"
 )
 
 // nilIdent is the predeclared identifier nil. nilArgument shares the
