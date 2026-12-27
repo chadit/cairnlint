@@ -196,6 +196,24 @@ func TestRequireOpen(t *testing.T) {
 	reader.Close()
 }
 
+// A failed write closes the connection before NoError can end the test.
+func TestRequireAfterWriteCleanup(t *testing.T) {
+	conn, err := net.Dial("tcp", "127.0.0.1:80")
+	require.NoError(t, err)
+
+	for _, chunk := range []string{"first", "second"} {
+		_, err = conn.Write([]byte(chunk))
+		if err != nil {
+			conn.Close()
+
+			break
+		}
+	}
+
+	require.NoError(t, err)
+	conn.Close()
+}
+
 // Not flagged: each return only runs after a check that the open failed.
 func TestRequireError(t *testing.T) {
 	first, err := download("first")
@@ -266,4 +284,23 @@ func TestFatalInSubtest(t *testing.T) {
 	})
 
 	reader.Close()
+}
+
+// The final write can fail after every chunk in the loop succeeded.
+func TestRequireWriteErrorInMessage(t *testing.T) {
+	conn, err := net.Dial("tcp", "127.0.0.1:80") // want `the require\.NoError on line 304 can skip`
+	require.NoError(t, err)
+
+	for _, chunk := range []string{"first", "second"} {
+		_, err = conn.Write([]byte(chunk))
+		if err != nil {
+			conn.Close()
+
+			break
+		}
+	}
+
+	_, other := conn.Write([]byte("end"))
+	require.NoError(t, other, "previous write: %v", err)
+	conn.Close()
 }

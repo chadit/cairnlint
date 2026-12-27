@@ -259,7 +259,7 @@ func (ov *openedValue) followsOpenError(exit, stmt inspector.Cursor) bool {
 		return true
 	}
 
-	latest, _ := ov.openStateAt(exit)
+	latest, _ := ov.openStateAt(exit, false)
 	for cur := range exit.Enclosing() {
 		if cur.Contains(latest) {
 			return false
@@ -324,8 +324,26 @@ func (ov *openedValue) requiresOpen(exit inspector.Cursor, call *ast.CallExpr) b
 		return false
 	}
 
+	if check == "NoError" || check == "NoErrorf" {
+		return ov.checksAssignedError(call) && ov.errStillHeld(exit, true)
+	}
+
 	return ov.testsOpenError(exit) || strings.HasPrefix(check, "NotNil") &&
 		slices.ContainsFunc(call.Args, func(arg ast.Expr) bool { return ov.isVar(arg, ov.value) })
+}
+
+// checksAssignedError ignores message arguments that can mention err even
+// when NoError checks a different error. A bound method omits the test argument.
+func (ov *openedValue) checksAssignedError(call *ast.CallExpr) bool {
+	index := 1
+
+	if selector, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok {
+		if selection := ov.info.Selections[selector]; selection != nil && selection.Kind() == types.MethodVal {
+			index = 0
+		}
+	}
+
+	return len(call.Args) > index && ov.isVar(ast.Unparen(call.Args[index]), ov.err)
 }
 
 // runsOnOpenError reports whether the statement above arm picks it by the
@@ -337,7 +355,7 @@ func (ov *openedValue) runsOnOpenError(arm inspector.Cursor) bool {
 	switch node := parent.Node().(type) {
 	case *ast.IfStmt:
 		if arm.ParentEdgeKind() == edge.IfStmt_Else {
-			return ov.testsSuccess(parent.Child(node.Cond))
+			return ov.failureArm(arm, node) && ov.errStillHeld(parent.Child(node.Cond), true)
 		}
 
 		return ov.testsOpenError(parent.Child(node.Cond))
@@ -388,7 +406,10 @@ func (ov *openedValue) successCase(block inspector.Cursor) inspector.Cursor {
 // call. err == nil is included, since a test that wants the call to fail
 // exits there.
 func (ov *openedValue) testsOpenError(checked inspector.Cursor) bool {
-	return ov.testsSuccess(checked) || ov.checksOpenError(checked) && ov.errStillHeld(checked)
+	cond, isExpr := checked.Node().(ast.Expr)
+
+	return ov.testsSuccess(checked) ||
+		ov.checksOpenError(checked) && ov.errStillHeld(checked, isExpr && ov.requiresFailure(cond))
 }
 
 // testsSuccess reports whether checked is err == nil on the assigned error.
@@ -400,21 +421,20 @@ func (ov *openedValue) testsSuccess(checked inspector.Cursor) bool {
 
 	obj, isNilCheck := errEqNilObject(cond, ov.info)
 
-	return isNilCheck && obj == ov.err && ov.errStillHeld(checked)
+	return isNilCheck && obj == ov.err && ov.errStillHeld(checked, false)
 }
 
-// errStillHeld reports whether a successful open still leaves err nil while
-// the value remains open.
-func (ov *openedValue) errStillHeld(checked inspector.Cursor) bool {
-	_, held := ov.openStateAt(checked)
+// errStillHeld counts cleanup after a failed write only for exits that
+// require failure. A successful write can leave the value open.
+func (ov *openedValue) errStillHeld(checked inspector.Cursor, failureOnly bool) bool {
+	_, held := ov.openStateAt(checked, failureOnly)
 
 	return held
 }
 
-// openStateAt returns the latest assignment to both variables and whether
-// the error still identifies a failed open. A retry can succeed inside a
-// branch that required the first attempt to fail.
-func (ov *openedValue) openStateAt(checked inspector.Cursor) (inspector.Cursor, bool) {
+// openStateAt tracks the latest assignment whose success can reach checked.
+// A retry that returns on success leaves the earlier failure guard in effect.
+func (ov *openedValue) openStateAt(checked inspector.Cursor, failureOnly bool) (inspector.Cursor, bool) {
 	held := true
 	latest := ov.assign
 
@@ -429,36 +449,53 @@ func (ov *openedValue) openStateAt(checked inspector.Cursor) (inspector.Cursor, 
 		}
 
 		if slices.ContainsFunc(write.Lhs, func(target ast.Expr) bool { return ov.isVar(target, ov.value) }) {
-			latest, held = use.Parent(), true
+			latest, held = ov.latestOpen(latest, use.Parent(), checked), true
 
 			continue
 		}
 
-		held = held && (ov.keepsErr(use, write, latest) || ov.closesOnError(use.Parent(), checked))
+		held = held && (ov.keepsErr(use, write, latest) || failureOnly && ov.closesOnError(use.Parent(), checked))
 	}
 
 	return latest, held
 }
 
-// closesOnError only covers a later exit that requires failure. A successful
-// write or an empty loop can leave the value open with a nil error.
-func (ov *openedValue) closesOnError(write, checked inspector.Cursor) bool {
-	cond, isExpr := checked.Node().(ast.Expr)
-	if !isExpr || !ov.requiresFailure(cond) {
-		return false
+// latestOpen keeps the earlier guard when only a failed retry can reach
+// later. An intervening assignment could make a later check test another error.
+func (ov *openedValue) latestOpen(previous, retry, later inspector.Cursor) inspector.Cursor {
+	guard, branch := assignmentGuard(retry, later)
+	if branch != nil && ov.comparesErr(branch.Cond, token.EQL) && ov.leavesBefore(guard.Child(branch.Body), later) {
+		return previous
 	}
 
+	return retry
+}
+
+// assignmentGuard includes the enclosing if when the assignment is its
+// initializer. A separate initializer could overwrite the assigned error.
+func assignmentGuard(write, later inspector.Cursor) (inspector.Cursor, *ast.IfStmt) {
 	guard, hasGuard := write.NextSibling()
 	if write.ParentEdgeKind() == edge.IfStmt_Init {
 		guard, hasGuard = write.Parent(), true
 	}
 
-	if !hasGuard || guard.Node().End() > checked.Node().Pos() {
-		return false
+	if !hasGuard || guard.Node().End() > later.Node().Pos() {
+		return inspector.Cursor{}, nil
 	}
 
 	branch, isIf := guard.Node().(*ast.IfStmt)
-	if !isIf || branch.Init != nil && branch.Init != write.Node() || !ov.comparesErr(branch.Cond, token.NEQ) {
+	if !isIf || branch.Init != nil && branch.Init != write.Node() {
+		return inspector.Cursor{}, nil
+	}
+
+	return guard, branch
+}
+
+// closesOnError requires the write failure to reach Close before any
+// statement that can jump past it.
+func (ov *openedValue) closesOnError(write, checked inspector.Cursor) bool {
+	guard, branch := assignmentGuard(write, checked)
+	if branch == nil || !ov.comparesErr(branch.Cond, token.NEQ) {
 		return false
 	}
 

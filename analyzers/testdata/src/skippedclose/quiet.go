@@ -415,6 +415,37 @@ func retriedOnce(addr, fallback string) error {
 	return conn.Close()
 }
 
+// A successful fallback returns before the outer error handler resumes.
+func optionalRetry(addr, fallback string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		if fallback != "" {
+			conn, err = net.Dial("tcp", fallback)
+			if err == nil {
+				return conn.Close()
+			}
+		}
+
+		return err
+	}
+
+	return conn.Close()
+}
+
+// Both dials must fail to reach the return after the initializer.
+func retryInInitializer(addr, fallback string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		if conn, err = net.Dial("tcp", fallback); err == nil {
+			return conn.Close()
+		}
+
+		return err
+	}
+
+	return conn.Close()
+}
+
 // Not flagged: adopt may close the connection.
 func passedToReturnedCall(addr string, keep bool) error {
 	conn, err := net.Dial("tcp", addr)
@@ -914,6 +945,31 @@ func closedOnWriteFailure(addr string, chunks []string) error {
 	}
 
 	if err != nil {
+		return err
+	}
+
+	return conn.Close()
+}
+
+// The else branch only runs after a failed write closed the connection.
+func writeFailureInElse(addr string, chunks []string) error {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	for _, chunk := range chunks {
+		_, err = conn.Write([]byte(chunk))
+		if err != nil {
+			conn.Close()
+
+			break
+		}
+	}
+
+	if err == nil {
+		log.Print("sent")
+	} else {
 		return err
 	}
 

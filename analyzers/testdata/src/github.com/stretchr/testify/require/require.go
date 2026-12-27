@@ -17,7 +17,7 @@ type Assertions struct {
 func New(t TestingT) *Assertions { return &Assertions{t: t} }
 
 // NoError fails the test when err is set.
-func NoError(t TestingT, err error) {
+func NoError(t TestingT, err error, _ ...any) {
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
 		t.FailNow()
