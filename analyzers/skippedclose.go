@@ -643,8 +643,8 @@ func (ov *openedValue) leavesBefore(block, later inspector.Cursor) bool {
 }
 
 // remainingWrite keeps an unrelated error when the check can follow the
-// write without running the retry. If the first arm exits, every path
-// from the initializer to the later check runs the retry in the else.
+// write without running the retry. Even if the first arm returns, a break
+// in the else block can leave the initializer's error in effect.
 func (ov *openedValue) remainingWrite(write, retry, checked inspector.Cursor) inspector.Cursor {
 	if !write.Valid() {
 		return write
@@ -652,7 +652,8 @@ func (ov *openedValue) remainingWrite(write, retry, checked inspector.Cursor) in
 
 	block := writeScope(retry, assignmentStatement(retry).Parent())
 	for block.ParentEdgeKind() == edge.IfStmt_Else &&
-		ov.leavesBefore(block.Parent().ChildAt(edge.IfStmt_Body, -1), checked) {
+		ov.leavesBefore(block.Parent().ChildAt(edge.IfStmt_Body, -1), checked) &&
+		!jumpsPastRetry(block.Parent(), retry, checked) {
 		block = block.Parent()
 	}
 
@@ -661,6 +662,24 @@ func (ov *openedValue) remainingWrite(write, retry, checked inspector.Cursor) in
 	}
 
 	return write
+}
+
+// jumpsPastRetry reports a break or continue that can skip the retry
+// without also skipping the later error check.
+func jumpsPastRetry(branch, retry, checked inspector.Cursor) bool {
+	for jump := range branch.Preorder((*ast.BranchStmt)(nil)) {
+		stmt, ok := jump.Node().(*ast.BranchStmt)
+		if !ok || stmt.Pos() >= retry.Node().Pos() {
+			continue
+		}
+
+		target := jumpTarget(jump, stmt)
+		if target.Contains(retry) && !target.Contains(checked) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // assignmentStatement includes the enclosing if because its initializer

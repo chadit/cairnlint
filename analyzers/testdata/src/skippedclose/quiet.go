@@ -1151,3 +1151,21 @@ func retryInElseIf(dir, name string) error {
 
 	return f.Close()
 }
+
+// retryInElse always replaces the MkdirAll result before the final check.
+func retryInElse(dir, name string) error {
+	f, err := os.Create(name)
+	if f == nil {
+		if err = os.MkdirAll(dir, parentDirMode); err != nil {
+			return err
+		} else {
+			f, err = os.Create(name)
+		}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return f.Close()
+}

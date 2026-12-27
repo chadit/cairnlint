@@ -1367,9 +1367,11 @@ flag skippedclose/example.go:741 skippedclose
 flag skippedclose/example.go:75 skippedclose
 flag skippedclose/example.go:764 skippedclose
 flag skippedclose/example.go:790 skippedclose
-flag skippedclose/example.go:811 skippedclose
-flag skippedclose/example.go:832 skippedclose
-flag skippedclose/example.go:853 skippedclose
+flag skippedclose/example.go:798 noelse
+flag skippedclose/example.go:821 skippedclose
+flag skippedclose/example.go:842 skippedclose
+flag skippedclose/example.go:863 skippedclose
+flag skippedclose/example.go:884 skippedclose
 flag skippedclose/example.go:98 skippedclose
 flag skippedclose/example_test.go:10 nodotimport
 flag skippedclose/example_test.go:109 skippedclose
@@ -1395,6 +1397,7 @@ flag skippedclose/example_test.go:71 skippedclose
 flag skippedclose/example_test.go:82 skippedclose
 flag skippedclose/example_test.go:93 skippedclose
 flag skippedclose/quiet.go:1143 noelse
+flag skippedclose/quiet.go:1161 noelse
 flag skippedclose/quiet.go:19 sentinelerrors
 flag skippedclose/quiet.go:25 agentstubbody
 flag skippedclose/quiet.go:277 slicescontains
@@ -1899,6 +1902,7 @@ quiet skippedclose/quiet.go:1084 skippedclose
 quiet skippedclose/quiet.go:1105 skippedclose
 quiet skippedclose/quiet.go:1125 skippedclose
 quiet skippedclose/quiet.go:1139 skippedclose
+quiet skippedclose/quiet.go:1157 skippedclose
 quiet skippedclose/example_test.go:192 skippedclose
 quiet skippedclose/example_test.go:203 skippedclose
 quiet skippedclose/example_test.go:211 skippedclose
