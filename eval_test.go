@@ -42,10 +42,10 @@ type expectation struct {
 	rule     string
 }
 
-// String renders exp in the path:line rule form that findings take, so an
+// String renders e in the path:line rule form that findings take, so an
 // expectation compares directly against a found line.
-func (exp expectation) String() string {
-	return exp.position + " " + exp.rule
+func (e expectation) String() string {
+	return e.position + " " + e.rule
 }
 
 // corpus is one directory the eval runs the tool from, with the environment

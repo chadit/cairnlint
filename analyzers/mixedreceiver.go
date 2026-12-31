@@ -26,28 +26,23 @@ func runMixedReceiver(pass *analysis.Pass) (any, error) {
 	seen := make(map[string]bool)
 
 	for _, file := range pass.Files {
-		for _, decl := range file.Decls {
-			funcDecl, isFunc := decl.(*ast.FuncDecl)
-			if !isFunc || funcDecl.Recv == nil || len(funcDecl.Recv.List) == 0 {
-				continue
-			}
-
-			typeName, _, isPtr, ok := receiverInfo(funcDecl.Recv.List[0])
+		visitReceivers(file, func(field *ast.Field) {
+			typeName, _, isPtr, ok := receiverInfo(field)
 			if !ok {
-				continue
+				return
 			}
 
 			if !seen[typeName] {
 				seen[typeName] = true
 				firstPtr[typeName] = isPtr
 
-				continue
+				return
 			}
 
 			if firstPtr[typeName] != isPtr {
-				pass.Reportf(funcDecl.Recv.List[0].Pos(), "type %s has both value and pointer receivers; use one style consistently", typeName)
+				pass.Reportf(field.Pos(), "type %s has both value and pointer receivers; use one style consistently", typeName)
 			}
-		}
+		})
 	}
 
 	return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results

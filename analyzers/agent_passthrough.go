@@ -81,14 +81,14 @@ func runAgentPassthrough(pass *analysis.Pass) (any, error) {
 
 // collect leaves out _test.go files, so a forwarding method declared in one
 // is never reported.
-func (index *passthroughIndex) collect(pass *analysis.Pass, file *ast.File) {
+func (pi *passthroughIndex) collect(pass *analysis.Pass, file *ast.File) {
 	if isTestFile(pass, file) {
 		return
 	}
 
 	for _, decl := range file.Decls {
-		recordTypePositions(decl, index.typePos)
-		recordMethod(pass, decl, index.byReceiver)
+		recordTypePositions(decl, pi.typePos)
+		recordMethod(pass, decl, pi.byReceiver)
 	}
 }
 
@@ -203,13 +203,13 @@ func forwardsPhrase(count int) string {
 // out of a single field, and the per-method finding otherwise. Reporting one
 // or the other keeps a wrapper with eight methods from producing eight
 // diagnostics that all say the same thing.
-func (index *passthroughIndex) report(pass *analysis.Pass, recv string, methods *receiverMethods) {
-	forward := index.removableForwards(pass, recv, methods.forward)
+func (pi *passthroughIndex) report(pass *analysis.Pass, recv string, methods *receiverMethods) {
+	forward := pi.removableForwards(pass, recv, methods.forward)
 	if len(forward) == 0 {
 		return
 	}
 
-	pos, known := index.typePos[recv]
+	pos, known := pi.typePos[recv]
 	if known && methods.total == len(forward) && singleFieldStruct(pass, recv) {
 		pass.Reportf(pos, "[agent] type %s wraps one field and %s; callers can hold the wrapped value directly", recv, forwardsPhrase(methods.total))
 
@@ -390,8 +390,8 @@ func renderSelector(sel *ast.SelectorExpr) string {
 // hasForwards reports whether any receiver has a forwarding method. Indexing
 // every imported interface costs more than the rest of the pass, so it waits
 // until some method forwards.
-func (index *passthroughIndex) hasForwards() bool {
-	for _, methods := range index.byReceiver {
+func (pi *passthroughIndex) hasForwards() bool {
+	for _, methods := range pi.byReceiver {
 		if len(methods.forward) > 0 {
 			return true
 		}
@@ -405,7 +405,7 @@ func (index *passthroughIndex) hasForwards() bool {
 // implements declares that method and the inner value does not implement that
 // interface, because the inner value cannot stand in for the wrapper. When the
 // inner value implements it too, the wrapper can go and the forward stands.
-func (index *passthroughIndex) removableForwards(pass *analysis.Pass, recv string, forward []passthroughMethod) []passthroughMethod {
+func (pi *passthroughIndex) removableForwards(pass *analysis.Pass, recv string, forward []passthroughMethod) []passthroughMethod {
 	wrapperType := pass.Pkg.Scope().Lookup(recv)
 	if wrapperType == nil {
 		return forward
@@ -414,7 +414,7 @@ func (index *passthroughIndex) removableForwards(pass *analysis.Pass, recv strin
 	var removable []passthroughMethod
 
 	for _, method := range forward {
-		if !index.requiredBy(wrapperType.Type(), method) {
+		if !pi.requiredBy(wrapperType.Type(), method) {
 			removable = append(removable, method)
 		}
 	}
@@ -424,8 +424,8 @@ func (index *passthroughIndex) removableForwards(pass *analysis.Pass, recv strin
 
 // requiredBy reports whether an interface needs the wrapper's method while
 // the inner value could not satisfy that interface itself.
-func (index *passthroughIndex) requiredBy(wrapperType types.Type, method passthroughMethod) bool {
-	for _, iface := range index.required[method.name] {
+func (pi *passthroughIndex) requiredBy(wrapperType types.Type, method passthroughMethod) bool {
+	for _, iface := range pi.required[method.name] {
 		if !implementsByValueOrPointer(wrapperType, iface) {
 			continue
 		}

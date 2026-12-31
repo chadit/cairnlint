@@ -39,7 +39,7 @@ func agentLoneImplAnalyzer() *analysis.Analyzer {
 // runAgentLoneImpl looks for an implementer elsewhere in the module only
 // after this package shows a single one, because that search loads other
 // packages.
-func (loads *treeLoads) runAgentLoneImpl(pass *analysis.Pass) (any, error) {
+func (tl *treeLoads) runAgentLoneImpl(pass *analysis.Pass) (any, error) {
 	tree, found := treeOf(pass)
 	if !found || skipUncountablePass(pass) {
 		return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
@@ -59,7 +59,7 @@ func (loads *treeLoads) runAgentLoneImpl(pass *analysis.Pass) (any, error) {
 			continue
 		}
 
-		elsewhere, err := loads.implementedElsewhere(tree, pass.Pkg.Path(), decl.name)
+		elsewhere, err := tl.implementedElsewhere(tree, pass.Pkg.Path(), decl.name)
 		if err != nil {
 			return nil, err
 		}

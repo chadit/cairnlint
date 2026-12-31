@@ -124,50 +124,50 @@ func vendorlessPath(pkgPath string) string {
 
 // add records what decl contributes to a type's method set. Functions
 // without a receiver, imports, constants, and variables contribute nothing.
-func (decls externalTestDecls) add(decl ast.Decl, source underTest) {
+func (et externalTestDecls) add(decl ast.Decl, source underTest) {
 	switch typed := decl.(type) {
 	case *ast.FuncDecl:
-		decls.addMethod(typed)
+		et.addMethod(typed)
 	case *ast.GenDecl:
 		if typed.Tok == token.TYPE {
-			decls.addTypes(typed, source)
+			et.addTypes(typed, source)
 		}
 	}
 }
 
 // entry creates the record on first use, because a method can come before
 // its type in the source.
-func (decls externalTestDecls) entry(name string) *testTypeDecl {
-	if decls[name] == nil {
-		decls[name] = &testTypeDecl{methods: map[string]methodShape{}}
+func (et externalTestDecls) entry(name string) *testTypeDecl {
+	if et[name] == nil {
+		et[name] = &testTypeDecl{methods: map[string]methodShape{}}
 	}
 
-	return decls[name]
+	return et[name]
 }
 
 // addMethod files a method under its receiver's type name and ignores plain
 // functions.
-func (decls externalTestDecls) addMethod(funcDecl *ast.FuncDecl) {
+func (et externalTestDecls) addMethod(funcDecl *ast.FuncDecl) {
 	if funcDecl.Recv == nil {
 		return
 	}
 
 	receiver, named := receiverTypeName(funcDecl)
 	if named {
-		decls.entry(receiver).methods[funcDecl.Name.Name] = shapeOf(funcDecl.Type)
+		et.entry(receiver).methods[funcDecl.Name.Name] = shapeOf(funcDecl.Type)
 	}
 }
 
 // addTypes records embedded names next to declared methods, because a test
 // double often gets part of its method set by embedding.
-func (decls externalTestDecls) addTypes(genDecl *ast.GenDecl, source underTest) {
+func (et externalTestDecls) addTypes(genDecl *ast.GenDecl, source underTest) {
 	for _, spec := range genDecl.Specs {
 		typeSpec, isType := spec.(*ast.TypeSpec)
 		if !isType {
 			continue
 		}
 
-		decl := decls.entry(typeSpec.Name.Name)
+		decl := et.entry(typeSpec.Name.Name)
 
 		switch typed := typeSpec.Type.(type) {
 		case *ast.StructType:
@@ -186,11 +186,11 @@ func (decls externalTestDecls) addTypes(genDecl *ast.GenDecl, source underTest) 
 // alias.T for a type T of the package under test, read from its real types.
 // Embedding the interface under test is the usual partial fake. Types from
 // any other package have no types here and are not followed.
-func (source underTest) embeddedMethods(fields *ast.FieldList) map[string]methodShape {
+func (ut underTest) embeddedMethods(fields *ast.FieldList) map[string]methodShape {
 	promoted := map[string]methodShape{}
 
 	for _, field := range fields.List {
-		typ, found := source.embeddedType(field)
+		typ, found := ut.embeddedType(field)
 		if !found {
 			continue
 		}
@@ -209,8 +209,8 @@ func (source underTest) embeddedMethods(fields *ast.FieldList) map[string]method
 // embeddedType resolves an embedded alias.T, *alias.T, or alias.T[A] to T's
 // type. A concrete T is taken through its pointer, whose method set is the
 // wider one, because a fake is usually used by pointer.
-func (source underTest) embeddedType(field *ast.Field) (types.Type, bool) {
-	if len(field.Names) > 0 || source.alias == "" {
+func (ut underTest) embeddedType(field *ast.Field) (types.Type, bool) {
+	if len(field.Names) > 0 || ut.alias == "" {
 		return nil, false
 	}
 
@@ -220,11 +220,11 @@ func (source underTest) embeddedType(field *ast.Field) (types.Type, bool) {
 	}
 
 	pkgIdent, isIdent := sel.X.(*ast.Ident)
-	if !isIdent || pkgIdent.Name != source.alias {
+	if !isIdent || pkgIdent.Name != ut.alias {
 		return nil, false
 	}
 
-	typeName, isType := source.pkg.Scope().Lookup(sel.Sel.Name).(*types.TypeName)
+	typeName, isType := ut.pkg.Scope().Lookup(sel.Sel.Name).(*types.TypeName)
 	if !isType {
 		return nil, false
 	}
@@ -281,13 +281,13 @@ func shapeOf(funcType *ast.FuncType) methodShape {
 // has every method of iface with the same name and the same number of
 // parameters and results. An interface with an unexported method is never
 // covered, since no type outside its package can declare that method.
-func (decls externalTestDecls) covers(iface *types.Interface) bool {
+func (et externalTestDecls) covers(iface *types.Interface) bool {
 	if hasUnexportedMethod(iface) {
 		return false
 	}
 
-	for name, decl := range decls {
-		if !decl.isIface && hasEveryMethod(iface, decls.methodSet(name, map[string]bool{})) {
+	for name, decl := range et {
+		if !decl.isIface && hasEveryMethod(iface, et.methodSet(name, map[string]bool{})) {
 			return true
 		}
 	}
@@ -298,8 +298,8 @@ func (decls externalTestDecls) covers(iface *types.Interface) bool {
 // methodSet gathers the methods name declares and those it gets from the
 // types it embeds, local or from the package under test. A declared method
 // shadows a promoted one, and seen stops a cycle of embeds.
-func (decls externalTestDecls) methodSet(name string, seen map[string]bool) map[string]methodShape {
-	decl := decls[name]
+func (et externalTestDecls) methodSet(name string, seen map[string]bool) map[string]methodShape {
+	decl := et[name]
 	if decl == nil || seen[name] {
 		return nil
 	}
@@ -312,7 +312,7 @@ func (decls externalTestDecls) methodSet(name string, seen map[string]bool) map[
 	}
 
 	for _, embedded := range decl.embeds {
-		maps.Copy(set, decls.methodSet(embedded, seen))
+		maps.Copy(set, et.methodSet(embedded, seen))
 	}
 
 	maps.Copy(set, decl.methods)

@@ -57,15 +57,15 @@ func newFakeAPI(t *testing.T, responses map[string]fakeResponse) *fakeAPI {
 
 // serve records the request before it looks up a response, so a test also
 // sees requests for unknown paths.
-func (api *fakeAPI) serve(writer http.ResponseWriter, request *http.Request) {
-	api.mu.Lock()
-	api.seen = append(api.seen, seenRequest{
+func (fa *fakeAPI) serve(writer http.ResponseWriter, request *http.Request) {
+	fa.mu.Lock()
+	fa.seen = append(fa.seen, seenRequest{
 		path:          request.URL.RequestURI(),
 		authorization: request.Header.Get("Authorization"),
 	})
-	api.mu.Unlock()
+	fa.mu.Unlock()
 
-	response, ok := api.responses[request.URL.RequestURI()]
+	response, ok := fa.responses[request.URL.RequestURI()]
 	if !ok {
 		http.NotFound(writer, request)
 
@@ -78,11 +78,11 @@ func (api *fakeAPI) serve(writer http.ResponseWriter, request *http.Request) {
 
 // requests returns a copy, because the server's goroutines can still add to
 // the original.
-func (api *fakeAPI) requests() []seenRequest {
-	api.mu.Lock()
-	defer api.mu.Unlock()
+func (fa *fakeAPI) requests() []seenRequest {
+	fa.mu.Lock()
+	defer fa.mu.Unlock()
 
-	return append([]seenRequest(nil), api.seen...)
+	return append([]seenRequest(nil), fa.seen...)
 }
 
 // runReleaseAPI runs the script against the fake API with a fake token and

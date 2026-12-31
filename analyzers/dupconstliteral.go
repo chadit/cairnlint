@@ -1177,8 +1177,8 @@ type genericCall struct {
 
 // param returns the type of the parameter that argument index fills, taking
 // the variadic form of the call into account.
-func (call genericCall) param(index int) types.Type {
-	return paramType(call.signature, index, call.expr.Ellipsis.IsValid())
+func (gc genericCall) param(index int) types.Type {
+	return paramType(gc.signature, index, gc.expr.Ellipsis.IsValid())
 }
 
 // callGroups returns the type parameter groups, their arguments, and the
@@ -1192,11 +1192,11 @@ func (dc *dupConstChecker) callGroups(call genericCall) (inferenceGroups, map[in
 // argsByGroup maps each group of type parameters to the values filling a
 // parameter whose type names one of the callee's members, the values go/types
 // unifies when it infers that group.
-func (call genericCall) argsByGroup(groups inferenceGroups) map[int][]paramArg {
+func (gc genericCall) argsByGroup(groups inferenceGroups) map[int][]paramArg {
 	byGroup := make(map[int][]paramArg)
 
-	for index, arg := range call.args {
-		for _, group := range groupsNamed(call.param(index), groups) {
+	for index, arg := range gc.args {
+		for _, group := range groupsNamed(gc.param(index), groups) {
 			byGroup[group] = append(byGroup[group], arg)
 		}
 	}
@@ -1225,11 +1225,11 @@ func (dc *dupConstChecker) newDeciderWalk() *deciderWalk {
 
 // add keeps the first occurrence of each expression, so the deciders have no
 // repeats and stay in the order the walk reached them.
-func (walk *deciderWalk) add(exprs ...ast.Expr) {
+func (dw *deciderWalk) add(exprs ...ast.Expr) {
 	for _, expr := range exprs {
-		if !walk.added[expr] {
-			walk.added[expr] = true
-			walk.deciders = append(walk.deciders, expr)
+		if !dw.added[expr] {
+			dw.added[expr] = true
+			dw.deciders = append(dw.deciders, expr)
 		}
 	}
 }
@@ -1238,17 +1238,17 @@ func (walk *deciderWalk) add(exprs ...ast.Expr) {
 // multi-value call adds only what decides the one result that fills the
 // parameter, so pick(both(dispatchWorkers, name, identity, identity)) reads
 // name for the string both returns second, never dispatchWorkers.
-func (walk *deciderWalk) args(args []paramArg) {
+func (dw *deciderWalk) args(args []paramArg) {
 	for _, arg := range args {
-		if walk.read[arg] {
+		if dw.read[arg] {
 			continue
 		}
 
-		walk.read[arg] = true
+		dw.read[arg] = true
 
 		call, isCall := ast.Unparen(arg.expr).(*ast.CallExpr)
-		if arg.result == everyResult || !isCall || !walk.result(call, arg.result) {
-			walk.add(arg.expr)
+		if arg.result == everyResult || !isCall || !dw.result(call, arg.result) {
+			dw.add(arg.expr)
 		}
 	}
 }
@@ -1300,10 +1300,10 @@ func ownedBy(owner int, typeParams []*types.TypeParam) []inferredParam {
 // other, as in [S ~[]E, E any], or when unification matches them. A type
 // parameter bound elsewhere, such as a generic method's receiver one, joins
 // nothing.
-func (call genericCall) typeParamGroups(info *types.Info) inferenceGroups {
-	bound := ownedBy(calleeOwner, slices.Collect(call.signature.TypeParams().TypeParams()))
+func (gc genericCall) typeParamGroups(info *types.Info) inferenceGroups {
+	bound := ownedBy(calleeOwner, slices.Collect(gc.signature.TypeParams().TypeParams()))
 
-	for index, arg := range call.args {
+	for index, arg := range gc.args {
 		_, inferred := genericArgParams(info, arg.expr)
 		bound = append(bound, ownedBy(index, inferred)...)
 	}
@@ -1319,10 +1319,10 @@ func (call genericCall) typeParamGroups(info *types.Info) inferenceGroups {
 		}
 	}
 
-	for index, arg := range call.args {
+	for index, arg := range gc.args {
 		argSignature, inferred := genericArgParams(info, arg.expr)
 		if len(inferred) > 0 {
-			groups.unifyGroups(paramShape(call.param(index)), argSignature, index)
+			groups.unifyGroups(paramShape(gc.param(index)), argSignature, index)
 		}
 	}
 
@@ -1378,18 +1378,18 @@ func methodExpr(info *types.Info, fun ast.Expr) *types.Selection {
 // match. Matching shapes pair up part by part, so func(A) B against convert's
 // func(T) U ties A to T and B to U only. A type parameter or a shape mismatch
 // joins every type parameter on both sides.
-func (groups inferenceGroups) unifyGroups(left, right types.Type, rightOwner int) {
+func (ig inferenceGroups) unifyGroups(left, right types.Type, rightOwner int) {
 	left, right = types.Unalias(left), types.Unalias(right)
 	leftParts, rightParts := componentTypes(left), componentTypes(right)
 
 	if !sameShape(left, right) || len(leftParts) != len(rightParts) {
-		joinAll(groups, append(ownedBy(calleeOwner, typeParamsIn(left)), ownedBy(rightOwner, typeParamsIn(right))...))
+		joinAll(ig, append(ownedBy(calleeOwner, typeParamsIn(left)), ownedBy(rightOwner, typeParamsIn(right))...))
 
 		return
 	}
 
 	for index := range leftParts {
-		groups.unifyGroups(leftParts[index], rightParts[index], rightOwner)
+		ig.unifyGroups(leftParts[index], rightParts[index], rightOwner)
 	}
 }
 
@@ -1905,22 +1905,22 @@ func includeTerm(terms []typeTerm, member typeTerm) []typeTerm {
 
 // intersect returns the types both sets admit. It clones the terms before
 // filtering because another embedding may reuse the cached slice.
-func (set typeSet) intersect(other typeSet) typeSet {
-	comparableOnly := set.comparable || other.comparable
+func (ts typeSet) intersect(other typeSet) typeSet {
+	comparableOnly := ts.comparable || other.comparable
 
 	switch {
-	case !set.restricted:
-		set = other
+	case !ts.restricted:
+		ts = other
 	case other.restricted:
-		set.terms = intersectTerms(set.terms, other.terms)
+		ts.terms = intersectTerms(ts.terms, other.terms)
 	}
 
-	set.comparable = comparableOnly && !set.restricted
-	if comparableOnly && set.restricted {
-		set.terms = slices.DeleteFunc(slices.Clone(set.terms), notStrictlyComparable)
+	ts.comparable = comparableOnly && !ts.restricted
+	if comparableOnly && ts.restricted {
+		ts.terms = slices.DeleteFunc(slices.Clone(ts.terms), notStrictlyComparable)
 	}
 
-	return set
+	return ts
 }
 
 // notStrictlyComparable is a filter for slices.DeleteFunc, so a true answer
@@ -2043,9 +2043,9 @@ type literalElement struct {
 	index int
 }
 
-// slot returns the type that element fills in container, or nil when
+// slot returns the type that the element fills in container, or nil when
 // container is not a type a composite literal can build.
-func (element literalElement) slot(info *types.Info, container types.Type) types.Type {
+func (le literalElement) slot(info *types.Info, container types.Type) types.Type {
 	switch typed := container.(type) {
 	case *types.Slice:
 		return typed.Elem()
@@ -2054,7 +2054,7 @@ func (element literalElement) slot(info *types.Info, container types.Type) types
 	case *types.Map:
 		return typed.Elem()
 	case *types.Struct:
-		return element.fieldSlot(info, typed)
+		return le.fieldSlot(info, typed)
 	}
 
 	return nil
@@ -2062,8 +2062,8 @@ func (element literalElement) slot(info *types.Info, container types.Type) types
 
 // fieldSlot returns the type of the struct field the element sets, by its key when
 // keyed and by its position otherwise.
-func (element literalElement) fieldSlot(info *types.Info, fields *types.Struct) types.Type {
-	if keyValue, isKeyed := element.expr.(*ast.KeyValueExpr); isKeyed {
+func (le literalElement) fieldSlot(info *types.Info, fields *types.Struct) types.Type {
+	if keyValue, isKeyed := le.expr.(*ast.KeyValueExpr); isKeyed {
 		key, _ := keyValue.Key.(*ast.Ident)
 		field, isField := info.ObjectOf(key).(*types.Var)
 
@@ -2074,11 +2074,11 @@ func (element literalElement) fieldSlot(info *types.Info, fields *types.Struct) 
 		return field.Type()
 	}
 
-	if element.index >= fields.NumFields() {
+	if le.index >= fields.NumFields() {
 		return nil
 	}
 
-	return fields.Field(element.index).Type()
+	return fields.Field(le.index).Type()
 }
 
 // mapKeySlot maps the key of a map index to the map's key type.
@@ -2459,10 +2459,10 @@ const everyResult = -1
 // group it names, so first(name, dispatchWorkers) on first[A, B any](A, B) A
 // reads name alone, and a multi-value call's result adds what decides that
 // result. It adds nothing before returning false for a builtin.
-func (walk *deciderWalk) result(call *ast.CallExpr, result int) bool {
-	info := walk.checker.pass.TypesInfo
+func (dw *deciderWalk) result(call *ast.CallExpr, result int) bool {
+	info := dw.checker.pass.TypesInfo
 	if calleeDecidesType(info, call) {
-		walk.add(call.Fun)
+		dw.add(call.Fun)
 
 		return true
 	}
@@ -2476,19 +2476,19 @@ func (walk *deciderWalk) result(call *ast.CallExpr, result int) bool {
 
 	origin := generic.Origin().Signature()
 	binding := genericCall{expr: call, signature: origin, args: signatureArgs(info, call)}
-	groups, groupArgs, varying := walk.checker.callGroups(binding)
+	groups, groupArgs, varying := dw.checker.callGroups(binding)
 
 	resultTypes := varTypes(origin.Results().Variables())
 	if result != everyResult {
 		resultTypes = resultTypes[result : result+1]
 	}
 
-	walk.add(call.Fun)
+	dw.add(call.Fun)
 
 	for _, resultType := range resultTypes {
 		for _, group := range groupsNamed(resultType, groups) {
-			walk.varying = walk.varying || varying[group]
-			walk.args(groupArgs[group])
+			dw.varying = dw.varying || varying[group]
+			dw.args(groupArgs[group])
 		}
 	}
 

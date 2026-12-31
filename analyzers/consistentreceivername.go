@@ -26,28 +26,23 @@ func runConsistentReceiverName(pass *analysis.Pass) (any, error) {
 	firstName := make(map[string]string)
 
 	for _, file := range pass.Files {
-		for _, decl := range file.Decls {
-			funcDecl, isFunc := decl.(*ast.FuncDecl)
-			if !isFunc || funcDecl.Recv == nil || len(funcDecl.Recv.List) == 0 {
-				continue
-			}
-
-			typeName, recvName, _, ok := receiverInfo(funcDecl.Recv.List[0])
+		visitReceivers(file, func(field *ast.Field) {
+			typeName, recvName, _, ok := receiverInfo(field)
 			if !ok || recvName == "" || recvName == "_" {
-				continue
+				return
 			}
 
 			existing, found := firstName[typeName]
 			if !found {
 				firstName[typeName] = recvName
 
-				continue
+				return
 			}
 
 			if existing != recvName {
-				pass.Reportf(funcDecl.Recv.List[0].Names[0].Pos(), "receiver name %q is inconsistent with %q used on other methods of %s", recvName, existing, typeName)
+				pass.Reportf(field.Names[0].Pos(), "receiver name %q is inconsistent with %q used on other methods of %s", recvName, existing, typeName)
 			}
-		}
+		})
 	}
 
 	return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results
