@@ -132,6 +132,7 @@ func Categories() []Category {
 				noGetterPrefixAnalyzer(),
 				mixedReceiverAnalyzer(),
 				consistentReceiverNameAnalyzer(),
+				longReceiverNameAnalyzer(),
 				constMixedCapsAnalyzer(),
 				cfgFieldNameAnalyzer(),
 			},

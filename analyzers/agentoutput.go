@@ -106,22 +106,22 @@ func newAgentFileWriter() *agentFileWriter {
 // first call, and does nothing for a finding already written. The first open
 // also truncates, so a file an earlier process with the same PID left behind
 // does not carry its findings into this run.
-func (writer *agentFileWriter) writeLine(finding agentFinding) error {
-	writer.mu.Lock()
-	defer writer.mu.Unlock()
+func (af *agentFileWriter) writeLine(finding agentFinding) error {
+	af.mu.Lock()
+	defer af.mu.Unlock()
 
-	if writer.written[finding] {
+	if af.written[finding] {
 		return nil
 	}
 
 	// The path is predictable, so agentOpenFlags refuse what someone else may
 	// have planted there, and a refused finding falls back to stderr instead.
 	flags := os.O_APPEND | os.O_CREATE | os.O_WRONLY | agentOpenFlags
-	if !writer.opened {
+	if !af.opened {
 		flags |= os.O_TRUNC
 	}
 
-	file, err := os.OpenFile(writer.path, flags, agentFileMode)
+	file, err := os.OpenFile(af.path, flags, agentFileMode)
 	if err != nil {
 		return fmt.Errorf("open agent file: %w", err)
 	}
@@ -130,29 +130,29 @@ func (writer *agentFileWriter) writeLine(finding agentFinding) error {
 	// is written to.
 	info, err := file.Stat()
 	if err != nil {
-		return fmt.Errorf("stat agent file %s: %w", writer.path, errors.Join(err, file.Close()))
+		return fmt.Errorf("stat agent file %s: %w", af.path, errors.Join(err, file.Close()))
 	}
 
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("agent file %s: %w", writer.path, errors.Join(errNotRegularFile, file.Close()))
+		return fmt.Errorf("agent file %s: %w", af.path, errors.Join(errNotRegularFile, file.Close()))
 	}
 
 	// OpenFile's mode applies only when it creates the file, so a leftover
 	// file from a reused PID keeps its old mode until this resets it.
-	if !writer.opened {
+	if !af.opened {
 		if err := file.Chmod(agentFileMode); err != nil {
-			return fmt.Errorf("restrict agent file %s: %w", writer.path, errors.Join(err, file.Close()))
+			return fmt.Errorf("restrict agent file %s: %w", af.path, errors.Join(err, file.Close()))
 		}
 	}
 
-	writer.opened = true
+	af.opened = true
 
 	_, writeErr := fmt.Fprintln(file, finding.line)
 	if err := errors.Join(writeErr, file.Close()); err != nil {
-		return fmt.Errorf("write agent file %s: %w", writer.path, err)
+		return fmt.Errorf("write agent file %s: %w", af.path, err)
 	}
 
-	writer.written[finding] = true
+	af.written[finding] = true
 
 	return nil
 }

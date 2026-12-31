@@ -255,19 +255,19 @@ type sentenceScan struct {
 // does, and nothing here knows who performs the verb. Deprecated
 // paragraphs return none, because "Use NewClient instead." is the
 // migration note go.dev/doc/comment#deprecations asks for.
-func (scan *sentenceScan) starts(line docLine) []int {
+func (ss *sentenceScan) starts(line docLine) []int {
 	if line.kind != proseLine {
 		return nil
 	}
 
 	lead := indentWidth(line.text)
 	if line.blockStart {
-		scan.deprecated = strings.HasPrefix(line.text[lead:], "Deprecated: ")
-		scan.sentenceStart = true
+		ss.deprecated = strings.HasPrefix(line.text[lead:], "Deprecated: ")
+		ss.sentenceStart = true
 	}
 
 	var offsets []int
-	if scan.sentenceStart {
+	if ss.sentenceStart {
 		offsets = append(offsets, lead)
 	}
 
@@ -275,9 +275,9 @@ func (scan *sentenceScan) starts(line docLine) []int {
 		offsets = append(offsets, match[1])
 	}
 
-	scan.sentenceStart = endsSentence(line.text)
+	ss.sentenceStart = endsSentence(line.text)
 
-	if scan.deprecated {
+	if ss.deprecated {
 		return nil
 	}
 

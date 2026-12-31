@@ -157,28 +157,28 @@ func testCallAnalyzer(cfg *testCallConfig) *analysis.Analyzer {
 	}
 }
 
-// matches reports whether call hits one of cfg.matchers and, when argMatches
+// matches reports whether call hits one of tc.matchers and, when argMatches
 // is set, passes it too.
-func (cfg *testCallConfig) matches(call *ast.CallExpr, info *types.Info) bool {
-	if !matchesAny(call, info, cfg.matchers) {
+func (tc *testCallConfig) matches(call *ast.CallExpr, info *types.Info) bool {
+	if !matchesAny(call, info, tc.matchers) {
 		return false
 	}
 
-	return cfg.argMatches == nil || cfg.argMatches(call, info)
+	return tc.argMatches == nil || tc.argMatches(call, info)
 }
 
 // exempt reports whether a matched call sits where the message does not
 // apply. Every analyzer built here skips synctest bubbles. A t.Context()
 // suggestion is also skipped where the suggestsTContext doc says it cannot
 // be followed.
-func (cfg *testCallConfig) exempt(pass *analysis.Pass, call *ast.CallExpr, stack []ast.Node) bool {
+func (tc *testCallConfig) exempt(pass *analysis.Pass, call *ast.CallExpr, stack []ast.Node) bool {
 	info := pass.TypesInfo
 
-	if isInsideSynctestClosure(stack, info) || isFirstArgOfAny(stack, info, cfg.skipWhenArgOf) {
+	if isInsideSynctestClosure(stack, info) || isFirstArgOfAny(stack, info, tc.skipWhenArgOf) {
 		return true
 	}
 
-	if !cfg.suggestsTContext {
+	if !tc.suggestsTContext {
 		return false
 	}
 

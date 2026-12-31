@@ -212,6 +212,6 @@ type errorLog []string
 
 // Errorf makes *errorLog satisfy analysistest.Testing, the interface
 // analysistest.Run reports through.
-func (log *errorLog) Errorf(format string, args ...any) {
-	*log = append(*log, fmt.Sprintf(format, args...))
+func (el *errorLog) Errorf(format string, args ...any) {
+	*el = append(*el, fmt.Sprintf(format, args...))
 }

@@ -41,15 +41,15 @@ func cleanupScopeFor(pass *analysis.Pass) *cleanupScope {
 
 // contains reports whether the node on top of stack sits inside a Cleanup
 // body.
-func (scope *cleanupScope) contains(stack []ast.Node, info *types.Info) bool {
+func (cs *cleanupScope) contains(stack []ast.Node, info *types.Info) bool {
 	for _, node := range stack {
 		switch funcNode := node.(type) {
 		case *ast.FuncLit:
-			if scope.lits[funcNode] {
+			if cs.lits[funcNode] {
 				return true
 			}
 		case *ast.FuncDecl:
-			if obj, isFunc := info.Defs[funcNode.Name].(*types.Func); isFunc && scope.funcs[obj] {
+			if obj, isFunc := info.Defs[funcNode.Name].(*types.Func); isFunc && cs.funcs[obj] {
 				return true
 			}
 		}
@@ -91,15 +91,15 @@ func buildCleanupScope(pass *analysis.Pass) *cleanupScope {
 // indexFile records every function declaration by its object and every
 // function literal bound to a variable, so a Cleanup argument given by name
 // can be followed to its body.
-func (builder *cleanupBuilder) indexFile(file *ast.File) {
+func (cb *cleanupBuilder) indexFile(file *ast.File) {
 	ast.Inspect(file, func(node ast.Node) bool {
 		switch stmt := node.(type) {
 		case *ast.FuncDecl:
-			builder.indexDecl(stmt)
+			cb.indexDecl(stmt)
 		case *ast.AssignStmt:
-			builder.indexBindings(stmt.Lhs, stmt.Rhs)
+			cb.indexBindings(stmt.Lhs, stmt.Rhs)
 		case *ast.ValueSpec:
-			builder.indexBindings(identsAsExprs(stmt.Names), stmt.Values)
+			cb.indexBindings(identsAsExprs(stmt.Names), stmt.Values)
 		}
 
 		return true
@@ -108,15 +108,15 @@ func (builder *cleanupBuilder) indexFile(file *ast.File) {
 
 // indexDecl keys the declaration by its *types.Func, so a method and a
 // function that share a name stay apart.
-func (builder *cleanupBuilder) indexDecl(decl *ast.FuncDecl) {
-	if obj, isFunc := builder.info.Defs[decl.Name].(*types.Func); isFunc {
-		builder.decls[obj] = decl
+func (cb *cleanupBuilder) indexDecl(decl *ast.FuncDecl) {
+	if obj, isFunc := cb.info.Defs[decl.Name].(*types.Func); isFunc {
+		cb.decls[obj] = decl
 	}
 }
 
 // indexBindings pairs each left-hand identifier with a function literal on
 // the right, for both `f := func() {...}` and `var f = func() {...}`.
-func (builder *cleanupBuilder) indexBindings(lhs, rhs []ast.Expr) {
+func (cb *cleanupBuilder) indexBindings(lhs, rhs []ast.Expr) {
 	for idx, target := range lhs {
 		if idx >= len(rhs) {
 			return
@@ -129,78 +129,78 @@ func (builder *cleanupBuilder) indexBindings(lhs, rhs []ast.Expr) {
 			continue
 		}
 
-		if obj, isVar := builder.info.ObjectOf(ident).(*types.Var); isVar {
-			builder.litsByVar[obj] = lit
+		if obj, isVar := cb.info.ObjectOf(ident).(*types.Var); isVar {
+			cb.litsByVar[obj] = lit
 		}
 	}
 }
 
 // visitCleanupCall adds the callback of every Cleanup call to the scope.
-func (builder *cleanupBuilder) visitCleanupCall(node ast.Node) bool {
+func (cb *cleanupBuilder) visitCleanupCall(node ast.Node) bool {
 	call, isCall := node.(*ast.CallExpr)
-	if !isCall || len(call.Args) != 1 || !isTestingCleanupCall(call, builder.info) {
+	if !isCall || len(call.Args) != 1 || !isTestingCleanupCall(call, cb.info) {
 		return true
 	}
 
-	builder.addCallback(call.Args[0])
+	cb.addCallback(call.Args[0])
 
 	return true
 }
 
 // addCallback follows a Cleanup argument to the body it names.
-func (builder *cleanupBuilder) addCallback(arg ast.Expr) {
+func (cb *cleanupBuilder) addCallback(arg ast.Expr) {
 	if lit, isLit := arg.(*ast.FuncLit); isLit {
-		builder.addLit(lit)
+		cb.addLit(lit)
 
 		return
 	}
 
-	switch obj := calleeObject(arg, builder.info).(type) {
+	switch obj := calleeObject(arg, cb.info).(type) {
 	case *types.Func:
-		builder.addFunc(obj)
+		cb.addFunc(obj)
 	case *types.Var:
-		if lit := builder.litsByVar[obj]; lit != nil {
-			builder.addLit(lit)
+		if lit := cb.litsByVar[obj]; lit != nil {
+			cb.addLit(lit)
 		}
 	}
 }
 
 // addLit stops at a literal already in scope, so one that two Cleanup calls
 // register is walked once.
-func (builder *cleanupBuilder) addLit(lit *ast.FuncLit) {
-	if builder.scope.lits[lit] {
+func (cb *cleanupBuilder) addLit(lit *ast.FuncLit) {
+	if cb.scope.lits[lit] {
 		return
 	}
 
-	builder.scope.lits[lit] = true
-	builder.addCallees(lit.Body)
+	cb.scope.lits[lit] = true
+	cb.addCallees(lit.Body)
 }
 
 // addFunc stops at a function already in scope to end recursion. A function
 // from another package has no body here, so its callees are not followed.
-func (builder *cleanupBuilder) addFunc(funcObj *types.Func) {
-	if builder.scope.funcs[funcObj] {
+func (cb *cleanupBuilder) addFunc(funcObj *types.Func) {
+	if cb.scope.funcs[funcObj] {
 		return
 	}
 
-	builder.scope.funcs[funcObj] = true
+	cb.scope.funcs[funcObj] = true
 
-	if decl := builder.decls[funcObj]; decl != nil && decl.Body != nil {
-		builder.addCallees(decl.Body)
+	if decl := cb.decls[funcObj]; decl != nil && decl.Body != nil {
+		cb.addCallees(decl.Body)
 	}
 }
 
 // addCallees adds every function or method called from body, since those
 // run on the Cleanup path too.
-func (builder *cleanupBuilder) addCallees(body *ast.BlockStmt) {
+func (cb *cleanupBuilder) addCallees(body *ast.BlockStmt) {
 	ast.Inspect(body, func(node ast.Node) bool {
 		call, isCall := node.(*ast.CallExpr)
 		if !isCall {
 			return true
 		}
 
-		if callee, isFunc := calleeObject(call.Fun, builder.info).(*types.Func); isFunc {
-			builder.addFunc(callee)
+		if callee, isFunc := calleeObject(call.Fun, cb.info).(*types.Func); isFunc {
+			cb.addFunc(callee)
 		}
 
 		return true

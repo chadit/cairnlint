@@ -127,14 +127,14 @@ func runUnreadName(pass *analysis.Pass) (any, error) {
 }
 
 // candidates lists, in file order, the names a check could report.
-func (reads *nameReads) candidates(dir string) []nameGroup {
+func (nr *nameReads) candidates(dir string) []nameGroup {
 	var groups []nameGroup
 
-	for _, file := range reads.pass.Files {
-		groupsOf := reads.constRuns
-		if isRealTestFile(reads.pass, file, dir) {
+	for _, file := range nr.pass.Files {
+		groupsOf := nr.constRuns
+		if isRealTestFile(nr.pass, file, dir) {
 			exported := wasmExports(file)
-			groupsOf = func(decl ast.Decl) []nameGroup { return reads.testDeclGroup(exported, decl) }
+			groupsOf = func(decl ast.Decl) []nameGroup { return nr.testDeclGroup(exported, decl) }
 		}
 
 		for _, decl := range file.Decls {
@@ -147,18 +147,18 @@ func (reads *nameReads) candidates(dir string) []nameGroup {
 
 // readOtherFiles collects the reads in files the pass does not type-check:
 // assembly, other build variants, and sibling tests.
-func (reads *nameReads) readOtherFiles(dir string) error {
-	asm, complete, err := asmReads(reads.pass, dir)
+func (nr *nameReads) readOtherFiles(dir string) error {
+	asm, complete, err := asmReads(nr.pass, dir)
 	if err != nil {
 		return err
 	}
 
-	reads.asm = asm
-	reads.asmHidden = !complete
-	reads.unloaded = make(map[string]bool)
-	reads.external = make(map[string]bool)
+	nr.asm = asm
+	nr.asmHidden = !complete
+	nr.unloaded = make(map[string]bool)
+	nr.external = make(map[string]bool)
 
-	return reads.scanUnloadedGoFiles(dir)
+	return nr.scanUnloadedGoFiles(dir)
 }
 
 // isRealTestFile reads the unadjusted name, because a //line directive can
@@ -404,8 +404,8 @@ func isAsmIdentRune(char rune, index int) bool {
 // scanUnloadedGoFiles reads other build variants and sibling tests once.
 // The driver can supply overlays for its ignored files. Sibling tests
 // outside the pass have to come from the package directory.
-func (reads *nameReads) scanUnloadedGoFiles(dir string) error {
-	pass := reads.pass
+func (nr *nameReads) scanUnloadedGoFiles(dir string) error {
+	pass := nr.pass
 	seen := make(map[string]bool, len(pass.Files)+len(pass.IgnoredFiles))
 
 	for _, file := range pass.Files {
@@ -424,12 +424,12 @@ func (reads *nameReads) scanUnloadedGoFiles(dir string) error {
 			return fmt.Errorf("reading %s: %w", path, err)
 		}
 
-		if err := reads.parseGoReads(path, content); err != nil {
+		if err := nr.parseGoReads(path, content); err != nil {
 			return err
 		}
 	}
 
-	return reads.scanSiblingTests(dir, seen)
+	return nr.scanSiblingTests(dir, seen)
 }
 
 // go vet runs its tool in the package directory, and with -overlay it hands
@@ -475,7 +475,7 @@ func vetToolMode() bool {
 // scanSiblingTests covers test files the pass never mentions, such as the
 // external tests beside the package under test. The seen set holds the files
 // the pass loaded or listed as ignored, which are skipped.
-func (reads *nameReads) scanSiblingTests(dir string, seen map[string]bool) error {
+func (nr *nameReads) scanSiblingTests(dir string, seen map[string]bool) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return fmt.Errorf("listing sibling tests: %w", err)
@@ -503,7 +503,7 @@ func (reads *nameReads) scanSiblingTests(dir string, seen map[string]bool) error
 			continue
 		}
 
-		if err := reads.parseGoReads(path, nil); err != nil {
+		if err := nr.parseGoReads(path, nil); err != nil {
 			return err
 		}
 	}
@@ -514,8 +514,8 @@ func (reads *nameReads) scanSiblingTests(dir string, seen map[string]bool) error
 // parseGoReads ignores a file from an unrelated package before it looks at
 // the parse error, because a broken file there says nothing about this
 // package.
-func (reads *nameReads) parseGoReads(path string, src any) error {
-	pkg := reads.pass.Pkg
+func (nr *nameReads) parseGoReads(path string, src any) error {
+	pkg := nr.pass.Pkg
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, path, src, parser.SkipObjectResolution|parser.ParseComments)
 
@@ -528,14 +528,14 @@ func (reads *nameReads) parseGoReads(path string, src any) error {
 		return fmt.Errorf("parsing %s: %w", path, err)
 	}
 
-	reads.addLinknameTargets(file)
+	nr.addLinknameTargets(file)
 
 	switch file.Name.Name {
 	case pkg.Name():
-		addIdents(reads.unloaded, file, localBindings(file, fset))
-		reads.addLinknameLocals(file)
+		addIdents(nr.unloaded, file, localBindings(file, fset))
+		nr.addLinknameLocals(file)
 	case pkg.Name() + "_test":
-		reads.addImportReads(file, fset, filepath.Dir(path))
+		nr.addImportReads(file, fset, filepath.Dir(path))
 	}
 
 	return nil
@@ -594,9 +594,9 @@ func identifierRead(ident *ast.Ident, parent ast.Node) bool {
 // because a //go:linkname directive can sit anywhere in the file. The
 // compiler looks its local name up in the package scope, so a directive in
 // another build variant's file keeps a name a shared file declares.
-func (reads *nameReads) addLinknameLocals(file *ast.File) {
+func (nr *nameReads) addLinknameLocals(file *ast.File) {
 	for _, group := range file.Comments {
-		addLinknamed(reads.linknamed, group)
+		addLinknamed(nr.linknamed, group)
 	}
 }
 
@@ -621,17 +621,17 @@ func linknameDirective(word string) bool {
 // from this package, in pass files and outside files alike. The pull
 // links even when the target is unexported and carries no directive of its
 // own, since that directive is optional.
-func (reads *nameReads) addLinknameTargets(file *ast.File) {
+func (nr *nameReads) addLinknameTargets(file *ast.File) {
 	for _, group := range file.Comments {
 		for _, comment := range group.List {
-			reads.addLinknameTarget(comment.Text)
+			nr.addLinknameTarget(comment.Text)
 		}
 	}
 }
 
 // A method target such as pkg.(*T).m leaves more than an identifier after
 // the package path, so it names no package-level name.
-func (reads *nameReads) addLinknameTarget(text string) {
+func (nr *nameReads) addLinknameTarget(text string) {
 	fields := strings.Fields(text)
 	if len(fields) != 3 || !linknameDirective(fields[0]) {
 		return
@@ -645,8 +645,8 @@ func (reads *nameReads) addLinknameTarget(text string) {
 		return
 	}
 
-	if name, found := strings.CutPrefix(target, reads.pass.Pkg.Path()+"."); found && token.IsIdentifier(name) {
-		reads.linknamed[name] = true
+	if name, found := strings.CutPrefix(target, nr.pass.Pkg.Path()+"."); found && token.IsIdentifier(name) {
+		nr.linknamed[name] = true
 	}
 }
 
@@ -680,18 +680,18 @@ func addMethods(methods map[string][]ast.Node, file *ast.File) {
 // constRuns leaves out a run with no unexported constant, since an exported
 // one is never reported, and a run of one, which can never be reported
 // because no other member keeps it.
-func (reads *nameReads) constRuns(decl ast.Decl) []nameGroup {
+func (nr *nameReads) constRuns(decl ast.Decl) []nameGroup {
 	genDecl, isGen := decl.(*ast.GenDecl)
-	if !isGen || genDecl.Tok != token.CONST || reads.repeatsValues(genDecl) {
+	if !isGen || genDecl.Tok != token.CONST || nr.repeatsValues(genDecl) {
 		return nil
 	}
 
 	var groups []nameGroup
 
-	for _, specs := range unusedConstGroups(reads.pass.Fset, genDecl.Specs) {
-		consts := reads.valueNames(specs, constKind)
+	for _, specs := range unusedConstGroups(nr.pass.Fset, genDecl.Specs) {
+		consts := nr.valueNames(specs, constKind)
 		if len(consts) > 1 && slices.ContainsFunc(consts, func(name declaredName) bool { return !name.ident.IsExported() }) {
-			groups = append(groups, nameGroup{names: consts, check: reads.checkConstRun})
+			groups = append(groups, nameGroup{names: consts, check: nr.checkConstRun})
 		}
 	}
 
@@ -724,71 +724,71 @@ func unusedConstGroups(fset *token.FileSet, specs []ast.Spec) [][]ast.Spec {
 // nothing reads, once another member is exported or seen read. A group with
 // neither is unused's to report. A header the pass cannot open only keeps a
 // member it may read quiet, so it never starts the check.
-func (reads *nameReads) checkConstRun(consts []declaredName) {
-	if !slices.ContainsFunc(consts, reads.keptByUnused) {
+func (nr *nameReads) checkConstRun(consts []declaredName) {
+	if !slices.ContainsFunc(consts, nr.keptByUnused) {
 		return
 	}
 
 	for _, name := range consts {
-		if !name.ident.IsExported() && !reads.isRead(name) {
-			reads.pass.Reportf(name.ident.Pos(), "constant %s is never read; delete it", name.ident.Name)
+		if !name.ident.IsExported() && !nr.isRead(name) {
+			nr.pass.Reportf(name.ident.Pos(), "constant %s is never read; delete it", name.ident.Name)
 		}
 	}
 }
 
 // keptByUnused counts an exported name as used, as golangci-lint's
 // ExportedIsUsed setting makes unused do.
-func (reads *nameReads) keptByUnused(name declaredName) bool {
-	return name.ident.IsExported() || reads.seenRead(name)
+func (nr *nameReads) keptByUnused(name declaredName) bool {
+	return name.ident.IsExported() || nr.seenRead(name)
 }
 
 // testDeclGroup returns no group for a declaration without checkable names,
 // so the caller never handles an empty one.
-func (reads *nameReads) testDeclGroup(wasmExported map[*ast.FuncDecl]bool, decl ast.Decl) []nameGroup {
-	names := reads.testFileNames(wasmExported, decl)
+func (nr *nameReads) testDeclGroup(wasmExported map[*ast.FuncDecl]bool, decl ast.Decl) []nameGroup {
+	names := nr.testFileNames(wasmExported, decl)
 	if len(names) == 0 {
 		return nil
 	}
 
-	return []nameGroup{{names: names, check: reads.checkTestNames}}
+	return []nameGroup{{names: names, check: nr.checkTestNames}}
 }
 
 // checkTestNames judges each name on its own. Outside tests, checkConstRun
 // reports an unread constant only when another constant in its group is
 // exported or read.
-func (reads *nameReads) checkTestNames(names []declaredName) {
+func (nr *nameReads) checkTestNames(names []declaredName) {
 	for _, name := range names {
-		if !reads.isRead(name) {
-			reads.reportTestName(name)
+		if !nr.isRead(name) {
+			nr.reportTestName(name)
 		}
 	}
 }
 
 // A nonconstant initializer can do work such as registering a flag or
 // receiving from a channel even when no test reads its result.
-func (reads *nameReads) reportTestName(name declaredName) {
+func (nr *nameReads) reportTestName(name declaredName) {
 	var advice string
 
 	switch {
 	case name.kind != varKind:
 		advice = "; delete it"
 	case len(name.own) > 0:
-		if expr, ok := name.own[0].(ast.Expr); ok && reads.pass.TypesInfo.Types[expr].Value == nil {
+		if expr, ok := name.own[0].(ast.Expr); ok && nr.pass.TypesInfo.Types[expr].Value == nil {
 			advice = "; use _ to keep the initializer if its effects are needed"
 		}
 	}
 
-	reads.pass.Reportf(name.ident.Pos(), "%s %s in a _test.go file is never read by the package's tests%s", name.kind, name.ident.Name, advice)
+	nr.pass.Reportf(name.ident.Pos(), "%s %s in a _test.go file is never read by the package's tests%s", name.kind, name.ident.Name, advice)
 }
 
 // testFileNames returns nil for a declaration it cannot read, such as the
 // placeholder the parser leaves after a syntax error.
-func (reads *nameReads) testFileNames(wasmExported map[*ast.FuncDecl]bool, decl ast.Decl) []declaredName {
+func (nr *nameReads) testFileNames(wasmExported map[*ast.FuncDecl]bool, decl ast.Decl) []declaredName {
 	switch typed := decl.(type) {
 	case *ast.FuncDecl:
-		return reads.funcName(wasmExported, typed)
+		return nr.funcName(wasmExported, typed)
 	case *ast.GenDecl:
-		return reads.genDeclNames(typed)
+		return nr.genDeclNames(typed)
 	default:
 		return nil
 	}
@@ -797,12 +797,12 @@ func (reads *nameReads) testFileNames(wasmExported map[*ast.FuncDecl]bool, decl 
 // Methods are left out, since a method can satisfy an interface without
 // being called by name, and so are the functions go runs by name and the
 // //go:wasmexport functions the wasm host calls.
-func (reads *nameReads) funcName(wasmExported map[*ast.FuncDecl]bool, funcDecl *ast.FuncDecl) []declaredName {
+func (nr *nameReads) funcName(wasmExported map[*ast.FuncDecl]bool, funcDecl *ast.FuncDecl) []declaredName {
 	if funcDecl.Recv != nil || calledByGo(funcDecl.Name.Name) || wasmExported[funcDecl] {
 		return nil
 	}
 
-	obj := reads.packageObject(funcDecl.Name)
+	obj := nr.packageObject(funcDecl.Name)
 	if obj == nil {
 		return nil
 	}
@@ -812,30 +812,30 @@ func (reads *nameReads) funcName(wasmExported map[*ast.FuncDecl]bool, funcDecl *
 
 // genDeclNames leaves out a constant group that uses iota or repeats a value
 // implicitly, because removing one name there can change the others.
-func (reads *nameReads) genDeclNames(genDecl *ast.GenDecl) []declaredName {
+func (nr *nameReads) genDeclNames(genDecl *ast.GenDecl) []declaredName {
 	if genDecl.Tok == token.TYPE {
-		return reads.typeNames(genDecl)
+		return nr.typeNames(genDecl)
 	}
 
 	if genDecl.Tok == token.VAR {
-		return reads.valueNames(genDecl.Specs, varKind)
+		return nr.valueNames(genDecl.Specs, varKind)
 	}
 
-	if genDecl.Tok != token.CONST || reads.repeatsValues(genDecl) {
+	if genDecl.Tok != token.CONST || nr.repeatsValues(genDecl) {
 		return nil
 	}
 
-	return reads.valueNames(genDecl.Specs, constKind)
+	return nr.valueNames(genDecl.Specs, constKind)
 }
 
 // valueNames takes kind from the caller, because a value spec does not
 // record whether it came from var or const.
-func (reads *nameReads) valueNames(specs []ast.Spec, kind string) []declaredName {
+func (nr *nameReads) valueNames(specs []ast.Spec, kind string) []declaredName {
 	var names []declaredName
 
 	for _, spec := range specs {
 		if valueSpec, isValue := spec.(*ast.ValueSpec); isValue {
-			names = append(names, reads.specNames(valueSpec, kind)...)
+			names = append(names, nr.specNames(valueSpec, kind)...)
 		}
 	}
 
@@ -844,11 +844,11 @@ func (reads *nameReads) valueNames(specs []ast.Spec, kind string) []declaredName
 
 // specNames skips a name without a package-level object, which leaves out
 // the blank identifier.
-func (reads *nameReads) specNames(valueSpec *ast.ValueSpec, kind string) []declaredName {
+func (nr *nameReads) specNames(valueSpec *ast.ValueSpec, kind string) []declaredName {
 	names := make([]declaredName, 0, len(valueSpec.Names))
 
 	for index, ident := range valueSpec.Names {
-		if obj := reads.packageObject(ident); obj != nil {
+		if obj := nr.packageObject(ident); obj != nil {
 			names = append(names, declaredName{obj: obj, ident: ident, kind: kind, own: ownValue(valueSpec, index)})
 		}
 	}
@@ -874,7 +874,7 @@ func ownValue(valueSpec *ast.ValueSpec, index int) []ast.Node {
 // declaration, and a type only its own methods name is still reported. An
 // alias is the exception: its methods belong to the type it names and stay
 // callable after the alias goes, so their receivers read it.
-func (reads *nameReads) typeNames(genDecl *ast.GenDecl) []declaredName {
+func (nr *nameReads) typeNames(genDecl *ast.GenDecl) []declaredName {
 	var names []declaredName
 
 	for _, spec := range genDecl.Specs {
@@ -883,14 +883,14 @@ func (reads *nameReads) typeNames(genDecl *ast.GenDecl) []declaredName {
 			continue
 		}
 
-		obj := reads.packageObject(typeSpec.Name)
+		obj := nr.packageObject(typeSpec.Name)
 		if obj == nil {
 			continue
 		}
 
 		own := []ast.Node{typeSpec}
 		if !typeSpec.Assign.IsValid() {
-			own = append(own, reads.methods[typeSpec.Name.Name]...)
+			own = append(own, nr.methods[typeSpec.Name.Name]...)
 		}
 
 		names = append(names, declaredName{obj: obj, ident: typeSpec.Name, kind: typeKind, own: own})
@@ -901,9 +901,9 @@ func (reads *nameReads) typeNames(genDecl *ast.GenDecl) []declaredName {
 
 // A blank name joins no scope, so it is never a candidate, and unused does
 // not count it toward its group either.
-func (reads *nameReads) packageObject(ident *ast.Ident) types.Object {
-	obj := reads.pass.TypesInfo.Defs[ident]
-	if obj == nil || obj.Parent() != reads.pass.Pkg.Scope() {
+func (nr *nameReads) packageObject(ident *ast.Ident) types.Object {
+	obj := nr.pass.TypesInfo.Defs[ident]
+	if obj == nil || obj.Parent() != nr.pass.Pkg.Scope() {
 		return nil
 	}
 
@@ -914,22 +914,22 @@ func (reads *nameReads) packageObject(ident *ast.Ident) types.Object {
 // type, or repeats a value implicitly. Such a group enumerates a sequence,
 // and deleting an unread member would shift or change the values or types of
 // the members after it.
-func (reads *nameReads) repeatsValues(genDecl *ast.GenDecl) bool {
+func (nr *nameReads) repeatsValues(genDecl *ast.GenDecl) bool {
 	return slices.ContainsFunc(genDecl.Specs, func(spec ast.Spec) bool {
 		valueSpec, isValue := spec.(*ast.ValueSpec)
 
-		return isValue && (len(valueSpec.Values) == 0 || reads.usesIota(valueSpec))
+		return isValue && (len(valueSpec.Values) == 0 || nr.usesIota(valueSpec))
 	})
 }
 
 // The type checker sets iota before it checks a constant's explicit type, so
 // the type can read iota as well as the values can. The spec's names are
 // definitions, which never match a use of iota.
-func (reads *nameReads) usesIota(valueSpec *ast.ValueSpec) bool {
+func (nr *nameReads) usesIota(valueSpec *ast.ValueSpec) bool {
 	universeIota := types.Universe.Lookup("iota")
 
 	for node := range ast.Preorder(valueSpec) {
-		if ident, isIdent := node.(*ast.Ident); isIdent && reads.pass.TypesInfo.Uses[ident] == universeIota {
+		if ident, isIdent := node.(*ast.Ident); isIdent && nr.pass.TypesInfo.Uses[ident] == universeIota {
 			return true
 		}
 	}
@@ -939,24 +939,24 @@ func (reads *nameReads) usesIota(valueSpec *ast.ValueSpec) bool {
 
 // isRead also counts a name that a header the pass cannot open may read,
 // which is any name with a symbol asmSymbols gives.
-func (reads *nameReads) isRead(name declaredName) bool {
-	return reads.seenRead(name) || (reads.asmHidden && len(asmSymbols(name.obj)) > 0)
+func (nr *nameReads) isRead(name declaredName) bool {
+	return nr.seenRead(name) || (nr.asmHidden && len(asmSymbols(name.obj)) > 0)
 }
 
 // seenRead reports whether anything outside name's own declaration refers to
 // it: the pass, a Go file it does not type-check, or assembly or a header it
 // includes, by any symbol asmSymbols gives. A //go:linkname local name or
 // target counts as read, since the linker can reach it.
-func (reads *nameReads) seenRead(name declaredName) bool {
-	if reads.unloaded[name.obj.Name()] || reads.linknamed[name.obj.Name()] || (name.ident.IsExported() && reads.external[name.obj.Name()]) {
+func (nr *nameReads) seenRead(name declaredName) bool {
+	if nr.unloaded[name.obj.Name()] || nr.linknamed[name.obj.Name()] || (name.ident.IsExported() && nr.external[name.obj.Name()]) {
 		return true
 	}
 
-	if slices.ContainsFunc(asmSymbols(name.obj), func(symbol string) bool { return reads.asm[symbol] }) {
+	if slices.ContainsFunc(asmSymbols(name.obj), func(symbol string) bool { return nr.asm[symbol] }) {
 		return true
 	}
 
-	return slices.ContainsFunc(reads.uses[name.obj], func(pos token.Pos) bool {
+	return slices.ContainsFunc(nr.uses[name.obj], func(pos token.Pos) bool {
 		return !name.inOwnDecl(pos)
 	})
 }
@@ -1009,8 +1009,8 @@ func structLayoutMacros(typeName *types.TypeName) []string {
 // inOwnDecl reports whether pos falls inside one of the name's own nodes, such
 // as its initializer, its function, or a method of its type. A mention there
 // does not count as a read.
-func (name declaredName) inOwnDecl(pos token.Pos) bool {
-	return slices.ContainsFunc(name.own, func(node ast.Node) bool {
+func (dn declaredName) inOwnDecl(pos token.Pos) bool {
+	return slices.ContainsFunc(dn.own, func(node ast.Node) bool {
 		return node.Pos() <= pos && pos < node.End()
 	})
 }
@@ -1018,20 +1018,20 @@ func (name declaredName) inOwnDecl(pos token.Pos) bool {
 // Unqualified reads can resolve to a dot import even when the parser leaves
 // them unresolved. One file can import the package under several names. dir
 // is the directory holding file, against which a local import resolves.
-func (reads *nameReads) addImportReads(file *ast.File, fset *token.FileSet, dir string) {
-	names := importNames(file, reads.pass.Pkg, dir)
+func (nr *nameReads) addImportReads(file *ast.File, fset *token.FileSet, dir string) {
+	names := importNames(file, nr.pass.Pkg, dir)
 	if len(names) == 0 {
 		return
 	}
 
 	bound := localBindings(file, fset)
 	if slices.Contains(names, ".") {
-		addIdents(reads.external, file, bound)
+		addIdents(nr.external, file, bound)
 	}
 
 	for node := range ast.Preorder(file) {
 		if selector, isSelector := node.(*ast.SelectorExpr); isSelector && importedRead(selector, names, bound) {
-			reads.external[selector.Sel.Name] = true
+			nr.external[selector.Sel.Name] = true
 		}
 	}
 }
