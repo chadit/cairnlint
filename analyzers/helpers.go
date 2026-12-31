@@ -479,16 +479,29 @@ func testingParam(info *types.Info, field *ast.Field) (string, bool) {
 	return name, true
 }
 
+// visitReceivers preserves declaration order because the consistency checks
+// compare later methods with the first receiver they see for each type.
+func visitReceivers(file *ast.File, visit func(*ast.Field)) {
+	for _, decl := range file.Decls {
+		method, ok := decl.(*ast.FuncDecl)
+		if !ok || method.Recv == nil || len(method.Recv.List) == 0 {
+			continue
+		}
+
+		visit(method.Recv.List[0])
+	}
+}
+
 // receiverInfo extracts the type name, receiver variable name, and pointer-ness
 // from a method receiver field. The final result is false when the receiver
 // type is not a plain (possibly generic) named type.
 func receiverInfo(field *ast.Field) (string, string, bool, bool) {
-	expr := field.Type
+	expr := ast.Unparen(field.Type)
 
 	var isPtr bool
 	if star, isStar := expr.(*ast.StarExpr); isStar {
 		isPtr = true
-		expr = star.X
+		expr = ast.Unparen(star.X)
 	}
 
 	var typeName string

@@ -27,19 +27,14 @@ func longReceiverNameAnalyzer() *analysis.Analyzer {
 // such as ctx and err.
 func runLongReceiverName(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
-		for _, decl := range file.Decls {
-			funcDecl, isFunc := decl.(*ast.FuncDecl)
-			if !isFunc || funcDecl.Recv == nil || len(funcDecl.Recv.List) == 0 {
-				continue
-			}
-
-			typeName, recvName, _, ok := receiverInfo(funcDecl.Recv.List[0])
+		visitReceivers(file, func(field *ast.Field) {
+			typeName, recvName, _, ok := receiverInfo(field)
 			if !ok || disallowedReceiverNames[recvName] || utf8.RuneCountInString(recvName) <= maxReceiverNameLen {
-				continue
+				return
 			}
 
-			pass.Reportf(funcDecl.Recv.List[0].Names[0].Pos(), "receiver name %q is longer than two characters; use one or two initials of %s", recvName, typeName)
-		}
+			pass.Reportf(field.Names[0].Pos(), "receiver name %q is longer than two characters; use one or two initials of %s", recvName, typeName)
+		})
 	}
 
 	return nil, nil //nolint:nilnil // analysis.Analyzer contract requires (nil, nil) for no results

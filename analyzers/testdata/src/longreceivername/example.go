@@ -16,7 +16,7 @@ func (inv *Invoice) Add(cents int) { // want `receiver name "inv" is longer than
 	inv.total += cents
 }
 
-// Box is a generic type with one type parameter.
+// Box uses one type argument to test how receiverInfo finds the type name in an ast.IndexExpr.
 type Box[T any] struct{ content T }
 
 // Content is flagged on a generic receiver.
@@ -24,7 +24,7 @@ func (box *Box[T]) Content() T { // want `receiver name "box" is longer than two
 	return box.content
 }
 
-// Pair is a generic type with two type parameters.
+// Pair uses two type arguments to test how receiverInfo finds the type name in an ast.IndexListExpr.
 type Pair[K comparable, V any] struct {
 	key   K
 	value V
